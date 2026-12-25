@@ -1,6 +1,6 @@
 # minion
 
-2026-12-25 发版：**2.4.41**（经典原皮不变；支持 2.4.40 / 2.4.39 / 2.4.38 / 2.4.35（预置与任意正版变体；合并浏览器对标 P0–P2 全套优化（专属页签租约/按页锁/伪 stale 治理/防白屏回执/面板跟随与解耦/接管统一恢复/URL 脱敏/镜像复用/定位纪律与超时/站点备注免确认/技能小节追加）与内置内网知识库工具自动部署）/ 2.4.33 / 2.4.30–2.4.32 原地直升与回滚；修复重启恢复会话后满屏旧「引导」用户气泡刷屏且助手回复被折叠隐藏的问题，引导改为紧凑胶囊条、每轮保留顶层可见助手正文；[更新说明](docs/V2.4.41-更新说明.md)）。
+2026-12-25 发版：**2.4.41**（经典原皮不变；支持 2.4.40 / 2.4.39 / 2.4.38 / 2.4.35（预置与任意正版变体）/ 2.4.33 / 2.4.30–2.4.32 原地直升与回滚；合并浏览器对标 P0–P2 全套优化（专属页签租约/按页锁/伪 stale 治理/防白屏回执/面板跟随与解耦/接管统一恢复/URL 脱敏/镜像复用/定位纪律与超时/站点备注免确认/技能小节追加）与内置内网知识库工具自动部署；修复重启恢复会话后满屏旧「引导」用户气泡刷屏且助手回复被折叠隐藏的问题，引导改为紧凑胶囊条、每轮保留顶层可见助手正文；[更新说明](docs/V2.4.41-更新说明.md)）。
 
 2026-12-25 发版：**2.4.40**（经典原皮不变；支持 2.4.39 / 2.4.38 / 2.4.35（预置与任意正版变体）/ 2.4.33 / 2.4.30–2.4.32 原地直升与回滚；修复聊天 Markdown 表格第一列被压成一字竖排、其余列过宽的问题，改为按比例分配列宽并正常横排换行；[更新说明](docs/V2.4.40-更新说明.md)）。
 
@@ -402,8 +402,8 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
     siteQuickNoteEnabled=true   # 站点纯备注免确认：true=site_save 的 quickNote 仅追加 notes 且 origin 相符时免确认（安全字段仍强制确认）；false=所有 site_save 都走确认
     siteMergeByDefault=true   # 站点档案合并：true=paths/selectors 按 key 合并、notes 追加不整表覆盖；false=回整项替换
     screenshotJpegDefault=false   # 截图默认 JPEG：false=默认仍 PNG（可显式传 format=jpeg）；true=未指定 path 后缀时用 JPEG
-    macroPrecheck=true   # 批量/宏静态预检：true=batch 预检非法步骤与禁用动作、首错即停；false=走旧 batch 校验
-    skillAdminAppendEnabled=true   # 技能小节追加：true=SkillAdmin update 支持 section 按小节追加不覆盖全文；false=回全量覆盖
+    macroPrecheck=true   # 批量/宏静态预检：true=batch 与 flow_run 默认预检非法步骤与禁用动作、首错即停（单次可传 precheckAll=false 关闭）；false=batch 与 flow_run 都不做默认预检
+    skillAdminAppendEnabled=true   # 技能小节追加：true=SkillAdmin update 支持 section 按小节追加不覆盖全文；false=不允许按小节追加（拒绝带 section 参数，不整篇覆盖）
     siteTimeoutsEnabled=true   # 站点模块默认超时：true=站点档案 timeouts 在未显式传 timeoutMs 时生效（1000–120000ms）；false=忽略站点超时
     tabLeaseAutoCreate=true   # 首次专属页自动创建：true=未绑句柄首次用浏览器建专属页而不绑共享 current；false=回首次绑当前页
     preserveLeaseOnRebind=true   # 重绑保留租约：true=工具重注册/重建句柄时尽量保留原租约绑定；false=重绑按新分配

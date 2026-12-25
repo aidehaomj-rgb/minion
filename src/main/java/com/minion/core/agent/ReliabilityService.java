@@ -80,10 +80,19 @@ public final class ReliabilityService {
     }
     public synchronized void finish(Step step,ToolResult result)throws IOException {
         step.ok=result.ok;step.resultHash=StopGate.digest(result.output==null?"":result.output);step.endedAt=System.currentTimeMillis();
-        step.state=result.ok||!step.mutation?"completed":result.noSideEffect?"failed_no_effect":"uncertain";
+        if(result.ok&&isUnverifiedSoftReceipt(result.output)){
+            // 浏览器回执软降级（已执行、回执未核实）：账本里不算普通成功收口，但也不挂阻断重试的 pendingMutations 锁
+            step.ok=false;step.state="pending_verification";step.note="动作已发出、回执未核实（executed_receipt_unverified），先观察核对再决定下一步";
+        }else step.state=result.ok||!step.mutation?"completed":result.noSideEffect?"failed_no_effect":"uncertain";
         write(root.resolve("steps").resolve(step.id+".json"),step);
         if("uncertain".equals(step.state))pendingMutations.put(pendingKey(step),step);
         else pendingMutations.remove(pendingKey(step));
+    }
+    private static boolean isUnverifiedSoftReceipt(String output){
+        if(output==null||!output.contains("executed_receipt_unverified"))return false;
+        try{JsonElement el=JsonParser.parseString(output);return el.isJsonObject()
+                &&el.getAsJsonObject().has("needsVerification")&&el.getAsJsonObject().get("needsVerification").getAsBoolean();}
+        catch(RuntimeException notJson){return true;}
     }
     public synchronized List<Step> steps()throws IOException {
         guard();List<Step> all=new ArrayList<Step>();Path dir=root.resolve("steps");if(!Files.isDirectory(dir))return all;

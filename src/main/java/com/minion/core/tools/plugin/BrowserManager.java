@@ -107,7 +107,7 @@ public class BrowserManager {
 
     /**
      * 这个对话放开它的页签租约（对话关掉 / 删除的时候调；页签本身不关，只是不再算它的专属页）。
-     * 不连接、不启动 Chrome。会话结束的挂钩由装配方接：见集成说明里的胶水点
+     * 不连接、不启动 Chrome。由 SessionManager 删除会话 / 删工作区 / 关闭时的清理挂钩调用
      */
     public void releaseTabLease(String sessionId) {
         BrowserSession s = existingSession();

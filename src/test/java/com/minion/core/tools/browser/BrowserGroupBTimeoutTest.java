@@ -64,6 +64,12 @@ public class BrowserGroupBTimeoutTest {
         assertEquals("短超时关着 + 档案记了：档案优先", 20000, BrowserActionTool.defaultTimeout("wait_text", byAction, off));
         off.siteTimeoutsEnabled = false;
         assertEquals("两个开关都关着：10000，不看档案", 10000, BrowserActionTool.defaultTimeout("wait_text", byAction, off));
+        BrowserConfig onlyAOff = new BrowserConfig();
+        onlyAOff.reliabilityFastTimeout = false;
+        assertEquals("只关 reliabilityFastTimeout 也回 10000（AND 配套）", 10000, BrowserActionTool.defaultTimeout("wait_text", null, onlyAOff));
+        onlyAOff.reliabilityFastTimeout = true;
+        onlyAOff.fastLocatorTimeout = false;
+        assertEquals("只关 fastLocatorTimeout 也回 10000（AND 配套）", 10000, BrowserActionTool.defaultTimeout("wait_text", null, onlyAOff));
         BrowserSite broken = BrowserSite.of("oa", "办公OA", "http://oa");
         broken.timeouts.put("wait_text", 10L);
         assertEquals("不在合法范围里的不当默认值", 3000, BrowserActionTool.defaultTimeout("wait_text", broken, on));

@@ -345,8 +345,27 @@ public class BrowserSession {
     }
     /** 发起这次调用的句柄（调用之外为 null） */
     private BrowserTabHandle callHandle() { CallScope c = callScope.get(); return c == null ? null : c.handle; }
-    /** 发起这次调用的对话（句柄登记的会话号）；没有句柄、或者句柄没登记会话号，是空串 */
-    private String callOwner() { BrowserTabHandle h = callHandle(); return h == null ? "" : h.ownerKey(); }
+    /** 工具入口显式带进来的所属对话（如 new_tab / switch_tab 等不经过 withHandle 的页签管理动作）；没设 = null */
+    private final ThreadLocal<String> toolOwnerScope = new ThreadLocal<String>();
+
+    /** 发起这次调用的对话（优先工具入口显式给的归属，其次 CallScope 句柄登记的会话号）；没有为 空串 */
+    private String callOwner() {
+        String scoped = toolOwnerScope.get();
+        if (scoped != null) return scoped;
+        BrowserTabHandle h = callHandle();
+        return h == null ? "" : h.ownerKey();
+    }
+
+    /** 在这一个工具调用里把所属对话号固定为 {@code ownerKey}（会话页签管理动作不经过 withHandle 时也能拿到本对话 owner） */
+    public <T> T asToolOwner(String ownerKey, java.util.concurrent.Callable<T> call) throws IOException {
+        String previous = toolOwnerScope.get();
+        toolOwnerScope.set(ownerKey == null ? "" : ownerKey);
+        try { return call.call(); }
+        catch (IOException io) { throw io; }
+        catch (RuntimeException runtime) { throw runtime; }
+        catch (Exception other) { throw new IOException(other.getMessage() == null ? other.toString() : other.getMessage(), other); }
+        finally { if (previous != null) toolOwnerScope.set(previous); else toolOwnerScope.remove(); }
+    }
 
     /** 这份会话的开关来源：BrowserManager 取会话时接上 tools.json 的那一份（同一个对象，改了立刻生效）；没接过按出厂值 */
     private volatile BrowserConfig options = new BrowserConfig();
@@ -466,7 +485,8 @@ public class BrowserSession {
     /** 这次接管停不停这个对话的调用 */
     private boolean takeoverAppliesTo(String owner) {
         if (!userTakeover) return false;
-        if (takeoverScopeAll || owner == null || owner.isEmpty()) return true;
+        if (takeoverScopeAll) return true;
+        if (owner == null || owner.isEmpty()) return false;   // sessionTabs 下不知道归属的调用不默认算全被拦，按页签租约归属另判
         return takeoverOwners.contains(owner);
     }
 
@@ -479,8 +499,9 @@ public class BrowserSession {
     }
 
     /** 闸口：用户正在接管就拒绝模型的动作（面板上用户亲手点的除外） */
-    private void refuseDuringUserTakeover() throws IOException {
-        if (!takeoverAppliesTo(callOwner()) || userDriving.get() != null) return;
+    private void refuseDuringUserTakeover() throws IOException { refuseDuringUserTakeover(callOwner()); }
+    private void refuseDuringUserTakeover(String owner) throws IOException {
+        if (!takeoverAppliesTo(owner) || userDriving.get() != null) return;
         throw new NotDispatched("waiting_user: " + BrowserReliability.TAKEOVER_REASON
                 + "；只能由用户在右侧面板上点「继续」解除，不要用 resume、也不要换到别的页签操作");
     }
@@ -541,7 +562,9 @@ public class BrowserSession {
         if (targetId != null && !targetId.isEmpty()) own = reliabilityByTab.getOrDefault(targetId, noTab);
         else { Tab tab = cur(); own = tab == null ? noTab : reliabilityFor(tab.targetId); }
         JsonObject out = own.briefState();
-        if (userTakeover && (callOwner().isEmpty() ? takeoverAppliesTo("") : takeoverAppliesTo(callOwner()))) {
+        String briefOwner = callOwner();
+        String briefTarget = targetId != null && !targetId.isEmpty() ? targetId : (cur() == null ? "" : cur().targetId);
+        if (userTakeover && (briefOwner.isEmpty() ? takeoverCoversTab(briefTarget) : takeoverAppliesTo(briefOwner))) {
             out.addProperty("status", "waiting_user");
             if (text(out, "reason").isEmpty()) out.addProperty("reason", BrowserReliability.TAKEOVER_REASON);
             out.addProperty("userTakeover", true);
@@ -784,7 +807,8 @@ public class BrowserSession {
     public JsonObject latchState() { return locked(() -> latchStateLocked()); }
     private JsonObject latchStateLocked() {
         JsonObject out = reliability().state();
-        if (takeoverAppliesTo(callOwner())) {
+        String latchOwner = callOwner();
+        if (latchOwner.isEmpty() ? takeoverCoversTab(cur() == null ? "" : cur().targetId) : takeoverAppliesTo(latchOwner)) {
             out.addProperty("status", "waiting_user");
             if (text(out, "reason").isEmpty()) out.addProperty("reason", BrowserReliability.TAKEOVER_REASON);
             out.addProperty("userTakeover", true);
@@ -1198,16 +1222,13 @@ public class BrowserSession {
         } catch (IOException | RuntimeException unknown) { return null; }
     }
 
-    /** 当前页签所在的地址（给审计记「哪一次动作落在哪个页面」用）；不知道是空串。只读已记下的，不问浏览器 */
     /**
-     * 当前页签的地址（给审计记「哪一次动作落在哪个页面」用）；不知道是空串。只读已记下的，不问浏览器、不拿页签的锁。
-     * 在调用里面是这次调用所在的页签；browser.auditActualTargetUrl 与 actionAuditActualTargetUrl 都为 true（默认）时、收窄模式下、调用之外、同一条线程上刚跑完一次调用的
-     * （记审计的那几行）是那一次的页签；其余（包括关掉任一开关时）是共用的默认页签——和 2.4.40 一样
+     * 当前上下文页签的地址（与 {@link #threadTab()} / {@link #currentTabId()} 同一页签口径：调用里是当前调用页，调用外是这条线程跟随的页或共用当前页）；
+     * 不知道是空串。只读已记下的，不问浏览器、不拿页签的锁，也不看任何审计开关——审计记动作页地址的在调用内当场捕获。
      */
     public String currentPageUrl() {
-        LastCall last = callScope.get() == null && cfg().auditActualTargetUrlEnabled() ? lastCall.get() : null;
-        if (last != null && !last.url.isEmpty()) return last.url;
-        return cur() != null && !cur().url.isEmpty() ? cur().url : curUrl();
+        Tab tab = threadTab();
+        return tab != null && !tab.url.isEmpty() ? tab.url : curUrl();
     }
     /** 当前页签的暂停 / 不确定状态（带页签 id），加上整个浏览器的「用户接管」（内网浏览器方案 BR13） */
     public JsonObject automationState() { return locked(() -> automationStateLocked()); }
@@ -2234,17 +2255,40 @@ public class BrowserSession {
     private Tab createDedicatedTab(String owner) throws IOException {
         ensureConnected();
         leases.retain(this::tabAlive);
-        if (leases.size() >= cfg().maxTabLeasesClamped()) {
+        if (!leases.tryReserveSlot(owner, cfg().maxTabLeasesClamped())) {
             com.minion.core.diagnostics.DiagnosticLog.info("browser-lease", "专属页签已达上限 " + cfg().maxTabLeasesClamped()
                     + "，这个对话沿用共用的默认页签");
             return null;
         }
-        String id = createBlankTarget();
-        if (id.isEmpty()) return null;
-        try { attach(id, "about:blank"); }
-        catch (IOException | RuntimeException notAttachable) { return null; }
-        leases.bind(owner, id);
+        String id = "";
+        try {
+            id = createBlankTarget();
+            if (id.isEmpty()) return null;
+            attach(id, "about:blank");
+        } catch (IOException | RuntimeException notAttachable) {
+            if (!id.isEmpty()) closeTargetQuietly(id);   // 刚建的空白页 attach 失败：回收掉，不留无主孤儿空白页
+            return null;
+        } finally {
+            leases.cancelReservation(owner);
+        }
+        if (!leases.bindWithinLimit(owner, id, cfg().maxTabLeasesClamped())) {
+            closeTargetQuietly(id);
+            return null;
+        }
         return tabsById.get(id);
+    }
+
+    /** 新建专属页后放弃时的兜底回收：尽力 Target.closeTarget，并清掉本地附着记录 */
+    private void closeTargetQuietly(String targetId) {
+        try {
+            JsonObject p = new JsonObject(); p.addProperty("targetId", targetId);
+            browserCommand("Target.closeTarget", p);
+        } catch (Exception ignored) { /* best-effort：已经尽力关 */ }
+        synchronized (structureLock) {
+            Tab t = tabs.remove(targetId);
+            tabsById.remove(targetId);
+            if (t != null) { t.detached = true; tabBySession.remove(t.sessionId); }
+        }
     }
 
     /** 页签还在不在：附着过的看附着记录，没附着过的看发现到的页面 */
@@ -2259,13 +2303,35 @@ public class BrowserSession {
     private void followLease(BrowserTabHandle handle) throws IOException {
         String owner = handle.ownerKey(), target = handle.targetId();
         if (owner.isEmpty() || target.isEmpty()) return;
-        refuseForeignLease(owner, target);
-        if (!cfg().tabLeaseAutoCreate) return;
-        boolean had = leases.targetOf(owner) != null;
-        boolean shared = defaultTab() != null && target.equals(defaultTab().targetId);   // 共用的默认页签不登记成谁的租约
-        if (!shared && (had || leases.size() < cfg().maxTabLeasesClamped())) leases.bind(owner, target);
-        else if (had && shared) leases.release(owner);
-        leases.touch(owner);
+        synchronized (leases) {
+            refuseForeignLease(owner, target);
+            if (cfg().tabLeaseAutoCreate) {
+                boolean shared = defaultTab() != null && target.equals(defaultTab().targetId);   // 共用的默认页签不登记成谁的租约
+                if (!shared) leases.bindWithinLimit(owner, target, cfg().maxTabLeasesClamped());
+                else if (leases.targetOf(owner) != null) leases.release(owner);
+            }
+            leases.touch(owner);
+        }
+    }
+
+    /**
+     * 模型 new_tab / switch_tab / follow 切完页之后改绑句柄：租约登记（或放开）与句柄绑定在同一个 leases 临界区里完成，
+     * 不留「句柄已指到新页、租约还留在旧页」的窗口；页签租约属于别人时抛拒绝、句柄不动。
+     */
+    public void bindHandleAndLease(BrowserTabHandle handle, String targetId) throws IOException {
+        if (handle == null || targetId == null || targetId.isEmpty()) return;
+        String owner = handle.ownerKey();
+        synchronized (leases) {
+            refuseForeignLease(owner, targetId);
+            if (cfg().tabLeaseAutoCreate && !owner.isEmpty()) {
+                boolean shared = defaultTab() != null && targetId.equals(defaultTab().targetId);
+                if (shared) { if (leases.targetOf(owner) != null) leases.release(owner); }
+                else leases.bindWithinLimit(owner, targetId, cfg().maxTabLeasesClamped());
+                leases.touch(owner);
+            }
+            handle.provisional(false);
+            handle.bind(targetId);
+        }
     }
 
     /** 刚换到新建的专属页签上：依据共用页签上的观察做出来的动作挡回去，让模型在新页签上重新观察 */
@@ -2522,13 +2588,11 @@ public class BrowserSession {
     }
 
     private AbortTicket abortScopes(List<CallScope> hit, String reason) {
-        java.util.Set<String> tabs = new java.util.HashSet<String>();
+        // 只标本句柄 / 本次选中的 CallScope：不推页签代次、不把共享同一页签的其它会话 scope 标中止
         for (CallScope c : hit) {
             if (c.finished) continue;
             c.aborted = true;
-            if (c.tab != null) tabs.add(c.tab.targetId);
         }
-        for (String tab : tabs) requestAbortTab(tab, reason);
         return new AbortTicket(hit);
     }
 
@@ -3812,7 +3876,7 @@ public class BrowserSession {
      */
     public void assertAutomaticAllowedOn(String latchTab) throws IOException { locked(() -> { assertAutomaticAllowedOnLocked(latchTab); return null; }); }
     private void assertAutomaticAllowedOnLocked(String latchTab) throws IOException {
-        refuseDuringUserTakeover();   // 用户接管是整个浏览器的事：换到哪个页签上都一样停（内网浏览器方案 BR13）
+        refuseDuringUserTakeover(callerOwner(latchTab));   // sessionTabs：只停被接管对话自己的调用 / 页签，别会话照常
         if (latchTab == null || latchTab.trim().isEmpty()) { assertAutomaticAllowed(); return; }
         reliabilityFor(latchTab).assertAutomaticAllowed();
     }

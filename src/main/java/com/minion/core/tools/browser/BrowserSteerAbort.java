@@ -60,18 +60,18 @@ public final class BrowserSteerAbort {
             ticket = tool.requestInFlightAbort();   // 只置中止标记，不拿锁
         }
         if (ticket == null || ticket.count() == 0) { hardCancel(browserFutures); return; }
-        final BrowserSession.AbortTicket watching = ticket;
+        final List<Future<ToolResult>> futures = new ArrayList<Future<ToolResult>>(browserFutures);
         final int window = grace;
         Thread waiter = new Thread(new Runnable() {
             @Override public void run() {
                 long end = System.currentTimeMillis() + window;
-                while (!watching.settled() && System.currentTimeMillis() < end) {
+                // 以工具 Future 真正完成为准：退出页锁后还要做闭环回读 / 重观察 / 审计，只看页锁 CallScope 退出会误判已完成而漏掉硬中断
+                while (!allDone(futures) && System.currentTimeMillis() < end) {
                     try { Thread.sleep(10); }
                     catch (InterruptedException done) { Thread.currentThread().interrupt(); return; }
                 }
-                // 窗口里自己退出来的：结果正在送回来的路上，这里不再 cancel——那一下会抢在结果送到之前把它吞成「结果未确认」
-                if (watching.settled()) return;
-                hardCancel(browserFutures);   // 到点还没退出的：照旧硬中断
+                if (allDone(futures)) return;
+                hardCancel(futures);   // 到点还没 Future.isDone() 的：照旧硬中断
             }
         }, "minion-browser-steer-abort");
         waiter.setDaemon(true);
@@ -83,7 +83,12 @@ public final class BrowserSteerAbort {
         return gracefulAbortEnabled(tools) ? PANEL_HINT : "";
     }
 
+    private static boolean allDone(List<Future<ToolResult>> futures) {
+        for (Future<ToolResult> f : futures) if (f != null && !f.isDone()) return false;
+        return true;
+    }
+
     static void hardCancel(List<Future<ToolResult>> futures) {
-        for (Future<ToolResult> f : new ArrayList<Future<ToolResult>>(futures)) f.cancel(true);
+        for (Future<ToolResult> f : new ArrayList<Future<ToolResult>>(futures)) if (f != null && !f.isDone()) f.cancel(true);
     }
 }

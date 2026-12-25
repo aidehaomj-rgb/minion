@@ -1132,7 +1132,14 @@ public class SessionManager {
 
     public void renameSession(SessionHandle h, String newTitle) { sessionQueries.renameSession(h, newTitle); }
 
-    public void deleteSession(SessionHandle h) { sessionQueries.deleteSession(h); }
+    public void deleteSession(SessionHandle h) { releaseBrowserTabLease(h == null ? null : h.id); sessionQueries.deleteSession(h); }
+
+    /** 会话关闭 / 删除 / 工作区删除时释放它的浏览器专属页租约（页签本身不关，名额立刻让出来） */
+    void releaseBrowserTabLease(String sessionId) {
+        try {
+            if (plugins != null && plugins.browserManager() != null) plugins.browserManager().releaseTabLease(sessionId);
+        } catch (RuntimeException ignored) { /* 租约释放不挡会话回收 */ }
+    }
 
     public void activateSession(SessionHandle h) { sessionQueries.activateSession(h); }
 
@@ -1320,6 +1327,7 @@ public class SessionManager {
                 if (!h.isLoaded()) { h.pool.shutdownNow(); continue; }
                 if (h.running) h.loop.interrupt();
                 shutdownSessionTools(h);
+                releaseBrowserTabLease(h.id);
                 h.loop.shutdown();
                 h.loop.awaitToolsTerminated(8000); // 等 bash 等子进程清理完成，防孤儿残留
                 h.pool.shutdownNow();

@@ -116,7 +116,7 @@ public class SkillAdminSectionAppendTest {
         write(FRONT + BODY);
         ToolResult out = tool.execute(update("常见问题", "数字对不上时回到原文。"));
         assertTrue(out.output, out.ok);
-        assertTrue(out.output, out.output.contains("没有这个小节，已在末尾新建并追加到 report-check 的小节「常见问题」"));
+        assertTrue(out.output, out.output.contains("技能 report-check 没有小节「常见问题」，已在末尾新建并追加: "));
         assertEquals(FRONT + BODY + "\n## 常见问题\n\n数字对不上时回到原文。\n", read());
         // 再追加一次就落在刚建的小节里
         assertTrue(tool.execute(update("常见问题", "引文对不上先查页码。")).ok);
@@ -197,5 +197,23 @@ public class SkillAdminSectionAppendTest {
         assertEquals("string", section.get("type").getAsString());
         assertTrue(section.get("description").getAsString().contains("追加"));
         assertEquals("带 section 的 update 仍是会改动技能的动作", true, tool.isHighRisk(update("步骤", "x")));
+    }
+
+    /** P2-5：追加内容单段没超上限，但拼到原文后超过 SKILL.md 10MB 总上限——拒绝且不备份、不写盘 */
+    @Test public void appendRejectsWhenCombinedFileWouldExceedTenMegabytes() throws Exception {
+        long max = 10L * 1024 * 1024;
+        byte[] head = FRONT.getBytes(StandardCharsets.UTF_8);
+        byte[] big = new byte[(int) max - 16];
+        Arrays.fill(big, (byte) 'a');
+        System.arraycopy(head, 0, big, 0, head.length);
+        Files.createDirectories(file.getParent());
+        Files.write(file, big);
+        ToolResult out = tool.execute(update("步骤", "这一小段本身很短，但加上去就会超十兆"));
+        assertFalse(out.output, out.ok);
+        assertTrue(out.output, out.output.contains("10MB") && out.output.contains("没有保存"));
+        assertEquals("原文件大小一字节没变", max - 16, Files.size(file));
+        try (java.util.stream.Stream<Path> walk = Files.walk(skills)) {
+            assertEquals("拒绝在备份之前就发生：目录里没有多出任何备份文件", 1L, walk.filter(Files::isRegularFile).count());
+        }
     }
 }

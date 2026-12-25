@@ -50,16 +50,24 @@ public class BrowserTool implements Tool {
         if (session == null) return ToolResult.error(BrowserManager.NOT_READY);
         String action = BrowserReliability.text(args, "action");
         ToolResult out;
+        actionTarget.remove();
         try {
-            // 运行面板上看得到这一步（内网浏览器方案 BR14）：进来记一步、出去结束它
-            out = BrowserTabHandle.around(handle, BrowserTabHandle.safeLabel(action), () -> run(session, action, args));
-        } catch (RuntimeException e) { throw e; }
-        catch (Exception e) { out = ToolResult.error(e.toString()); }   // run 不抛受检异常，到不了这里
-        // 审计（内网浏览器方案 BR8）：一次调用一行摘要。browser.auditActualTargetUrl=true（默认）记动作页的真实地址——
-        // 在调用里面取的，不是调用结束后共用的 current 页；false 回 2.4.40 的旧口径（open 记要去的地址，其余记当前页面的）
-        BrowserAudit.note(browser, confirmGate, auditedUrl(session, action, args), name(), args, out.ok);
-        return out;
+            try {
+                // 运行面板上看得到这一步（内网浏览器方案 BR14）：进来记一步、出去结束它
+                out = BrowserTabHandle.around(handle, BrowserTabHandle.safeLabel(action), () -> run(session, action, args));
+            } catch (RuntimeException e) { throw e; }
+            catch (Exception e) { out = ToolResult.error(e.toString()); }   // run 不抛受检异常，到不了这里
+            // 审计（内网浏览器方案 BR8）：一次调用一行摘要。browser.auditActualTargetUrl=true（默认）记动作页的真实地址——
+            // 在调用里面取的，不是调用结束后共用的 current 页；false 回 2.4.40 的旧口径（open 记要去的地址，其余记当前页面的）
+            BrowserAudit.note(browser, confirmGate, auditedUrl(session, action, args), name(), args, out.ok);
+            return out;
+        } finally {
+            actionTarget.remove();   // 无论审计、异常逃逸怎么走完都清掉，池化线程不会把上次 URL 留给下一次
+        }
     }
+
+    /** 这个工具的句柄当前绑定的页签（没绑是空串）：执行守卫算页签条带用 */
+    public String boundTargetId() { return handle == null || !handle.bound() ? "" : handle.targetId(); }
 
     private static String stringArg(JsonObject args, String key) {
         return args.has(key) && args.get(key).isJsonPrimitive() ? args.get(key).getAsString() : "";

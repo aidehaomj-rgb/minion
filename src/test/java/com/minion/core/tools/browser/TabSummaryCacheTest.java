@@ -272,8 +272,38 @@ public class TabSummaryCacheTest {
         config.path = noChrome; config.port = freePort; config.headless = true; config.timeoutMs = 1000;
         BrowserManager configured = new BrowserManager(config);
         try {
-            assertTrue("配了路径、端口上没有 Chrome 在监听：空清单（只查询，不去起进程）", TabSummaryCache.panelLoader(() -> configured).load().isEmpty());
+            // P2-2：端口没监听属于 /json IO 失败，必须抛出失败让缓存走「保留旧快照 + 3 次宽限」，不再吞成成功的空清单
+            try {
+                TabSummaryCache.panelLoader(() -> configured).load();
+                fail("端口没有 Chrome 监听时 pagesJson 的 IOException 应当向上抛，不当成成功的空清单");
+            } catch (IOException expected) { /* 预期 */ }
         } finally { configured.shutdown(); }
         assertNull("读清单不会把浏览器会话建出来", configured.existingSession());
+    }
+
+    /** P2-2：reset 递增代次——切会话前发出、还没回来的在飞加载结果绝不能回填进新会话的快照 */
+    @Test public void inFlightLoadFromBeforeResetCannotRepublishOldSessionRows() throws Exception {
+        final java.util.concurrent.CountDownLatch firstEntered = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch releaseFirst = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        TabSummaryCache cache = new TabSummaryCache(() -> {
+            int n = calls.incrementAndGet();
+            if (n == 1) {
+                firstEntered.countDown();
+                try { releaseFirst.await(5, java.util.concurrent.TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                return Arrays.asList(new String[][]{{"T-OLD", "旧会话页", "http://old/"}});
+            }
+            return Arrays.asList(new String[][]{{"T-NEW", "新会话页", "http://new/"}});
+        });
+        cache.start();
+        assertTrue(firstEntered.await(3, java.util.concurrent.TimeUnit.SECONDS));
+        cache.reset();
+        eventually("新会话的清单已经由新代次加载", () -> cache.rows().size() == 1 && "T-NEW".equals(cache.rows().get(0)[0]));
+        releaseFirst.countDown();
+        Thread.sleep(200);
+        assertEquals("旧代次迟到的清单被丢弃", "T-NEW", cache.rows().get(0)[0]);
+        assertEquals("http://new/", cache.rows().get(0)[2]);
+        cache.stop();
     }
 }

@@ -540,7 +540,7 @@ public class BrowserActionTool implements Tool {
         // 动作真正落在哪个页签上、那时那个页签的地址：在页签上下文里记下来（会话切回原来的页签之前）
         final String[] actual={"",""};
         ToolResult out;
-        try{out=BrowserTabHandle.around(handle,BrowserTabHandle.safeLabel(text(args,"action")),()->run(session,args,actual));}
+        try{out=BrowserTabHandle.around(handle,BrowserTabHandle.safeLabel(text(args,"action")),()->session.asToolOwner(handle==null?"":handle.ownerKey(),()->run(session,args,actual)));}
         catch(Exception e){out=errorResult(e);}
         if(BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction))
             out=closedLoopAfterRun(session,args,earlyAction,out,actionTabId,executed);
@@ -799,7 +799,7 @@ public class BrowserActionTool implements Tool {
             }else if(sw){
                 try{
                     String switched=s.switchTab(id,latch);
-                    if(handle!=null)handle.bind(id);
+                    if(handle!=null)s.bindHandleAndLease(handle,id);
                     actual[0]=id;actual[1]=s.currentPageUrl();
                     out.addProperty("switched",true);out.addProperty("bound",handle!=null&&handle.bound());
                     out.addProperty("message","已创建标签页: "+id+"；"+switched);
@@ -832,7 +832,7 @@ public class BrowserActionTool implements Tool {
             s.cursorNavStart("切换页签");
             String target=s.resolveTabRef(text(a,"targetId"),integer(a,"index",0),text(a,"opener"));
             String out=s.switchTab(target,latch);
-            if(handle!=null)handle.bind(target);
+            if(handle!=null)s.bindHandleAndLease(handle,target);
             actual[0]=target;actual[1]=s.currentPageUrl();
             // 切到另一个页签也告诉界面：首次用浏览器/子 Agent 复用已开页签时同样展开工作区并把画面跟过去
             if(!target.isEmpty()&&manager!=null)manager.pageOpened(handle);
@@ -979,8 +979,10 @@ public class BrowserActionTool implements Tool {
         }
         if(Arrays.asList("wait","wait_selector").contains(action))return ok(BrowserWait.state(a).isEmpty()?r.waitFor(selector,frame,ToolArguments.bool(a,"interactive",true),waitTimeout(a,action,s)):r.waitAction(action,timed(a,action,s)));   // 带 state 走新的（BR6），不带还是原来的
         if("wait_gone".equals(action))return ok(r.waitAction(action,timed(a,action,s)));
-        if(BrowserSession.FORM_ACTIONS.contains(action)){locateFirst(s,a,r);return outcome(r.act(action,a));}
-        if(Arrays.asList("click","type","select").contains(action)){if("click".equals(action))guardDangerousClick(s,a,false);locateFirst(s,a,r);return outcome(follow(s,a,r.act(action,a)));}
+        // 定位预算（显式 timeoutMs 在 act 内优先；否则站点 timeouts 优先、再快超时默认）直接传给 act 的定位段，回执仍按 10000ms 等
+        int locateBudget=defaultTimeout(action,s.currentSite(),cfg());
+        if(BrowserSession.FORM_ACTIONS.contains(action))return outcome(r.act(action,a,locateBudget));
+        if(Arrays.asList("click","type","select").contains(action)){if("click".equals(action))guardDangerousClick(s,a,false);return outcome(follow(s,a,r.act(action,a,locateBudget)));}
         if("text".equals(action))return ok(r.waitFor(selector,frame,false,waitTimeout(a,action,s)));
         if("table".equals(action)||"table_export".equals(action)){
             r.waitFor(selector,frame,false,waitTimeout(a,action,s));
@@ -1037,17 +1039,6 @@ public class BrowserActionTool implements Tool {
         if (given(a, "timeoutMs")) return integer(a, "timeoutMs", legacy);
         long ms = siteTimeoutOf(action, s);
         return ms >= BrowserSite.MIN_TIMEOUT_MS && ms <= BrowserSite.MAX_TIMEOUT_MS ? (int) ms : legacy;
-    }
-    /**
-     * 选择器路径的写动作（click / type / select / 富表单）交给 BrowserReliability.act 之前，先用短超时把目标等出来。
-     * act 里「定位」和「发出去之后等回执 / 等选项」共用同一个 timeoutMs：直接把它调短，慢页面的回执就等不到，多出一堆「结果不确定」的暂停。
-     * 所以这里只把定位的预算缩到 {@link #FAST_TIMEOUT_MS}，act 本身照旧按 10000 发。目标没等到是写前拒绝（带 noSideEffect）。
-     * 显式传了 timeoutMs、站点档案给这个动作记了默认值、或者 fastLocatorTimeout / reliabilityFastTimeout 关着的时候什么都不做
-     */
-    private void locateFirst(BrowserSession s, JsonObject a, BrowserReliability r) throws IOException {
-        if (given(a, "timeoutMs") || !cfg().fastLocatorTimeoutEnabled() || siteTimeoutOf(text(a, "action").toLowerCase(Locale.ROOT), s) > 0) return;
-        try { r.waitFor(text(a, "selector"), text(a, "frameSelector"), true, FAST_TIMEOUT_MS); }
-        catch (IOException notReady) { throw new BrowserSession.NotDispatched(notReady.getMessage()); }
     }
     private void guardDangerousCoordinate(BrowserSession s, JsonObject a, JsonObject target) throws IOException {
         BrowserPolicy policy = s.dangerPolicy();
@@ -1152,7 +1143,20 @@ public class BrowserActionTool implements Tool {
     public BrowserSite currentSite() {
         BrowserSession session=manager==null?fixed:manager.session();
         if(session==null)return null;
-        return handle!=null&&handle.bound()&&!handle.targetId().equals(session.currentTabId())?null:session.currentSite();
+        if(handle==null||!handle.bound()||handle.targetId().equals(session.currentTabId()))return session.currentSite();
+        // 句柄落在专属租约页（共享 current 在别的页）：按句柄那一页的地址匹配档案，不拿共享 current 当句柄页判据
+        String url=boundPageUrlQuietly(session,handle.targetId());
+        if(url.isEmpty())return null;
+        try{BrowserSiteStore store=session.sites();return store==null?null:store.match(url);}
+        catch(RuntimeException unreadable){return null;}
+    }
+
+    private static String boundPageUrlQuietly(BrowserSession s,String targetId){
+        String known=s.knownTabUrl(targetId);
+        if(known!=null&&!known.isEmpty())return known;
+        try{for(String[] row:s.tabSummaries())if(row.length>2&&targetId.equals(row[0])&&row[2]!=null&&!row[2].isEmpty())return row[2];}
+        catch(Exception ignored){}
+        return "";
     }
     /** 给 browser 子 Agent 系统提示词的那一段「当前站点档案」；没有档案 = 空串 */
     public String currentSiteNotice() {
@@ -1366,9 +1370,19 @@ public class BrowserActionTool implements Tool {
         }
         return out;
     }
-    /** site_save 按当前页面取默认值时看哪个页面：没绑页签、或固定 session 的用法 = 会话当前的页签（工具第一次用时就落在它上面）；绑了就只在会话正落在那个页签上时才算。不连接、不启动浏览器 */
+    /** site_save 按当前页面取默认值时看哪个页面：句柄绑在专属页上就取句柄那一页的地址/标题（扁平连接按 targetId 查页签清单或已知地址），
+     *  没绑页签或直连下绑的是会话当前页 = 会话当前的页签。不连接、不启动浏览器 */
     private String pageForDefaults(BrowserSession s,boolean title){
-        if(handle!=null&&handle.bound()&&!handle.targetId().equals(s.currentTabId()))return "";
+        if(handle!=null&&handle.bound()&&!handle.targetId().equals(s.currentTabId())){
+            if(s.isFlatten()){
+                String tid=handle.targetId();
+                try{for(String[] row:s.tabSummaries())if(row.length>2&&tid.equals(row[0]))return title?(row[1]==null?"":row[1]):(row[2]==null?"":row[2]);}
+                catch(IOException|RuntimeException unreachable){}
+                String known=s.knownTabUrl(tid);
+                return !title&&known!=null?known:"";
+            }
+            return "";
+        }
         return title?s.currentPageTitle():s.currentPageUrl();
     }
     /** 主机名的第一段当档案 id（oa.corp.local → oa）；点分十进制的地址整个算（127.0.0.1 → 127-0-0-1）；拼不出合法 id = 空串
@@ -1592,13 +1606,15 @@ public class BrowserActionTool implements Tool {
         String target=text(out.getAsJsonObject("newTab"),"targetId");
         if(target.isEmpty())return out;
         // 点击本身已经成功了：新页签刚开就自己关掉之类的情况，跟不过去就如实说跟不过去，不能把这次点击报成失败
-        try{s.switchTab(target,handle==null?null:handle.targetId());}
+        try{
+            s.switchTab(target,handle==null?null:handle.targetId());
+            if(handle!=null)s.bindHandleAndLease(handle,target);
+        }
         catch(IOException|RuntimeException gone){
             out.addProperty("followed",false);
             out.addProperty("followError",gone.getMessage()==null?gone.toString():gone.getMessage());
             return out;
         }
-        if(handle!=null)handle.bind(target);
         out.addProperty("followed",true);
         return out;
     }

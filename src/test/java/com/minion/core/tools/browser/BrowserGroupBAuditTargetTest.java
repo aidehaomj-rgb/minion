@@ -76,6 +76,21 @@ public class BrowserGroupBAuditTargetTest {
         assertEquals("2.4.40 记的是调用结束后会话当前页面的地址", "http://oa", lastAuditLine().get("origin").getAsString());
     }
 
+    /** P1-5：通用 currentPageUrl() 不被 lastCall 审计缓存污染；只关 auditActualTargetUrl 也完整回 2.4.40 审计/回执口径 */
+    @Test public void currentPageUrlIsPureSessionContextAndEitherAuditSwitchOffFallsBack() throws Exception {
+        twoSessions();
+        BrowserTabHandle b = new BrowserTabHandle();
+        assertTrue(rig.tool(b).execute(GroupBRig.json("action", "status", "targetId", "P2")).ok);
+        assertEquals("调用结束后同一线程的通用 currentPageUrl() 仍是会话当前页 P1 的地址，不是刚操作过的 P2", "http://oa/one", rig.session.currentPageUrl());
+        rig.config.auditActualTargetUrl = false;   // A 的开关关、B 的开关仍 true：AND 协同，回 2.4.40
+        ToolResult out = rig.tool(b).execute(GroupBRig.json("action", "status", "targetId", "P2"));
+        assertTrue(out.output, out.ok);
+        JsonObject receipt = new JsonParser().parseString(out.output).getAsJsonObject();
+        assertFalse("任一审计开关关掉后回执不带新 targetId 字段", receipt.has("targetId"));
+        assertEquals("审计记会话当前页 P1 的源", "http://oa", lastAuditLine().get("origin").getAsString());
+        assertEquals("http://oa/one", rig.session.currentPageUrl());
+    }
+
     /** Schema 里补声明的 expectTargetId / expectedObservationEpoch 真的把着关：对不上就不发（明确未执行） */
     @Test public void theClosedLoopGuardsRefuseATargetOrAnEpochThatDoesNotMatch() throws Exception {
         twoSessions();

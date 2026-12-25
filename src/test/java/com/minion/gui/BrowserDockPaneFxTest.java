@@ -158,8 +158,8 @@ public class BrowserDockPaneFxTest {
                 }
                 @Override public String needsYouLabel(String targetId) { return takenOver ? "浏览器由你接管中" : null; }
                 // 模拟只有基线入口的内核：类上继承来的真面板方法不读 takenOver，显式抛 UnsupportedOperationException 让网关回退基线分支
-                @Override public JsonObject panelTakeoverStatus() { throw new UnsupportedOperationException("baseline fake kernel"); }
-                @Override public JsonObject resumeFromPanel(String resolution) { throw new UnsupportedOperationException("baseline fake kernel"); }
+                @Override public JsonObject panelTakeoverStatus(String targetId, String ownerKey) { throw new UnsupportedOperationException("baseline fake kernel"); }
+                @Override public JsonObject resumeFromPanel(String targetId, String ownerKey, String resolution) { throw new UnsupportedOperationException("baseline fake kernel"); }
             };
             bindTabHandle("s1", handle);
         }

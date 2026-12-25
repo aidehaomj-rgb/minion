@@ -49,16 +49,16 @@ public class ReflectivePanelTakeoverGatewayTest {
     public static final class PanelStub extends BrowserSession {
         volatile JsonObject status = json("state", PAUSED_LOGIN, "latchState", "需要登录（验证码）", "userTakeover", "false");
         volatile JsonObject answer = json("ok", "true", "message", "已确认登录", "state", IDLE);
-        volatile String statusFailure, resumeFailure;
+        volatile String statusFailure, resumeFailure, lastTargetId, lastOwnerKey;
         final List<String> calls = Collections.synchronizedList(new ArrayList<String>());
         PanelStub() { super(new ChromeLauncher(noChrome(), 1, Paths.get("."), false, 1000), new CdpClient(1000, 1000)); }
-        public JsonObject panelTakeoverStatus() {
-            calls.add("status");
+        @Override public JsonObject panelTakeoverStatus(String targetId, String ownerKey) {
+            calls.add("status"); lastTargetId = targetId; lastOwnerKey = ownerKey;
             if (statusFailure != null) throw new IllegalStateException(statusFailure);
             return status.deepCopy();
         }
-        public JsonObject resumeFromPanel(String resolution) {
-            calls.add("resume:" + resolution);
+        @Override public JsonObject resumeFromPanel(String targetId, String ownerKey, String resolution) {
+            calls.add("resume:" + resolution); lastTargetId = targetId; lastOwnerKey = ownerKey;
             if (resumeFailure != null) throw new IllegalStateException(resumeFailure);
             return answer.deepCopy();
         }
@@ -70,8 +70,8 @@ public class ReflectivePanelTakeoverGatewayTest {
         volatile JsonObject latch = json("status", "ready");
         final List<String> calls = Collections.synchronizedList(new ArrayList<String>());
         BaselineStub() { super(new ChromeLauncher(noChrome(), 1, Paths.get("."), false, 1000), new CdpClient(1000, 1000)); }
-        @Override public JsonObject panelTakeoverStatus() { throw new UnsupportedOperationException("baseline kernel"); }
-        @Override public JsonObject resumeFromPanel(String resolution) { throw new UnsupportedOperationException("baseline kernel"); }
+        @Override public JsonObject panelTakeoverStatus(String targetId, String ownerKey) { throw new UnsupportedOperationException("baseline kernel"); }
+        @Override public JsonObject resumeFromPanel(String targetId, String ownerKey, String resolution) { throw new UnsupportedOperationException("baseline kernel"); }
         @Override public String needsYouLabel(String targetId) { return label; }
         @Override public synchronized JsonObject latchState() { calls.add("latch"); return latch.deepCopy(); }
         @Override public synchronized <T> T withHandle(BrowserTabHandle handle, TabCall<T> call) throws IOException {
@@ -90,8 +90,8 @@ public class ReflectivePanelTakeoverGatewayTest {
     /** 合并后的内核类上已有面板方法，但会话显式抛 UnsupportedOperationException 不支持：不抛到面板，回退基线状态与恢复，被拒原因原样带回 */
     @Test public void aSessionWithoutThePanelMethodsStillGivesAStatusAndNeverThrows() throws Exception {
         BrowserSession bare = new BrowserSession(new ChromeLauncher(noChrome(), 1, Paths.get("."), false, 1000), new CdpClient(1000, 1000)) {
-            @Override public JsonObject panelTakeoverStatus() { throw new UnsupportedOperationException("baseline kernel"); }
-            @Override public JsonObject resumeFromPanel(String resolution) { throw new UnsupportedOperationException("baseline kernel"); }
+            @Override public JsonObject panelTakeoverStatus(String targetId, String ownerKey) { throw new UnsupportedOperationException("baseline kernel"); }
+            @Override public JsonObject resumeFromPanel(String targetId, String ownerKey, String resolution) { throw new UnsupportedOperationException("baseline kernel"); }
         };
         assertTrue("方法在合并后的 BrowserSession 类上存在，但运行时显式不支持会回退", ReflectivePanelTakeoverGateway.hasPanelApi(bare));
         JsonObject view = gateway.status(bare, null);
@@ -162,7 +162,11 @@ public class ReflectivePanelTakeoverGatewayTest {
         PanelStub stub = new PanelStub();
         assertTrue(ReflectivePanelTakeoverGateway.hasPanelApi(stub));
 
-        JsonObject view = gateway.status(stub, null);
+        BrowserTabHandle boundTab = new BrowserTabHandle();
+        boundTab.bind("T-PANEL-TAB"); boundTab.own("sess-PANEL");
+        JsonObject view = gateway.status(stub, boundTab);
+        assertEquals("T-PANEL-TAB", stub.lastTargetId);
+        assertEquals("sess-PANEL", stub.lastOwnerKey);
         assertEquals(PAUSED_LOGIN, text(view, "state"));
         assertEquals("需要登录（验证码）", text(view, "latchState"));
         assertFalse(view.get("userTakeover").getAsBoolean());
@@ -174,6 +178,11 @@ public class ReflectivePanelTakeoverGatewayTest {
         assertEquals("已确认登录", text(out, "message"));
         assertEquals(IDLE, text(out, "state"));
         assertEquals("口径原样带给内核", Arrays.asList("status", "resume:confirm_login"), stub.calls);
+        JsonObject outScoped = gateway.resume(stub, boundTab, "applied");
+        assertTrue(outScoped.get("ok").getAsBoolean());
+        assertEquals("T-PANEL-TAB", stub.lastTargetId);
+        assertEquals("sess-PANEL", stub.lastOwnerKey);
+        assertTrue(stub.calls.contains("resume:applied"));
 
         stub.resumeFailure = "内核自己出的事故";
         try {

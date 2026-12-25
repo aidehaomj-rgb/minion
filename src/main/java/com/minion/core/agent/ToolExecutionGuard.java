@@ -133,13 +133,45 @@ public final class ToolExecutionGuard {
         return Arrays.asList("Browser","BrowserAction","BrowserEval","BrowserDebug","BrowserScreenshot")
                 .contains(name);
     }
+    /** 这个对话浏览器句柄当前绑定的 targetId（由 AgentLoop / SubAgentLoop 接上工具句柄；没接或没绑 = 空串） */
+    private volatile java.util.function.Supplier<String> browserHandleTarget;
+
+    /** 接上本对话浏览器工具句柄的 targetId 来源：守卫没带显式 targetId 的写动作也按实际句柄页算条带 */
+    public void browserHandleTarget(java.util.function.Supplier<String> supplier) { this.browserHandleTarget = supplier; }
+
+    /** 便捷接线：从本对话工具注册表里的 BrowserAction / Browser 工具读句柄当前绑定的 targetId */
+    public void bindBrowserHandleTarget(ToolRegistry registry) {
+        if (registry == null) return;
+        browserHandleTarget(() -> {
+            Tool action = registry.get("BrowserAction");
+            if (action instanceof com.minion.core.tools.browser.BrowserActionTool)
+                return ((com.minion.core.tools.browser.BrowserActionTool) action).boundTargetId();
+            Tool browser = registry.get("Browser");
+            if (browser instanceof com.minion.core.tools.browser.BrowserTool)
+                return ((com.minion.core.tools.browser.BrowserTool) browser).boundTargetId();
+            return "";
+        });
+    }
+
+    /** 实际目标页：显式 targetId 优先，否则本对话句柄已绑定的 targetId；都拿不到是空串 */
+    private String resolvedBrowserTarget(JsonObject args){
+        String target=primitiveText(args,"targetId");
+        if(target!=null&&!target.trim().isEmpty())return target.trim();
+        java.util.function.Supplier<String> supplier=browserHandleTarget;
+        if(supplier!=null){
+            try{String bound=supplier.get();if(bound!=null&&!bound.trim().isEmpty())return bound.trim();}
+            catch(RuntimeException ignored){}
+        }
+        return "";
+    }
+
     /**
-     * 按页签分条带时这个写调用算在哪一条上：带了 targetId 按那个页签；没带按发起调用的这个对话
-     * （守卫一个对话一份；开了专属页签时各对话各有自己的页签，等价于按页签）
+     * 按页签分条带时这个写调用算在哪一条上：按解析出的实际目标页（显式 targetId 或句柄已绑页）算 "tab:..."；
+     * 实在解析不出页签（还没绑）才退回本对话守卫键
      */
     private String browserStripeKey(JsonObject args){
-        String target=primitiveText(args,"targetId");
-        return target!=null&&!target.trim().isEmpty()?"tab:"+target.trim():"session:"+System.identityHashCode(this);
+        String target=resolvedBrowserTarget(args);
+        return !target.isEmpty()?"tab:"+target:"session:"+System.identityHashCode(this);
     }
     /** 只读清单里其实会动页面的三个 BrowserAction：scroll（滚视口）、paginate（点下一页）、manual_takeover（写暂停闩锁）——按写调用上条带 */
     private static boolean browserWriteDespiteReadOnly(String name,JsonObject args){
@@ -361,7 +393,7 @@ public final class ToolExecutionGuard {
         boolean browserAcquired=false,gateAcquired=false;
         ReentrantLock browserStripe=null;boolean browserStripeAcquired=false;
         Boolean browserReadOnlyMark=null;
-        String browserTarget=primitiveText(args,"targetId");
+        String browserTarget=browserCall?resolvedBrowserTarget(args):primitiveText(args,"targetId");
         // 读动作（scroll / paginate / manual_takeover 这三个会动页面的除外）在按页签分条带时不占任何锁
         boolean browserReadOnlyCall=browserCall&&readOnly(tool,args)&&!browserWriteDespiteReadOnly(tool.name(),args);
         try {

@@ -12,15 +12,19 @@ import static org.junit.Assert.*;
 public class BrowserReliabilityGTest {
     private static JsonObject args(String s){return JsonParser.parseString(s).getAsJsonObject();}
     private static class SimulatedSession extends BrowserSession {
-        boolean auth, failAction, noReceipt, clicked; int actions,probes,hiddenProbes; String version="v1",lastExpression;
+        boolean auth, failAction, noReceipt, clicked, neverVisible; int actions,probes,hiddenProbes; String version="v1",lastExpression,revSuffix="",docEpoch,targetStamp;
+        com.minion.core.tools.browser.BrowserSite site;
         SimulatedSession(){super(null,new CdpClient(100,100));}
+        @Override public BrowserSite currentSite(){return site;}
         @Override synchronized String inspect(String expression)throws IOException{
             lastExpression=expression;
             if(expression.contains("e.click();")||expression.contains("pd.set")){
                 actions++;if(failAction)throw new IOException("CDP命令超时，服务端可能已执行");clicked=true;return "{executed:true}";
             }
-            probes++;boolean done=expression.contains("deepQueryAll(d,\"#done\")");boolean visible=done?clicked&&!noReceipt:probes>hiddenProbes;
-            JsonObject o=new JsonObject();o.addProperty("pageVersion",version);o.addProperty("visible",visible);o.addProperty("interactive",visible);o.addProperty("disabled",false);o.addProperty("matches",visible?1:0);o.addProperty("authRequired",auth);o.addProperty("text",done?"saved":"anchor");o.addProperty("url","http://127.0.0.1/site");return o.toString();
+            probes++;boolean done=expression.contains("deepQueryAll(d,\"#done\")");boolean visible=!neverVisible&&(done?clicked&&!noReceipt:probes>hiddenProbes);
+            JsonObject o=new JsonObject();o.addProperty("pageVersion",version+revSuffix);o.addProperty("visible",visible);o.addProperty("interactive",visible);o.addProperty("disabled",false);o.addProperty("matches",visible?1:0);o.addProperty("authRequired",auth);o.addProperty("text",done?"saved":"anchor");o.addProperty("url","http://127.0.0.1/site");
+            if(docEpoch!=null){o.addProperty("docEpoch",docEpoch);o.addProperty("targetStamp",targetStamp==null?"":targetStamp);}
+            return o.toString();
         }
     }
     private JsonObject click(){return args("{action:'click',selector:'#submit',expectedVersion:'v1',receiptSelector:'#done',receiptText:'saved',timeoutMs:100}");}
@@ -43,6 +47,53 @@ public class BrowserReliabilityGTest {
         ToolResult first=t.execute(click());assertTrue(first.output,first.ok);assertTrue(first.output,first.output.contains("executed_receipt_unverified"));
         ToolResult again=t.execute(click());assertFalse("同一下不重放",again.ok);assertTrue("挡回去的是「没执行」",again.noSideEffect);assertTrue(again.output,again.output.contains("没有再点"));
         assertEquals(1,s.actions);assertEquals("ready",s.automationState().get("status").getAsString());}
+    /** P1-4：站点 click 定位预算真传进 act 的定位段，但没显式传 timeoutMs 时回执等待仍是 10000ms（不被缩成 1000ms） */
+    @Test public void siteLocatorTimeoutReachesActLocatorButReceiptWaitStaysTenSeconds() throws Exception {
+        SimulatedSession missing=new SimulatedSession();
+        missing.neverVisible=true;
+        BrowserSite site=BrowserSite.of("t","t","http://127.0.0.1");
+        site.timeouts.put("click",1000L);missing.site=site;
+        BrowserActionTool tool=new BrowserActionTool(missing);
+        long t0=System.nanoTime();
+        ToolResult notFound=tool.execute(args("{action:'click',selector:'#missing',expectedVersion:'v1',receiptSelector:'#done'}"));
+        long locateMs=(System.nanoTime()-t0)/1000000L;
+        assertFalse(notFound.ok);assertTrue(notFound.noSideEffect);
+        assertEquals("定位没发出点击",0,missing.actions);
+        assertTrue("站点 click 定位超时 1000ms 生效，没退成全局 3000ms（实际 "+locateMs+"ms）",locateMs>=900&&locateMs<2800);
+
+        SimulatedSession slowReceipt=new SimulatedSession();slowReceipt.noReceipt=true;slowReceipt.site=site;
+        long t1=System.nanoTime();
+        ToolResult soft=new BrowserActionTool(slowReceipt).execute(args("{action:'click',selector:'#submit',expectedVersion:'v1',receiptSelector:'#done',receiptText:'saved'}"));
+        long totalMs=(System.nanoTime()-t1)/1000000L;
+        assertTrue(soft.output,soft.ok);
+        assertTrue(soft.output,soft.output.contains("executed_receipt_unverified")&&soft.output.contains("\"needsVerification\":true"));
+        assertTrue("回执等待没被站点 1000ms 定位预算缩掉（实际 "+totalMs+"ms）",totalMs>=9000&&totalMs<20000);
+    }
+
+    /** P2-4：软降级防重放按 docEpoch+targetStamp 比对，页面无关 rev 改动（pageVersion 变了、目标没换文档没换）仍挡住同一下重放 */
+    @Test public void softDegradedReplayGuardIgnoresUnrelatedRevChanges() {
+        SimulatedSession s=new SimulatedSession();s.noReceipt=true;s.docEpoch="doc-1";s.targetStamp="stamp-a";
+        BrowserActionTool t=new BrowserActionTool(s);
+        ToolResult first=t.execute(click());
+        assertTrue(first.output,first.ok);assertTrue(first.output,first.output.contains("needsVerification"));
+        s.revSuffix="-rev-changed";
+        JsonObject retry=click();retry.addProperty("expectedVersion","v1-rev-changed");
+        ToolResult again=t.execute(retry);
+        assertFalse(again.output,again.ok);assertTrue(again.noSideEffect);assertTrue(again.output,again.output.contains("没有再点"));
+        assertEquals(1,s.actions);
+    }
+
+    @Rule public org.junit.rules.TemporaryFolder tmpLedger=new org.junit.rules.TemporaryFolder();
+    /** P2-4：软降级结果在步骤账本里记为待核实（非普通成功 ok=true/completed），但也不写入阻断重试的 pendingMutations */
+    @Test public void softDegradedReceiptIsPendingVerificationInStepLedger() throws Exception {
+        com.minion.core.agent.ReliabilityService ledger=new com.minion.core.agent.ReliabilityService(new Workspace(tmpLedger.getRoot().getAbsolutePath()),"sess-soft");
+        com.minion.core.agent.ReliabilityService.Step step=ledger.start("task-1","root","BrowserAction",args("{action:'click'}"),true);
+        ledger.finish(step,ToolResult.success("{\"status\":\"executed_receipt_unverified\",\"needsVerification\":true}"));
+        assertFalse(step.ok);assertEquals("pending_verification",step.state);
+        assertEquals("待核实状态也持久化", "pending_verification", ledger.steps().get(0).state);
+        assertEquals("轻量设计：不写入阻断重试的 pendingMutations",0,ledger.unresolved("task-1").size());
+    }
+
     @Test public void receiptTimeoutStillLatchesWhenOldSwitchIsOn(){SimulatedSession s=new SimulatedSession();s.noReceipt=true;
         com.minion.core.tools.plugin.BrowserConfig legacy=new com.minion.core.tools.plugin.BrowserConfig();legacy.receiptTimeoutPause=true;s.adoptConfig(legacy);
         BrowserActionTool t=new BrowserActionTool(s);assertFalse(t.execute(click()).ok);assertFalse(t.execute(click()).ok);assertEquals(1,s.actions);

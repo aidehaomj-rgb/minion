@@ -173,6 +173,28 @@ public class ToolExecutionGuardBrowserLockTest {
         assertTrue(otherCall.get(3, TimeUnit.SECONDS).ok);
     }
 
+    /** P2-3：没带显式 targetId 时按句柄实际绑定的 targetId 解析条带（跨守卫实例同一页互斥、TAB_BUSY 带真实 targetId），显式 targetId 优先 */
+    @Test public void handleBoundTargetIsUsedForStripeAndTabBusyReceiptWhenArgsOmitTargetId() throws Exception {
+        ToolExecutionGuard g1 = conversation(), g2 = conversation();
+        g1.browserHandleTarget(() -> "T-HANDLE");
+        g2.browserHandleTarget(() -> "T-HANDLE");
+        Held holder = new Held("BrowserAction", false, true);
+        Future<ToolResult> holding = pool.submit(() -> g1.execute(holder, call("click", null)));
+        assertTrue(holder.entered.await(3, TimeUnit.SECONDS));
+        Held rival = new Held("BrowserAction", false);
+        ToolResult busy = g2.execute(rival, call("type", null));
+        assertFalse(busy.ok);
+        assertTrue(busy.output, busy.output.contains(TAB_BUSY));
+        assertEquals("T-HANDLE", new com.google.gson.JsonParser().parse(busy.output).getAsJsonObject().get("targetId").getAsString());
+        assertEquals(0, rival.runs.get());
+        // 显式 targetId 优先于句柄绑定：另一个页签上的写不被这条带挡住
+        g2.browserHandleTarget(() -> "T-HANDLE");
+        Future<ToolResult> otherTab = pool.submit(() -> g2.execute(new Held("BrowserAction", false), call("click", "T-OTHER")));
+        assertTrue(otherTab.get(2, TimeUnit.SECONDS).ok);
+        holder.release.countDown();
+        assertTrue(holding.get(3, TimeUnit.SECONDS).ok);
+    }
+
     @Test public void globalLegacyKeepsOneLockForTheWholeBrowser() throws Exception {
         config.lockMode = "globalLegacy";
         // 旧口径下连「读」都抢全局锁：别的页签上的写调用也要等

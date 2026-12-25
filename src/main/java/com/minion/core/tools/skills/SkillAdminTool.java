@@ -151,9 +151,13 @@ public final class SkillAdminTool implements Tool {
         int bodyStart=bodyStartOf(existing);
         String body=existing.substring(bodyStart);
         boolean found=findSection(body,section)!=null;
+        String updated=existing.substring(0,bodyStart)+appendToSection(body,section,content);
+        long bytes=updated.getBytes(StandardCharsets.UTF_8).length;
+        if(bytes>MAX_SKILL_BYTES)return ToolResult.error("追加后技能 SKILL.md 会超过 10MB 总上限（约 "+(bytes/1024/1024)+"MB），没有保存；请精简或另建技能");
         String version=backup(name,dir,action);
-        AtomicFiles.writeText(file,existing.substring(0,bodyStart)+appendToSection(body,section,content),StandardCharsets.UTF_8);
-        return ToolResult.success((found?"已追加到技能 ":"技能 "+name+" 里没有这个小节，已在末尾新建并追加到 ")+name+" 的小节「"+section+"」: "+file
+        AtomicFiles.writeText(file,updated,StandardCharsets.UTF_8);
+        return ToolResult.success((found?"已追加到技能 "+name+" 的小节「"+section+"」: "
+                :"技能 "+name+" 没有小节「"+section+"」，已在末尾新建并追加: ")+file
                 +(version.isEmpty()?"":"；修改前版本: "+version)+"。frontmatter 和别的小节没有动；请用validate/audit校验，新建会话后生效");
     }
     /** frontmatter（连同定界符、可能带着的 BOM）到哪儿为止：正文第一个字符的下标。没有闭合的 frontmatter = 整个文件都算正文 */

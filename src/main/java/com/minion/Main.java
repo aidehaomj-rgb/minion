@@ -86,6 +86,9 @@ public class Main {
 
         // 全局技能目录（所有工作空间/模型共用）
         String skillsDir = Paths.get(config.skillsDir()).toAbsolutePath().normalize().toString();
+        // 内置技能正文是这一次扫描的快照：先把 tools.json 里 browser 的 disciplinePrompt / fastLocatorTimeout / skillAdminAppendEnabled
+        // 同步进 BuiltinSkills / SkillAdminTool 静态开关（与浏览器插件是否启用无关），再 scanWithBuiltins
+        com.minion.core.tools.plugin.ToolStore.loadBrowserConfigQuietly(jarDir).publishGlobals();
         SkillManager skillManager = new SkillManager(skillsDir);
         List<Skill> skills = skillManager.scanWithBuiltins();
 

@@ -104,9 +104,9 @@ public final class TabSummaryCache {
             String path = config.path == null ? "" : config.path.trim();
             if (!path.isEmpty() || config.attach) {
                 try {
+                    // pagesJson() 的 IOException 直接向上抛给缓存计失败：偶发一次抖动保留上一份好清单，连续失败达到宽限才判不可用；
+                    // 不吞成「成功的空清单」误判页签已关（RuntimeException 是启动器参数本身拼不出，才回退会话清单）
                     return parsePages(new ChromeLauncher(path, config.port, Paths.get(config.userDataDir), config.headless, config.timeoutMs, config.attach).pagesJson());
-                } catch (IOException chromeNotListening) {
-                    return Collections.<String[]>emptyList();
                 } catch (RuntimeException launcherNotUsable) { /* 配置拼不出启动器：走会话的清单 */ }
             }
             BrowserSession session = manager.existingSession();   // 纯内存
@@ -190,11 +190,15 @@ public final class TabSummaryCache {
         start();
     }
 
-    /** 换了会话：清单从没加载过的状态重新来（镜像在下一次加载之前不拿旧清单判断页签在不在） */
+    /** 换了会话：递增代次（在飞的旧会话加载回来后会被丢弃）、清单从没加载过的状态重新来，并另起新代次线程 */
     public void reset() {
-        failures = 0;
-        problemReported = false;
-        snapshot = new Snapshot(Collections.<String[]>emptyList(), 0L, false);
+        synchronized (life) {
+            generation++;
+            failures = 0;
+            problemReported = false;
+            snapshot = new Snapshot(Collections.<String[]>emptyList(), 0L, false);
+            worker = null;   // 旧 worker 看到 generation 变了会自己退；refresh 按新代次另起线程
+        }
         refresh();
     }
 
@@ -233,11 +237,11 @@ public final class TabSummaryCache {
                 publish(rows, System.currentTimeMillis(), true, null);
             } catch (IOException | RuntimeException problem) {
                 if (!active || generation != mine) return;
+                String why = problem.getMessage() == null || problem.getMessage().trim().isEmpty() ? problem.getClass().getSimpleName() : problem.getMessage().trim();
                 int failed = failures + 1;
                 failures = failed;
                 Snapshot previous = snapshot;
-                String first = problemReported ? null : problem.getMessage() == null || problem.getMessage().trim().isEmpty()
-                        ? problem.getClass().getSimpleName() : problem.getMessage().trim();
+                String first = problemReported ? null : why;
                 problemReported = true;
                 publish(previous.rows(), previous.loadedAtMs(), failed < UNAVAILABLE_AFTER, first);
             }

@@ -292,6 +292,7 @@ final class WorkspaceRegistry {
             manager.notifySessionDeleted(h);
             if (h.running) { h.loop.interrupt(); hasRunning = true; } // 终止运行中循环（stop 语义）
             SessionManager.shutdownSessionTools(h);
+            manager.releaseBrowserTabLease(h.id);
             if (h.isLoaded()) { SessionManager.retireTrace(h); h.loop.shutdown(); }   // 先停时间轴再停循环：晚到的回调不能把文件写回来（P1 #37）
             h.pool.shutdownNow();
             h.closeAll(); // 工作空间删除即释放其全部会话的 LLM 客户端（当前 + 待回收）

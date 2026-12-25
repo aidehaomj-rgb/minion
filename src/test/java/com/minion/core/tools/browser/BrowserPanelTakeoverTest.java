@@ -2,6 +2,7 @@ package com.minion.core.tools.browser;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.minion.core.tools.ToolResult;
 import com.minion.core.tools.Workspace;
 import com.minion.core.tools.plugin.BrowserManager;
@@ -347,6 +348,35 @@ public class BrowserPanelTakeoverTest {
         // 没带会话号的那一路按「最近的调用是谁」算范围：setUp 里最后用的是 B，所以停的是 B，A 照常
         assertFalse("被接管那个对话的模型动作停下", act(b, refresh()).ok);
         assertTrue(act(a, refresh()).ok);
+    }
+
+    /** P1-8：sessionTabs 下 A 开启人工接管，B 会话在自己页签上的 switch_tab / new_tab / close_tab / open / click 一概不被 A 的接管误拦 */
+    @Test public void sessionTabsTakeoverOnADoesNotBlockBSwitchNewOrCloseTabActions() throws Exception {
+        String spare = session.createTab("http://oa.corp/spare");
+        assertNotNull(spare);
+        manager.pauseForUserTakeover("sess-A");
+        assertEquals(USER_TAKEOVER, status("sess-A").get("state").getAsString());
+
+        BrowserActionTool bTool = new BrowserActionTool(manager, new Workspace(tmp.getRoot().toString()), b, null);
+        ToolResult sw = bTool.execute(json("action", "switch_tab", "targetId", spare));
+        assertTrue("B switch_tab 不被 A 接管误拦：" + sw.output, sw.ok);
+        ToolResult nt = bTool.execute(json("action", "new_tab", "value", "http://oa.corp/b-new", "switch", true));
+        assertTrue("B new_tab 不被误拦：" + nt.output, nt.ok);
+        String bNewTab = new JsonParser().parseString(nt.output).getAsJsonObject().get("targetId").getAsString();
+        assertFalse(bNewTab.isEmpty());
+        ToolResult close = bTool.execute(json("action", "close_tab", "targetId", spare));
+        assertTrue("B close_tab 不被误拦：" + close.output, close.ok);
+        ToolResult openB = open(b, "http://oa.corp/b-after");
+        assertTrue("B open 不被误拦：" + openB.output, openB.ok);
+        assertTrue("B refresh 不被误拦：" + act(b, refresh()).output, act(b, refresh()).ok);
+
+        BrowserActionTool aTool = new BrowserActionTool(manager, new Workspace(tmp.getRoot().toString()), a, null);
+        ToolResult aAct = act(a, refresh());
+        assertFalse("A 自己的动作仍被接管暂停", aAct.ok);
+        assertTrue(aAct.output, aAct.output.contains("用户正在接管"));
+        ToolResult aSw = aTool.execute(json("action", "switch_tab", "targetId", bNewTab));
+        assertFalse("A 在接管期间也不能 switch_tab 溜走（若是被接管闸口拦）", aSw.ok);
+        assertTrue(aSw.output, aSw.output.contains("用户正在接管"));
     }
 
     @Test public void aWaitThatIsAlreadyRunningEndsAsSoonAsTheUserTakesOver() throws Exception {

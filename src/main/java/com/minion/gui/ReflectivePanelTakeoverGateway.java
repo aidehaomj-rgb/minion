@@ -7,18 +7,16 @@ import com.minion.core.tools.browser.BrowserTabHandle;
 import com.minion.core.tools.plugin.BrowserManager;
 
 import java.io.IOException;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
 
 /**
- * {@link PanelTakeoverGateway} 的生产实现：按方法名去调内核（{@link BrowserSession}）上的面板入口，面板和内核可以分开合入——
- * 内核已经有了就用新的，还没有就退回它原来的公开方法，面板两边都能用。调的两个方法名是和内核那一边约定的：
+ * {@link PanelTakeoverGateway} 的生产实现：调内核（{@link BrowserSession}）上的带作用域面板入口（按本面板的 targetId 与 ownerKey 算，
+ * 绝不调看全局 lastCallTab 的无参 / 单参重载，免得跨会话读错页、解错闩锁）。调的两个重载是和内核约定的：
  * <ul>
- *   <li>{@code public JsonObject panelTakeoverStatus()}：{state, latchState, userTakeover}；</li>
- *   <li>{@code public JsonObject resumeFromPanel(String resolution)}：resolution 是 "" / applied / not_applied / confirm_login，返回 {ok, message, state}。</li>
+ *   <li>{@code public JsonObject panelTakeoverStatus(String targetId, String ownerKey)}：{state, latchState, userTakeover}；</li>
+ *   <li>{@code public JsonObject resumeFromPanel(String targetId, String ownerKey, String resolution)}：resolution 是 "" / applied / not_applied / confirm_login，返回 {ok, message, state}。</li>
  * </ul>
  *
  * <p>内核还没有这两个方法、或者调用方显式以 {@link UnsupportedOperationException} 声明不支持面板入口时（基线 / 兼容回退）：状态由基线公开的方法拼出来——先问 {@link BrowserSession#needsYouLabel}（纯内存、不拿会话的锁），
@@ -35,61 +33,45 @@ public final class ReflectivePanelTakeoverGateway implements PanelTakeoverGatewa
     private static final Set<String> STATES = new HashSet<String>(Arrays.asList(
             IDLE, USER_TAKEOVER, PAUSED_LOGIN, UNCERTAIN_WRITE, PAUSED_OTHER));
 
-    /** 内核有没有面板专用的状态入口 */
+    /** 内核有没有带作用域的面板状态入口（无参 / 单参重载看全局 lastCallTab，跨会话会串页，不走） */
     public static boolean hasPanelApi(BrowserSession session) {
         if (session == null) return false;
         try {
-            session.getClass().getMethod(STATUS_METHOD);
+            session.getClass().getMethod(STATUS_METHOD, String.class, String.class);
+            session.getClass().getMethod(RESUME_METHOD, String.class, String.class, String.class);
             return true;
         } catch (NoSuchMethodException | RuntimeException notThere) { return false; }
     }
 
     @Override public JsonObject status(BrowserSession session, BrowserTabHandle tab) {
         if (session == null) return view(IDLE, "", false, false, "");
-        Method entry;
+        String targetId = tab != null && tab.bound() ? tab.targetId() : "";
+        String ownerKey = tab != null && tab.ownerKey() != null ? tab.ownerKey() : "";
         try {
-            entry = session.getClass().getMethod(STATUS_METHOD);
-        } catch (NoSuchMethodException baselineKernel) {
+            JsonObject out = session.panelTakeoverStatus(targetId, ownerKey);
+            if (out != null) return normalize(out);
+        } catch (UnsupportedOperationException baselineKernel) {
             return baselineStatus(session, tab);
-        } catch (RuntimeException cannotLook) {
-            return baselineStatus(session, tab);
-        }
-        try {
-            Object out = invoke(entry, session);
-            if (out instanceof JsonObject) return normalize((JsonObject) out);
-        } catch (InvocationTargetException | RuntimeException kernelFailed) {
+        } catch (RuntimeException kernelFailed) {
             DiagnosticLog.info("browser", "panelTakeoverStatus 没有给出结果，退回基线状态: " + kernelFailed.getMessage());
-        } catch (ReflectiveOperationException cannotCall) {
-            DiagnosticLog.info("browser", "panelTakeoverStatus 调不了，退回基线状态: " + cannotCall.getMessage());
         }
         return baselineStatus(session, tab);
     }
 
     @Override public JsonObject resume(BrowserSession session, BrowserTabHandle tab, String resolution) throws IOException {
         if (session == null) return result(false, "浏览器插件没有配置", "");
-        Method entry;
+        String targetId = tab != null && tab.bound() ? tab.targetId() : "";
+        String ownerKey = tab != null && tab.ownerKey() != null ? tab.ownerKey() : "";
         try {
-            entry = session.getClass().getMethod(RESUME_METHOD, String.class);
-        } catch (NoSuchMethodException baselineKernel) {
+            JsonObject out = session.resumeFromPanel(targetId, ownerKey, resolution == null ? "" : resolution);
+            return out != null ? out : result(true, "", "");
+        } catch (UnsupportedOperationException baselineKernel) {
+            DiagnosticLog.info("browser", "resumeFromPanel 不支持，退回基线恢复");
             return baselineResume(session, tab);
-        } catch (RuntimeException cannotLook) {
-            return baselineResume(session, tab);
-        }
-        try {
-            Object out = invoke(entry, session, resolution == null ? "" : resolution);
-            return out instanceof JsonObject ? (JsonObject) out : result(true, "", "");
-        } catch (InvocationTargetException kernelRefused) {
-            Throwable cause = kernelRefused.getCause();
-            // 显式声明不支持面板恢复（如只提供基线入口的内核 / 替身）：退回基线恢复，不当成内核事故抛给面板
-            if (cause instanceof UnsupportedOperationException) {
-                DiagnosticLog.info("browser", "resumeFromPanel 不支持，退回基线恢复");
-                return baselineResume(session, tab);
-            }
-            if (cause instanceof IOException) throw (IOException) cause;
-            throw new IOException(cause == null || cause.getMessage() == null ? String.valueOf(cause) : cause.getMessage());
-        } catch (ReflectiveOperationException cannotCall) {
-            DiagnosticLog.info("browser", "resumeFromPanel 调不了，退回基线恢复: " + cannotCall.getMessage());
-            return baselineResume(session, tab);
+        } catch (IOException kernelIo) {
+            throw kernelIo;
+        } catch (RuntimeException kernelFailed) {
+            throw new IOException(kernelFailed.getMessage() == null ? String.valueOf(kernelFailed) : kernelFailed.getMessage(), kernelFailed);
         }
     }
 
@@ -97,16 +79,6 @@ public final class ReflectivePanelTakeoverGateway implements PanelTakeoverGatewa
     @Override public JsonObject requestTakeover(BrowserManager manager, String sessionId) throws IOException {
         if (manager == null) throw new IOException("浏览器插件没有配置");
         return manager.pauseForUserTakeover(sessionId);
-    }
-
-    /** 会话是别的包里的非公开子类、方法自己声明的那种：放行再调一次（同一个进程里，不涉及模块） */
-    private static Object invoke(Method method, Object target, Object... args) throws ReflectiveOperationException {
-        try {
-            return method.invoke(target, args);
-        } catch (IllegalAccessException notAccessible) {
-            method.setAccessible(true);
-            return method.invoke(target, args);
-        }
     }
 
     /** 内核给的状态：认不出的 state 不当成空闲（按「别的暂停」算，多说一句、不乱放行） */

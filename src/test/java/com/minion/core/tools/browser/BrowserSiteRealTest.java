@@ -509,10 +509,11 @@ public class BrowserSiteRealTest {
             assertTrue(tool.execute(json("action", "new_tab", "value", fixtures.url("/danger.html"), "switch", true)).ok);
             assertFalse("会话当前页签换成了新页签", bound.equals(status().get("tab").getAsString()));
             assertEquals("新页签上自己是有档案的", "oa", status().getAsJsonObject("site").get("id").getAsString());
+            // P2-1 后：currentSite 按工具句柄实际绑定的页（bound，danger.html 属于 oa）取档案，而不是因句柄-less 当前页切到别的页就丢空
             child.addTurn("看完了");
             runChild(loop, "browser");
             assertEquals(5, child.requests.size());
-            assertFalse(lastSystem(child).contains("[当前站点档案"));
+            assertTrue("按句柄绑定的页取站点档案（bound 在 oa 站），不被句柄外的当前页签带偏", lastSystem(child).contains("办公OA（oa）"));
             assertTrue(tool.execute(json("action", "switch_tab", "targetId", bound)).ok);
             child.addTurn("看完了");
             runChild(loop, "browser");

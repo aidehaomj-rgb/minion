@@ -57,6 +57,17 @@ public class ToolStore {
         this.credentials = credentials;
     }
 
+    /** 启动早期（内置技能扫描前）只读 tools.json 的 browser 段同步静态开关用：不建文件、不备份、不触碰凭据；缺失/损坏回默认 */
+    public static BrowserConfig loadBrowserConfigQuietly(Path jarDir) {
+        try {
+            Path file = jarDir.resolve(FILE_NAME);
+            if (!Files.isRegularFile(file)) return new BrowserConfig();
+            String json = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+            Root root = new Gson().fromJson(json, Root.class);
+            return root != null && root.browser != null ? root.browser : new BrowserConfig();
+        } catch (Exception unreadable) { return new BrowserConfig(); }
+    }
+
     /** jar 同目录 tools.json；缺失生成默认；损坏备份 .bak 后重建。不接密钥库：凭据按明文读写 */
     public static ToolStore load(Path jarDir) {
         return load(jarDir, null, true);

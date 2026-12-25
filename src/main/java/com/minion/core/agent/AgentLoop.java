@@ -653,6 +653,7 @@ public class AgentLoop {
         // §1.1 恢复会话成本快照（同会话实例往返；非法快照按空处理）
         if (session.costJson != null) costTracker.restoreJson(session.costJson);
         this.executionGuard = new ToolExecutionGuard(workspace,false);
+        this.executionGuard.bindBrowserHandleTarget(registry);
         // §4.7 CC 语义 Hook（默认 disabled；SessionManager 装配快照批准后经 ccHooks 装入）
         this.ccHookSystem = new com.minion.core.hooks.HookSystem(java.nio.file.Paths.get(workspace.workDir()));
         // 应急总闸 hooks.disableAll（2026-12-13 审查整改接线）：以前取值器没有任何调用点，设 true 也关不掉 hook。

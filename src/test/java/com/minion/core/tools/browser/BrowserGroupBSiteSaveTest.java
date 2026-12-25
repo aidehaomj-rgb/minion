@@ -23,6 +23,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 import static org.junit.Assert.*;
@@ -242,6 +243,23 @@ public class BrowserGroupBSiteSaveTest {
             assertFalse("备注正文不进审计", line.contains("第五条"));
         }
         assertTrue("没有确认门的免确认写入另留了一行来源: " + tail, provenance);
+    }
+
+    /** P2-1：句柄绑在专属页 T-OTHER 而共享 current 在 T-1 时，currentSite() 与 site_save 默认 id/origins/name 都按句柄那一页推导 */
+    @Test public void siteDefaultsAndCurrentSiteFollowTheBoundTabRatherThanSharedCurrent() throws Exception {
+        store.save(BrowserSite.of("hr-portal", "人事门户", "http://hr"));
+        session.currentTab = "T-1";
+        session.pageUrl = "http://oa/todo";
+        BrowserActionTool tool = bound("T-OTHER", new ConfirmGate(Config.load(tmp.newFolder().toPath()),
+                new FakeConfirmUi(ConfirmUi.Decision.APPROVE)).forSession("sess-1"));
+        BrowserSite current = tool.currentSite();
+        assertNotNull("句柄所在页 T-OTHER（http://hr/leave）能认出自己的站点档案，不再因共享 current 在 T-1 而丢空", current);
+        assertEquals("hr-portal", current.id);
+        ToolResult saved = tool.execute(json("action", "site_save", "site", new JsonObject(), "userConfirmed", true));
+        assertTrue(saved.output, saved.ok);
+        BrowserSite created = store.get("hr");
+        assertNotNull("按句柄页 origin 推出新档案 id=hr 并保存", created);
+        assertEquals(Collections.singletonList("http://hr"), created.origins);
     }
 
     /** quickNote 只放行备注：夹带安全字段或任何别的字段都直接拒绝、不写盘——不悄悄忽略夹带的字段再存 */

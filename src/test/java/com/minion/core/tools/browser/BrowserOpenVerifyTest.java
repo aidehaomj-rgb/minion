@@ -14,6 +14,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.List;
 
 import static org.junit.Assert.*;
@@ -193,5 +194,38 @@ public class BrowserOpenVerifyTest {
         assertTrue(new BrowserTool(manager, a).execute(json("action", "status")).ok);
         // 旧口径：调用结束后取共用当前页签的地址——各对话各用各的页签之后，共用的那个是空白页，记下来就是空的
         assertEquals("旧口径：调用结束后取共用当前页签的地址", "", lastAuditOrigin(auditFile));
+    }
+
+    /** P2-6：actionTarget 在 withHandle 回调后抛 RuntimeException 逃逸时也在外层 finally 清掉，下一次预检失败不记上一次残留 URL */
+    @Test public void auditActionTargetThreadLocalIsClearedOnRuntimeEscape() throws Exception {
+        Path auditFile = tmp.getRoot().toPath().resolve("audit-p26").resolve("audit.jsonl");
+        final java.util.concurrent.atomic.AtomicInteger withHandleCalls = new java.util.concurrent.atomic.AtomicInteger();
+        String noChrome = Paths.get(System.getProperty("java.io.tmpdir"), "minion-no-such-chrome.exe").toString();
+        BrowserSession stubborn = new BrowserSession(new ChromeLauncher(noChrome, 1, Paths.get("."), false, 1000), new CdpClient(1000, 1000)) {
+            @Override public String currentTabId() { return "T-CURRENT"; }
+            @Override public String currentPageUrl() { return "http://second.example/current"; }
+            @Override public synchronized <T> T withHandle(BrowserTabHandle h, BrowserSession.TabCall<T> call) throws IOException {
+                if (withHandleCalls.incrementAndGet() == 1) {
+                    T out = call.run();
+                    throw new IllegalStateException("模拟回调写进 actionTarget 后 RuntimeException 逃逸");
+                }
+                throw new IOException("预检失败：没进回调（标签页不存在）");
+            }
+            @Override public String open(String url) { return "已打开: " + url; }
+        };
+        BrowserManager m = new BrowserManager(new BrowserConfig()) {
+            @Override public BrowserSession session() { return stubborn; }
+            @Override public BrowserSession existingSession() { return stubborn; }
+        };
+        m.bindAudit(new BrowserAudit(auditFile));
+        BrowserTool tool = new BrowserTool(m, null);
+        try {
+            tool.execute(json("action", "open", "url", "http://first.example/page"));
+            fail("第一次回调后的 RuntimeException 应当原样抛给调用方");
+        } catch (IllegalStateException expected) { assertTrue(expected.getMessage().contains("RuntimeException")); }
+        ToolResult second = tool.execute(json("action", "status"));
+        assertFalse(second.ok);
+        assertEquals("池化线程/同一线程上第二次审计只记当次的当前页地址，不串第一次残留 URL", "http://second.example", lastAuditOrigin(auditFile));
+        assertEquals(1, m.boundAudit().tail(10).size());
     }
 }

@@ -120,4 +120,42 @@ public class BrowserPanelContractIntegrationTest {
         assertEquals(IDLE, text(status(), "state"));
         assertTrue("按 applied 核对解锁后模型恢复操作", refreshOk());
     }
+
+    /** P1-1 跨会话隔离：A 面板经真网关读状态、点「继续」，绝不能读到 B 的页签状态、也绝不能解掉 B 的接管或登录暂停 */
+    @Test public void panelForSessionANeverReadsOrResumesSessionBTakeoverOrLoginPause() throws Exception {
+        BrowserTabHandle hb = new BrowserTabHandle();
+        manager.bindTabHandle("sess-B", hb);
+        ToolResult openedB = new BrowserTool(manager, hb).execute(json("action", "open", "url", "http://oa.corp/b"));
+        assertTrue(openedB.output, openedB.ok);
+        assertNotEquals("两个会话各有自己的专属页", handle.targetId(), hb.targetId());
+
+        // B 被接管：A 的状态是 IDLE；A 点继续不会把 B 的接管解掉；B 自己点继续才解开
+        gateway.requestTakeover(manager, "sess-B");
+        JsonObject aView = gateway.status(session, handle);
+        assertEquals(IDLE, text(aView, "state"));
+        assertFalse(aView.get("userTakeover").getAsBoolean());
+        assertEquals(USER_TAKEOVER, text(gateway.status(session, hb), "state"));
+        gateway.resume(session, handle, "");
+        assertEquals("A 点继续不动 B 的接管", USER_TAKEOVER, text(gateway.status(session, hb), "state"));
+        assertTrue(gateway.resume(session, hb, "").get("ok").getAsBoolean());
+        assertEquals(IDLE, text(gateway.status(session, hb), "state"));
+
+        // B 登录暂停：A 点继续同样解不到 B 页上；B 在登录处理完后经网关 confirm_login 解开
+        FakeBrowserCdp.Page pageB = fake.pages.get(hb.targetId());
+        pageB.url = "http://oa.corp/login";
+        pageB.passwordVisible = true;
+        session.onTab(hb.targetId(), () -> session.ensureLogin("", ""));
+        assertEquals(PAUSED_LOGIN, text(gateway.status(session, hb), "state"));
+        assertEquals("A 面板仍看自己的 IDLE 页", IDLE, text(gateway.status(session, handle), "state"));
+        gateway.resume(session, handle, "confirm_login");
+        assertEquals("A 的恢复绝不会清掉 B 的登录暂停", PAUSED_LOGIN, text(gateway.status(session, hb), "state"));
+        assertEquals(PAUSED_LOGIN, text(manager.panelTakeoverStatus("sess-B"), "state"));
+
+        pageB.url = "http://oa.corp/home";
+        pageB.passwordVisible = false;
+        JsonObject doneB = gateway.resume(session, hb, "confirm_login");
+        assertTrue(doneB.toString(), doneB.get("ok").getAsBoolean());
+        assertEquals(IDLE, text(doneB, "state"));
+        assertEquals(IDLE, text(manager.panelTakeoverStatus("sess-B"), "state"));
+    }
 }

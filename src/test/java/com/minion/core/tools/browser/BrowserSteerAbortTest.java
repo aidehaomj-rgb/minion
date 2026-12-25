@@ -181,6 +181,58 @@ public class BrowserSteerAbortTest {
         assertTrue(ticket.settled());
     }
 
+    /** P1-2：CallScope 已退出（票据 settled=true）但工具 Future 仍在跑收尾时，到 graceMs 必须按 Future.isDone() 判定做硬中断 */
+    @Test public void futureStillRunningAfterTabScopeExitedIsHardCancelledAtGraceDeadline() throws Exception {
+        manager.config().steerAbortGraceMs = 300;
+        BrowserTabHandle h = new BrowserTabHandle();
+        manager.bindTabHandle("sess-A", h);
+        final java.util.concurrent.CountDownLatch enteredScope = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch releaseScope = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.CountDownLatch hardInterrupted = new java.util.concurrent.CountDownLatch(1);
+        BrowserTool slowTailTool = new BrowserTool(manager, h) {
+            @Override public ToolResult execute(JsonObject args) {
+                try {
+                    session.withHandle(h, () -> {
+                        enteredScope.countDown();
+                        try { releaseScope.await(3, TimeUnit.SECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                        return null;
+                    });
+                } catch (Exception e) { return ToolResult.error(e.getMessage()); }
+                // 出了页锁临界区（AbortTicket 的 CallScope 已 finished），接着卡在慢回读/收尾里
+                try { Thread.sleep(5000); }
+                catch (InterruptedException cancelled) { hardInterrupted.countDown(); return ToolResult.error("已硬中断"); }
+                return ToolResult.success("自然结束（不应走到这里）");
+            }
+        };
+        Future<ToolResult> future = pool.submit(() -> slowToolExecute(slowTailTool));
+        assertTrue(enteredScope.await(3, TimeUnit.SECONDS));
+        BrowserSteerAbort.cancelBrowserFutures(Collections.singletonList(future), Collections.<com.minion.core.tools.Tool>singletonList(slowTailTool));
+        releaseScope.countDown();
+        assertTrue("到软退出窗口后仍用 f.cancel(true) 打断未完成的 Future，不等它 5 秒自然结束", hardInterrupted.await(2, TimeUnit.SECONDS));
+        assertTrue("Future 已被 cancel", future.isCancelled() || future.isDone());
+    }
+
+    private static ToolResult slowToolExecute(BrowserTool tool) { return tool.execute(new JsonObject()); }
+
+    /** P1-2：同一共享页签上 A、B 两个句柄的活跃 CallScope，按句柄 A 请求中止绝不把同页 B 的 scope 标中止 */
+    @Test public void handleAbortDoesNotMarkAnotherSessionsScopeOnTheSameSharedTabAborted() throws Exception {
+        BrowserTabHandle ha = new BrowserTabHandle(); ha.own("sess-A"); ha.bind("P1");
+        BrowserTabHandle hb = new BrowserTabHandle(); hb.own("sess-B"); hb.bind("P1");
+        session.withHandle(ha, () -> {
+            session.withHandle(hb, () -> {
+                session.requestAbortForHandle(ha, "只中止句柄 A");
+                try { session.checkWait(false); }
+                catch (java.io.IOException wrong) { throw new IllegalStateException("共享同一页的 B 会话被误伤中止", wrong); }
+                return null;
+            });
+            try {
+                session.checkWait(false);
+                fail("外层句柄 A 自己的 scope 应该已被标记中止");
+            } catch (BrowserSession.BrowserActionAborted expected) { /* A 自己被中止 */ }
+            return null;
+        });
+    }
+
     @Test public void whenTheBrowserCannotStopLoadingTheAbortStillEndsTheWait() throws Exception {
         FakeBrowserCdp oldKernel = new FakeBrowserCdp("P1") {
             @Override public boolean notify(String sessionId, String method, JsonObject params) { throw new IllegalStateException("老内核不认这条命令"); }

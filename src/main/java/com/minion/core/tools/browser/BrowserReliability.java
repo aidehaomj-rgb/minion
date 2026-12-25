@@ -344,12 +344,19 @@ final class BrowserReliability {
         return out;
     }
 
-    JsonObject act(String action, JsonObject args) throws IOException {
+    JsonObject act(String action, JsonObject args) throws IOException { return act(action, args, -1); }
+
+    /**
+     * 定位预算与回执预算分开的 act：locatorBudgetMs 是工具层按「显式 timeoutMs > 站点档案 timeouts > 快超时统一默认」算好的定位预算
+     * （负值表示用 {@link #defaultTimeoutMs()}）。模型没显式传 timeoutMs 时，发出去之后等回执 / 弹窗恢复的预算仍是 10000ms，不被定位短超时缩掉。
+     */
+    JsonObject act(String action, JsonObject args, int locatorBudgetMs) throws IOException {
         assertAutomaticAllowed();
         String selector = text(args, "selector"), frame = text(args, "frameSelector");
-        int timeout = integer(args, "timeoutMs", defaultTimeoutMs());
-        // 模型没给 timeoutMs：定位用快默认（找不到就快失败、换办法），发出去之后等回执仍给 10 秒——回执来得慢不等于点错了
-        int receiptWaitMs = args.has("timeoutMs") && args.get("timeoutMs").isJsonPrimitive() ? timeout : 10000;
+        boolean explicitTimeout = args.has("timeoutMs") && args.get("timeoutMs").isJsonPrimitive();
+        int timeout = explicitTimeout ? integer(args, "timeoutMs", 10000)
+                : (locatorBudgetMs >= 100 ? locatorBudgetMs : defaultTimeoutMs());
+        int receiptWaitMs = explicitTimeout ? timeout : 10000;
         JsonObject before;
         try { before = waitFor(selector, frame, true, timeout); }
         catch (IOException notReady) { throw new BrowserSession.NotDispatched(notReady.getMessage()); }   // 目标没等到 / 登录控件拦下 / 被中止：动作还没发出去
@@ -387,7 +394,7 @@ final class BrowserReliability {
                 out.addProperty("actionExecuted", false); out.add("receipt", prior); return out;
             }
             // 上一次点击已经执行、回执还没核实，而页面和目标一点没变：同一下不重放（回执出来过、页面变过就不算重放）
-            if (selector.equals(unverifiedSelector) && text(before, "pageVersion").equals(unverifiedPageVersion))
+            if (selector.equals(unverifiedSelector) && unverifiedVersionKey(before).equals(unverifiedPageVersion))
                 throw new BrowserSession.NotDispatched("上一次对 " + selector + " 的点击已经执行、回执还没有核实（executed_receipt_unverified）；"
                         + "这次没有再点。先观察核对（BrowserAction status / ax_snapshot），不要重放");
         }
@@ -469,9 +476,10 @@ final class BrowserReliability {
                 throw new IOException(state().toString(), receiptTimeout);
             }
             uncertain = "";
-            unverifiedSelector = selector; unverifiedPageVersion = text(before, "pageVersion");
+            unverifiedSelector = selector; unverifiedPageVersion = unverifiedVersionKey(before);
             JsonObject receipt = new JsonObject(); receipt.addProperty("status", "executed_receipt_unverified");
             receipt.addProperty("action", action); receipt.addProperty("selector", selector); receipt.addProperty("actionExecuted", true);
+            receipt.addProperty("needsVerification", true);
             receipt.add("before", before);
             if (receiptTimeout.last != null) receipt.add("receiptSeen", receiptTimeout.last);
             receipt.addProperty("observedAt", System.currentTimeMillis());
@@ -483,12 +491,12 @@ final class BrowserReliability {
         } catch (CdpClient.DialogInterrupted opened) {
             // 动作已经发出去了（上面那句 evaluate 里的 e.click()）：页面停在它自己弹出的对话框上。不算「结果不确定」，
             // 记下来，不确定闩锁先留着，等 dialog_accept / dialog_dismiss 之后接着核对回执（BrowserSession.resumeInterrupted）
-            session.noteInterrupted(action, args, receiptSelector, frame, timeout, opened);
+            session.noteInterrupted(action, args, receiptSelector, frame, receiptWaitMs, opened);
             session.cursor().result(false, false, BrowserSession.CURSOR_DIALOG);
             return BrowserSession.waitingForDialog(opened.dialog, "selector_" + action);
         } catch (BrowserSession.DialogPending stuck) {
             // 动作发出去了、核对回执时又弹出别的对话框：同上
-            session.noteInterrupted(action, args, receiptSelector, frame, timeout,
+            session.noteInterrupted(action, args, receiptSelector, frame, receiptWaitMs,
                     new CdpClient.DialogInterrupted("", stuck.dialog, -1, ""));
             session.cursor().result(false, false, BrowserSession.CURSOR_DIALOG);
             return BrowserSession.waitingForDialog(stuck.dialog, "selector_" + action);
@@ -545,6 +553,13 @@ final class BrowserReliability {
      * 以及复选框的点击，在主文档里拿得到位置、命中测试过得去就用原生鼠标，否则脚本 click（子 frame 的坐标要换算，不发原生鼠标）。
      * before 为 null = 没有目标（只有 press_key 可以：按键发给当前聚焦的元素）。
      */
+    /** 软降级防重放比对键：scopedPageVersion 开着时按文档代次 + 目标指纹（不受动态页全量 rev 变化干扰）；关着时回整串 pageVersion */
+    private String unverifiedVersionKey(JsonObject before) {
+        if (session.cfg().scopedPageVersion && !text(before, "docEpoch").isEmpty())
+            return "doc:" + text(before, "docEpoch") + "|" + text(before, "targetStamp");
+        return "pv:" + text(before, "pageVersion");
+    }
+
     JsonObject formAction(String action, JsonObject args, JsonObject before, int timeout) throws IOException {
         assertAutomaticAllowed();
         String selector = before == null ? "" : text(args, "selector"), frame = before == null ? "" : text(args, "frameSelector");

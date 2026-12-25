@@ -137,7 +137,7 @@ public class BrowserConfig {
     public boolean screenshotJpegDefault = false;
     /** batch / flow_run 发出第一条命令之前先静态预检每一步（动作合不合法、该带 selector 的带没带、有没有写进批里的副作用动作；默认 true）；false = 只做原有的校验 */
     public boolean macroPrecheck = true;
-    /** SkillAdmin 的 update 带 section 时按小节追加、不整篇覆盖（默认 true）；false = 按小节追加不启用，带了 section 直接拒绝 */
+    /** SkillAdmin 的 update 带 section 时按小节追加、不整篇覆盖（默认 true）；false = 不允许按小节追加（拒绝带 section 参数，不悄悄整篇覆盖） */
     public boolean skillAdminAppendEnabled = true;
     /** 没带 timeoutMs 的动作优先用站点档案里的默认超时（timeouts，默认 true）；false = 忽略档案里的 timeouts */
     public boolean siteTimeoutsEnabled = true;

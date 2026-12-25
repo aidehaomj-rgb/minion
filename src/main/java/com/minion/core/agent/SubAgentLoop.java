@@ -161,7 +161,7 @@ public class SubAgentLoop {
         if(taskState!=null&&childId!=null)taskState.childProgress(childId,lastProgressAt,emptyRounds());
     }
     public void setExecutionScope(com.minion.core.tools.Workspace workspace,TaskState state,String id,AgentToolPolicy policy) {
-        executionWorkspace=workspace; executionGuard=new ToolExecutionGuard(workspace,true); executionGuard.lifecycle(null,null,()->!cancelled&&!Thread.currentThread().isInterrupted()); taskState=state; childId=id; this.policy=policy;
+        executionWorkspace=workspace; executionGuard=new ToolExecutionGuard(workspace,true); executionGuard.bindBrowserHandleTarget(registry); executionGuard.lifecycle(null,null,()->!cancelled&&!Thread.currentThread().isInterrupted()); taskState=state; childId=id; this.policy=policy;
         context.setTaskScope(childId,1,assignment,assignment);
         messages.get(0).content+="\n本次子任务工具权限: "+(policy.readOnly()?"只读探索，禁止写入/Shell/Python/未知插件":"worker；仍需通过工具授权")+"。白名单以工具列表为准。";
         if(policy.isolatedOutput()!=null)messages.get(0).content+="\n本子任务启用独立输出目录: "+policy.isolatedOutput()+"。只能用内置Write/Edit/Document/Excel/Artwork写入此目录；"+(policy.worktreeCommands()?"Python及未知工具已禁用":"Bash/Python及未知工具已禁用")+"。返回具体产物路径，主Agent审阅后由用户合并。";
@@ -319,6 +319,7 @@ public class SubAgentLoop {
         this.assignment = taskDescription;
         this.executionWorkspace=new com.minion.core.tools.Workspace(workDir);
         this.executionGuard=new ToolExecutionGuard(executionWorkspace,true);
+        this.executionGuard.bindBrowserHandleTarget(registry);
         this.executionGuard.lifecycle(null,null,()->!cancelled&&!Thread.currentThread().isInterrupted());
         this.outputs = new ToolOutputStore(workDir, "subagent-" + java.util.UUID.randomUUID());
         setContextWindow(60000, 0.8);
