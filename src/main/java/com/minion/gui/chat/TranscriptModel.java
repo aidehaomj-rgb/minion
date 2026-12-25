@@ -252,7 +252,7 @@ final class TranscriptModel {
         }
     }
 
-    /** 重放收尾：回合已不在进行时，尾部仍展开的时间轴折叠起来 */
+    /** 重放收尾：折叠已完成时间轴；每个任务轮次至少保留一条非空顶层回复可见，不让正文全被收进折叠时间轴 */
     void finishReplay(boolean turnRunning) {
         Block last = blocks.isEmpty() ? null : blocks.get(blocks.size() - 1);
         for (Block b : blocks) {
@@ -261,7 +261,49 @@ final class TranscriptModel {
             boolean liveTail = turnRunning && b == last && t.expanded;
             if (t.expanded && !liveTail) {
                 t.expanded = false;
-                touch(t);
+            }
+        }
+        restoreTurnReplies();
+        changes.clear();   // 视图在收尾后按 blocks 全量挂载，重放期的增量 Change 不再留到下一次 drain
+    }
+
+    private void restoreTurnReplies() {
+        int segmentStart = 0;
+        for (int i = 0; i <= blocks.size(); i++) {
+            if (i < blocks.size() && !isTurnStart(blocks.get(i))) continue;
+            keepTurnReplyVisible(blocks, segmentStart, i);
+            segmentStart = i + 1;
+        }
+    }
+
+    private static boolean isTurnStart(Block b) {
+        return b instanceof UserBlock && !((UserBlock) b).supplement && !((UserBlock) b).control;
+    }
+
+    private static void keepTurnReplyVisible(List<Block> list, int from, int to) {
+        for (int i = from; i < to; i++) {
+            Block b = list.get(i);
+            if (b instanceof ReplyBlock && ((ReplyBlock) b).text != null && !((ReplyBlock) b).text.trim().isEmpty()) return;
+        }
+        for (int i = to - 1; i >= from; i--) {
+            if (!(list.get(i) instanceof TimelineBlock)) continue;
+            TimelineBlock timeline = (TimelineBlock) list.get(i);
+            for (int j = timeline.steps.size() - 1; j >= 0; j--) {
+                Step step = timeline.steps.get(j);
+                if (!(step instanceof TextStep)) continue;
+                TextStep textStep = (TextStep) step;
+                if (textStep.thinking || textStep.text.toString().trim().isEmpty()) continue;
+                timeline.steps.remove(j);
+                ReplyBlock restored = new ReplyBlock();
+                restored.text = textStep.text.toString();
+                restored.finalized = true;
+                if (timeline.steps.isEmpty()) {
+                    list.remove(i);
+                    list.add(i, restored);
+                } else {
+                    list.add(i + 1, restored);
+                }
+                return;
             }
         }
     }

@@ -477,12 +477,24 @@ public final class FlowChatView extends VBox implements TranscriptView {
     }
 
     private Node wrap(Region content) {
-        content.maxWidthProperty().bind(columnWidth);
-        HBox.setHgrow(content, Priority.ALWAYS);   // 铺到列宽；比列窄时（过窄窗口）居中
+        boolean compactGuidance = content instanceof UserRow && ((UserRow) content).isCompactGuidance();
+        content.maxWidthProperty().bind(compactGuidance ? columnWidth.multiply(0.82) : columnWidth);
+        HBox.setHgrow(content, compactGuidance ? Priority.NEVER : Priority.ALWAYS);   // 普通块铺列宽；引导胶囊按内容宽度左对齐
         HBox row = new HBox(content);
-        row.setAlignment(Pos.TOP_CENTER);
+        row.setAlignment(compactGuidance ? Pos.CENTER_LEFT : Pos.TOP_CENTER);
         row.getStyleClass().add("flow-row");
+        if (compactGuidance) row.getStyleClass().add("flow-row-supplement");
         return row;
+    }
+
+    /** 相邻引导胶囊条收紧行距（VBox 12px 间距叠加上边距 -8px = 4px），不合并模型块、不影响增量索引 */
+    private void updateSupplementRowMargins() {
+        boolean previousSupplement = false;
+        for (Node child : getChildren()) {
+            boolean supplement = child.getStyleClass().contains("flow-row-supplement");
+            if (supplement) VBox.setMargin(child, previousSupplement ? new Insets(-8, 0, 0, 0) : Insets.EMPTY);
+            previousSupplement = supplement;
+        }
     }
 
     private Region render(TranscriptModel.Block block) {
@@ -531,18 +543,21 @@ public final class FlowChatView extends VBox implements TranscriptView {
         nodes.put(block, node);
         getChildren().add(wrap(node));
         if (node instanceof BlockView) ((BlockView) node).update();
+        updateSupplementRowMargins();
         if (block instanceof TranscriptModel.ReplyBlock) requestTurnChanges((TranscriptModel.ReplyBlock) block);
     }
 
     private void updateNode(TranscriptModel.Block block) {
         Node node = nodes.get(block);
         if (node instanceof BlockView) ((BlockView) node).update();
+        updateSupplementRowMargins();
         if (block instanceof TranscriptModel.ReplyBlock) requestTurnChanges((TranscriptModel.ReplyBlock) block);
     }
 
     private void removeNode(TranscriptModel.Block block) {
         Node node = nodes.remove(block);
         if (node != null && node.getParent() != null) getChildren().remove(node.getParent());
+        updateSupplementRowMargins();
     }
 
     private MessageTextPane pane(String text, boolean markdown, boolean artifact) {
@@ -559,46 +574,105 @@ public final class FlowChatView extends VBox implements TranscriptView {
 
     // ==================== 简单行 ====================
 
-    /** 用户输入 / 运行中补充 / 对提问的回答；引导回执按最新状态原地刷新徽标 */
+    /** 用户输入 / 运行中引导胶囊 / 对提问的回答。非回答类 supplement 在运行中与重放统一画成轻量「引导」胶囊条。 */
     final class UserRow extends VBox implements BlockView {
         private final TranscriptModel.UserBlock block;
         private final Label tag = new Label();
+        private final Label preview = new Label();
+        private final HBox header = new HBox(8);
         private final MessageTextPane body;
+        private boolean compactExpanded;
 
         UserRow(TranscriptModel.UserBlock block) {
             this.block = block;
             getStyleClass().add("flow-user");
             tag.getStyleClass().add("flow-user-tag");
+            preview.getStyleClass().add("flow-user-supplement-preview");
+            preview.setTextOverrun(javafx.scene.control.OverrunStyle.ELLIPSIS);
+            preview.setWrapText(false);
+            preview.setMinWidth(0);
+            HBox.setHgrow(preview, Priority.ALWAYS);
+            header.getStyleClass().add("flow-user-supplement-header");
+            header.setAlignment(Pos.CENTER_LEFT);
+            header.getChildren().addAll(tag, preview);
+            header.setOnMouseClicked(e -> {
+                if (!isCompactGuidance()) return;
+                compactExpanded = !compactExpanded;
+                update();
+            });
             body = pane(block.text == null ? "" : block.text, false, false);
             body.getStyleClass().add("flow-user-body");
             setSpacing(4);
-            getChildren().addAll(tag, body);
+            getChildren().addAll(header, body);
+            update();
         }
+
+        boolean isCompactGuidance() {
+            return block.supplement && !block.answer && !block.control;
+        }
+
+        boolean isCompactExpanded() { return compactExpanded; }
+        Label tagLabel() { return tag; }
+        Label previewLabel() { return preview; }
+        MessageTextPane bodyPane() { return body; }
+        Node headerNode() { return header; }
 
         @Override public void update() {
             getStyleClass().removeAll("flow-user-control", "flow-user-answer", "flow-user-supplement");
+            setStyle("");
+            setPadding(Insets.EMPTY);
+            body.setPadding(Insets.EMPTY);
+            tag.setStyle("");
+            preview.setStyle("");
+            header.setCursor(javafx.scene.Cursor.DEFAULT);
+            tag.setTooltip(null);
+            preview.setTooltip(null);
+            body.setVisible(true);
+            body.setManaged(true);
             if (block.control) {
+                preview.setVisible(false);
+                preview.setManaged(false);
                 tag.setText("系统提示");
                 getStyleClass().add("flow-user-control");
-            } else if (block.steeringId != null) {
-                // 运行中才显示引导徽标；重新打开旧对话（会话不在运行）按普通「你」显示，
-                // 不能继续落入 supplement 分支显示成「补充」（2026-12-04 用户反馈）。
-                if (ChatView.steeringBadgeVisible(handle)) {
-                    SteeringReceipt receipt = events.steeringReceipt(block.steeringId);
-                    tag.setText(ChatView.steeringBadge(receipt == null ? new SteeringReceipt() : receipt));
-                    getStyleClass().add("flow-user-supplement");
-                } else {
-                    tag.setText("你");
-                }
             } else if (block.answer) {
+                // AskUserQuestion 的回答保持与提问成对可读，不画成引导胶囊
+                preview.setVisible(false);
+                preview.setManaged(false);
                 tag.setText("你的回答");
                 getStyleClass().add("flow-user-answer");
-            } else if (block.supplement) {
-                tag.setText("补充");
+            } else if (isCompactGuidance()) {
                 getStyleClass().add("flow-user-supplement");
+                setStyle("-fx-background-color: rgba(120, 140, 170, 0.10); -fx-background-radius: 6;"
+                        + " -fx-border-color: rgba(120, 140, 170, 0.30); -fx-border-radius: 6;"
+                        + " -fx-border-width: 1; -fx-padding: 2 8 2 8;");
+                tag.setText("引导");
+                tag.setStyle("-fx-font-size: 11px; -fx-font-weight: bold; -fx-padding: 0 2 0 0;");
+                preview.setText(oneLine(block.text));
+                preview.setStyle("-fx-font-size: 12px;");
+                preview.setVisible(true);
+                preview.setManaged(true);
+                body.setVisible(compactExpanded);
+                body.setManaged(compactExpanded);
+                if (compactExpanded) body.setPadding(new Insets(4, 0, 2, 0));
+                header.setCursor(javafx.scene.Cursor.HAND);
+                String tip = "运行中引导（点击展开/收起原文）";
+                if (ChatView.steeringBadgeVisible(handle)) {
+                    SteeringReceipt receipt = block.steeringId == null ? null : events.steeringReceipt(block.steeringId);
+                    if (receipt != null) tip = "引导状态：" + receipt.displayState() + "（点击展开/收起原文）";
+                } else {
+                    tip = "运行中引导（已并入对话历史），点击展开/收起原文";
+                }
+                tag.setTooltip(new Tooltip(tip));
+                preview.setTooltip(new Tooltip(tip));
             } else {
+                preview.setVisible(false);
+                preview.setManaged(false);
                 tag.setText("你");
             }
+        }
+
+        private String oneLine(String text) {
+            return text == null ? "" : text.replaceAll("\\s+", " ").trim();
         }
     }
 

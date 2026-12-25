@@ -104,7 +104,7 @@ public class FlowChatViewFxTest {
             List<Node> blocks = blocks(view);
             assertEquals("用户 → 执行时间轴 → 最终回复 → 交付物", 4, blocks.size());
             FlowChatView.UserRow user = (FlowChatView.UserRow) blocks.get(0);
-            assertEquals("你", ((javafx.scene.control.Label) user.getChildren().get(0)).getText());
+            assertEquals("你", user.tagLabel().getText());
 
             TimelineCard timeline = (TimelineCard) blocks.get(1);
             assertFalse("最终回复定稿后时间轴折叠", timeline.isExpanded());
@@ -224,11 +224,11 @@ public class FlowChatViewFxTest {
         fx(() -> events.add(new Ev(Kind.USER_MESSAGE, "[技能激活] 目录整理", null, null, null, 1L, true)));
         fx(() -> {
             FlowChatView.UserRow row = (FlowChatView.UserRow) blocks(view).get(0);
-            assertEquals("系统提示", ((javafx.scene.control.Label) row.getChildren().get(0)).getText());
+            assertEquals("系统提示", row.tagLabel().getText());
         });
     }
 
-    @Test public void reopenedIdleSteeringRendersAsNormalUserInput() throws Exception {
+    @Test public void reopenedIdleSteeringRendersAsCompactGuidanceChip() throws Exception {
         Session session = Session.create(tmp.getRoot().toString(), "fake");
         Message oldSteering = Message.userSupplement("旧对话里的引导正文");
         oldSteering.steeringId = "old-guide";
@@ -246,10 +246,12 @@ public class FlowChatViewFxTest {
         fx(() -> view.bind(true));
         fx(() -> {
             FlowChatView.UserRow row = (FlowChatView.UserRow) blocks(view).get(0);
-            assertEquals("旧对话已结束，不再保留运行期的引导徽标", "你",
-                    ((javafx.scene.control.Label) row.getChildren().get(0)).getText());
-            assertFalse(row.getStyleClass().contains("flow-user-supplement"));
-            assertTrue(textOf(row).contains("旧对话里的引导正文"));
+            assertEquals("重开旧对话后引导仍是轻量胶囊条而不是整宽「你」气泡", "引导", row.tagLabel().getText());
+            assertTrue(row.isCompactGuidance());
+            assertTrue(row.getStyleClass().contains("flow-user-supplement"));
+            assertFalse(row.bodyPane().isVisible());
+            assertTrue(row.previewLabel().getText().contains("旧对话里的引导正文"));
+            assertFalse(row.tagLabel().getTooltip().getText().contains("未读"));
         });
     }
 

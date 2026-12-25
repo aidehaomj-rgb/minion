@@ -143,7 +143,10 @@ public class SessionController implements AgentUi {
                 if (receipt != null) {
                     if (restored.add(receipt.id)) {
                         String text = ImagePart.displayText(m.images, m.content);
-                        recordSteering(receipt, text == null || text.isEmpty() ? receipt.text : text);
+                        SteeringReceipt shown = receipt.copy();
+                        // 已写入 session.messages 的引导就是已落盘插入历史的引导：重放展示不保留运行期未读/待处理状态
+                        if (!shown.isRead()) shown.state = "read";
+                        recordSteering(shown, text == null || text.isEmpty() ? receipt.text : text);
                     }
                     continue;
                 }
