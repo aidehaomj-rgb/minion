@@ -205,7 +205,11 @@ public class BrowserConfig {
         c.batchRetries = batchRetries;
         c.postActionReadback = postActionReadback;
         c.closedLoopDiagnostics = closedLoopDiagnostics;
-        c.agentCursorEnabled = agentCursorEnabled;
+        c.mirrorFollowModel = mirrorFollowModel;
+        c.mirrorFallbackFirstTab = mirrorFallbackFirstTab;
+        c.takeoverPanelUnifiedResume = takeoverPanelUnifiedResume;
+        c.auditUrlRedact = auditUrlRedact;
+        c.mirrorReuseConnection = mirrorReuseConnection;
         c.newTabSwitchDefault = newTabSwitchDefault;
         c.tabMonitorNarrowing = tabMonitorNarrowing;
         c.actionAuditActualTargetUrl = actionAuditActualTargetUrl;
@@ -217,11 +221,6 @@ public class BrowserConfig {
         c.macroPrecheck = macroPrecheck;
         c.skillAdminAppendEnabled = skillAdminAppendEnabled;
         c.siteTimeoutsEnabled = siteTimeoutsEnabled;
-        c.mirrorFollowModel = mirrorFollowModel;
-        c.mirrorFallbackFirstTab = mirrorFallbackFirstTab;
-        c.takeoverPanelUnifiedResume = takeoverPanelUnifiedResume;
-        c.auditUrlRedact = auditUrlRedact;
-        c.mirrorReuseConnection = mirrorReuseConnection;
         c.tabLeaseAutoCreate = tabLeaseAutoCreate;
         c.preserveLeaseOnRebind = preserveLeaseOnRebind;
         c.tabLeaseEnforced = tabLeaseEnforced;
@@ -266,7 +265,11 @@ public class BrowserConfig {
         this.batchRetries = other.batchRetries;
         this.postActionReadback = other.postActionReadback;
         this.closedLoopDiagnostics = other.closedLoopDiagnostics;
-        this.agentCursorEnabled = other.agentCursorEnabled;
+        this.mirrorFollowModel = other.mirrorFollowModel;
+        this.mirrorFallbackFirstTab = other.mirrorFallbackFirstTab;
+        this.takeoverPanelUnifiedResume = other.takeoverPanelUnifiedResume;
+        this.auditUrlRedact = other.auditUrlRedact;
+        this.mirrorReuseConnection = other.mirrorReuseConnection;
         this.newTabSwitchDefault = other.newTabSwitchDefault;
         this.tabMonitorNarrowing = other.tabMonitorNarrowing;
         this.actionAuditActualTargetUrl = other.actionAuditActualTargetUrl;
@@ -278,21 +281,6 @@ public class BrowserConfig {
         this.macroPrecheck = other.macroPrecheck;
         this.skillAdminAppendEnabled = other.skillAdminAppendEnabled;
         this.siteTimeoutsEnabled = other.siteTimeoutsEnabled;
-        publishGlobals();
-    }
-    /**
-     * 内置技能 browser-automation、browser 子 Agent 提示词和 SkillAdmin 拿不到配置实例，读的是各自类里的静态副本：
-     * 设置页保存（{@link #copyFrom}）和带管理器的 BrowserActionTool 建出来的时候各同步一次。
-     */
-    public void publishGlobals() {
-        com.minion.core.skills.BuiltinSkills.disciplinePrompt = disciplinePrompt;
-        com.minion.core.skills.BuiltinSkills.fastLocatorTimeout = fastLocatorTimeout;
-        com.minion.core.tools.skills.SkillAdminTool.appendEnabled = skillAdminAppendEnabled;
-        this.mirrorFollowModel = other.mirrorFollowModel;
-        this.mirrorFallbackFirstTab = other.mirrorFallbackFirstTab;
-        this.takeoverPanelUnifiedResume = other.takeoverPanelUnifiedResume;
-        this.auditUrlRedact = other.auditUrlRedact;
-        this.mirrorReuseConnection = other.mirrorReuseConnection;
         this.tabLeaseAutoCreate = other.tabLeaseAutoCreate;
         this.preserveLeaseOnRebind = other.preserveLeaseOnRebind;
         this.tabLeaseEnforced = other.tabLeaseEnforced;
@@ -310,6 +298,14 @@ public class BrowserConfig {
         this.steerAbortGraceMs = other.steerAbortGraceMs;
         this.receiptTimeoutPause = other.receiptTimeoutPause;
         this.reliabilityFastTimeout = other.reliabilityFastTimeout;
+        publishGlobals();
+    }
+
+    /** 内置技能与子 Agent 提示词读取的静态副本同步 */
+    public void publishGlobals() {
+        com.minion.core.skills.BuiltinSkills.disciplinePrompt = disciplinePrompt;
+        com.minion.core.skills.BuiltinSkills.fastLocatorTimeout = fastLocatorTimeout;
+        com.minion.core.tools.skills.SkillAdminTool.appendEnabled = skillAdminAppendEnabled;
     }
 
     /** 浏览器调用在执行守卫里怎么上锁：只有显式写 globalLegacy 才回全局锁，别的值（含手改写错的）都按页签分条带 */
