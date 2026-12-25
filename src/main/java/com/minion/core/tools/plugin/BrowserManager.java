@@ -42,6 +42,7 @@ public class BrowserManager {
         this.session = fixedSession;
         this.fixed = true;
         wireAgentCursor(fixedSession);   // 工作区可视化指针的开关：hub 每次订阅 / 发射都现看配置（固定注入的会话按默认开）
+        if (fixedSession != null) fixedSession.adoptConfig(config);   // 浏览器对标优化 A 组的开关：固定会话也接上（ofSession(null) 是既有测试在用的写法）
     }
 
     /** 固定 session 注入（测试用）：session() 恒返回它 */
@@ -93,12 +94,33 @@ public class BrowserManager {
     /** 登记某个会话这一份工具用的页签句柄；会话 id 空白或不带句柄就什么都不做 */
     public void bindTabHandle(String sessionId, com.minion.core.tools.browser.BrowserTabHandle handle) {
         if (sessionId == null || sessionId.trim().isEmpty() || handle == null) return;
+        handle.own(sessionId);   // 页签租约、用户接管的作用域都按它算（浏览器对标优化 P0-1 / P0-6）
         tabHandles.put(sessionId, handle);
+        // browser.preserveLeaseOnRebind=false：换了新句柄就不认这个对话原来的专属页签
+        if (!config.preserveLeaseOnRebind) releaseTabLease(sessionId);
     }
 
     /** 某个会话登记的页签句柄；没登记过是 null */
     public com.minion.core.tools.browser.BrowserTabHandle tabHandle(String sessionId) {
         return sessionId == null ? null : tabHandles.get(sessionId);
+    }
+
+    /**
+     * 这个对话放开它的页签租约（对话关掉 / 删除的时候调；页签本身不关，只是不再算它的专属页）。
+     * 不连接、不启动 Chrome。会话结束的挂钩由装配方接：见集成说明里的胶水点
+     */
+    public void releaseTabLease(String sessionId) {
+        BrowserSession s = existingSession();
+        if (s != null && sessionId != null && !sessionId.trim().isEmpty()) s.leases().release(sessionId);
+    }
+
+    /** Browser 工具的审计记不记动作页签的真实地址（tools.json 的 browser.auditActualTargetUrl） */
+    public boolean auditActualTargetUrl() { return config.auditActualTargetUrl; }
+
+    /** 某个页签现在已知的地址（只读内存，不探页面、不拿会话锁）；没建会话、不认识这个页签是空串 */
+    public String knownTabUrl(String targetId) {
+        BrowserSession s = existingSession();
+        return s == null ? "" : s.knownTabUrl(targetId);
     }
 
     /**
@@ -241,14 +263,13 @@ public class BrowserManager {
     /**
      * 用户在面板上点了「接管」/「继续」，按某个 minion 会话来：它绑过页签就在那个页签上做（回执记在那个页签上，模型在自己的 status 里看得到），
      * 没登记句柄、或者句柄还没绑页签的用浏览器会话当前的页签。都不会去连接 / 启动 Chrome（没打开过页面时报错说明）。
-     * 都拿会话的锁：只能在后台线程上调。
      */
     public com.google.gson.JsonObject pauseForUserTakeover(String sessionId) throws java.io.IOException {
         BrowserSession s = session();
         if (s == null) throw new java.io.IOException("浏览器插件没有配置，没有可以接管的浏览器会话");
-        return onSessionTab(sessionId, s, new BrowserSession.TabCall<com.google.gson.JsonObject>() {
-            @Override public com.google.gson.JsonObject run() throws java.io.IOException { return s.pauseForUserTakeover(); }
-        });
+        // 点「接管」不去拿会话大锁（浏览器对标优化 P0-6）：带着会话号直接置位，模型正在跑长动作时也立刻生效；
+        // 作用域按这个会话算（browser.userTakeoverScope=sessionTabs 只停这个对话，别的对话照常）
+        return s.pauseForUserTakeover(sessionId, boundTarget(sessionId));
     }
 
     public com.google.gson.JsonObject resumeFromUserTakeover(String sessionId) throws java.io.IOException {
@@ -257,6 +278,39 @@ public class BrowserManager {
         return onSessionTab(sessionId, s, new BrowserSession.TabCall<com.google.gson.JsonObject>() {
             @Override public com.google.gson.JsonObject run() throws java.io.IOException { return s.resumeFromUserTakeover(); }
         });
+    }
+
+    // ==================== 面板「接管 / 继续」的统一状态与恢复（浏览器对标优化 P0-6，2026-12-25） ====================
+
+    /**
+     * 面板的状态行：{state, latchState, userTakeover, paused, uncertain, targetId}。不拿会话大锁、不探页面、不启动 Chrome。
+     * state：IDLE / USER_TAKEOVER / PAUSED_LOGIN / UNCERTAIN_WRITE / PAUSED_OTHER；按这个会话登记的页签和会话号算
+     */
+    public com.google.gson.JsonObject panelTakeoverStatus(String sessionId) {
+        com.google.gson.JsonObject idle = new com.google.gson.JsonObject();
+        BrowserSession s = existingSession();
+        if (s == null) {
+            idle.addProperty("state", BrowserSession.STATE_IDLE); idle.addProperty("latchState", "浏览器还没有打开过页面");
+            idle.addProperty("userTakeover", false); idle.addProperty("paused", false); idle.addProperty("uncertain", false); idle.addProperty("targetId", "");
+            return idle;
+        }
+        return s.panelTakeoverStatus(boundTarget(sessionId), sessionId == null ? "" : sessionId);
+    }
+
+    /**
+     * 面板「继续」的统一恢复：{ok, message, state}。resolution 不填 = 继续；confirm_login = 登录已完成；
+     * applied / not_applied = 上一次结果不确定的动作，人工核对它是已生效 / 未生效。核对这个页签要探页面，所以只能在后台线程上调。
+     */
+    public com.google.gson.JsonObject resumeFromPanel(String sessionId, String resolution) throws java.io.IOException {
+        BrowserSession s = session();
+        if (s == null) throw new java.io.IOException("浏览器插件没有配置，没有可以继续的浏览器会话");
+        return s.resumeFromPanel(boundTarget(sessionId), sessionId == null ? "" : sessionId, resolution);
+    }
+
+    /** 这个会话登记的句柄现在绑的页签；没登记、没绑是空串 */
+    private String boundTarget(String sessionId) {
+        com.minion.core.tools.browser.BrowserTabHandle handle = sessionId == null ? null : tabHandles.get(sessionId);
+        return handle != null && handle.bound() ? handle.targetId() : "";
     }
 
     /** 这个会话那边的闩锁状态（页签自己的暂停 / 不确定 + 整个浏览器的「用户接管」；只读内存，不探页面）——面板的状态行用。同样只能在后台线程上调 */
@@ -335,6 +389,7 @@ public class BrowserManager {
             session.setDefaultDownloadDir(config.downloadDir);
         }
         wireAgentCursor(session);   // 幂等：无论 session 本次新建还是早已存在都确保开关来源已注入
+        session.adoptConfig(config);   // 浏览器对标优化 A 组的开关（同一个对象，设置页改了立刻生效）
         return session;
     }
 

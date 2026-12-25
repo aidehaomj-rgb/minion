@@ -35,7 +35,18 @@ public class BrowserReliabilityGTest {
         ToolResult eval=new BrowserEvalTool(BrowserManager.ofSession(s)).execute(args("{expression:'document.querySelector(\"#submit\").click()',awaitPage:false}"));assertFalse(eval.ok);assertEquals(1,s.actions);
         assertFalse(new BrowserTool(BrowserManager.ofSession(s)).execute(args("{action:'refresh'}")).ok);
     }
-    @Test public void missingPostconditionDoesNotTriggerBlindRetry(){SimulatedSession s=new SimulatedSession();s.noReceipt=true;BrowserActionTool t=new BrowserActionTool(s);assertFalse(t.execute(click()).ok);assertFalse(t.execute(click()).ok);assertEquals(1,s.actions);}
+    /**
+     * 回执等不到：不盲重试。browser.receiptTimeoutPause=false（默认，2026-12-25 浏览器对标优化 P1-1）：普通点击按「已执行、回执未核实」返回、
+     * 不挂暂停；页面和目标一点没变时再点同一下被挡回去——动作只发出去一次。开着旧口径（receiptTimeoutPause=true）：和 2.4.40 一样报失败并挂暂停
+     */
+    @Test public void missingPostconditionDoesNotTriggerBlindRetry(){SimulatedSession s=new SimulatedSession();s.noReceipt=true;BrowserActionTool t=new BrowserActionTool(s);
+        ToolResult first=t.execute(click());assertTrue(first.output,first.ok);assertTrue(first.output,first.output.contains("executed_receipt_unverified"));
+        ToolResult again=t.execute(click());assertFalse("同一下不重放",again.ok);assertTrue("挡回去的是「没执行」",again.noSideEffect);assertTrue(again.output,again.output.contains("没有再点"));
+        assertEquals(1,s.actions);assertEquals("ready",s.automationState().get("status").getAsString());}
+    @Test public void receiptTimeoutStillLatchesWhenOldSwitchIsOn(){SimulatedSession s=new SimulatedSession();s.noReceipt=true;
+        com.minion.core.tools.plugin.BrowserConfig legacy=new com.minion.core.tools.plugin.BrowserConfig();legacy.receiptTimeoutPause=true;s.adoptConfig(legacy);
+        BrowserActionTool t=new BrowserActionTool(s);assertFalse(t.execute(click()).ok);assertFalse(t.execute(click()).ok);assertEquals(1,s.actions);
+        assertEquals("waiting_user",s.automationState().get("status").getAsString());}
     @Test public void authLossTriggersTakeoverBeforeClick(){SimulatedSession s=new SimulatedSession();s.auth=true;ToolResult r=new BrowserActionTool(s).execute(click());assertFalse(r.ok);assertEquals(0,s.actions);assertEquals("waiting_user",s.automationState().get("status").getAsString());}
     @Test public void manualTakeoverRequiresTokenHumanConfirmationAndAnchorToResume(){
         SimulatedSession s=new SimulatedSession();BrowserActionTool t=new BrowserActionTool(s);ToolResult pause=t.execute(args("{action:'manual_takeover',value:'登录失效'}"));String token=JsonParser.parseString(pause.output).getAsJsonObject().get("resumeToken").getAsString();

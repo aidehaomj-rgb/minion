@@ -621,6 +621,8 @@ public class AgentLoop {
     final com.minion.core.tools.AskUserQuestionTool askUserTool;
     /** 进行中的工具 future（供 interrupt() 取消） */
     final List<Future<ToolResult>> inFlight = new ArrayList<Future<ToolResult>>();
+    /** {@link #inFlight} 里哪些是浏览器调用（浏览器对标优化 P1-3，2026-12-25）：运行中引导打断时，只对它们先协作中止、再硬中断。和 inFlight 同一把锁保护 */
+    private final java.util.IdentityHashMap<Future<ToolResult>, Boolean> inFlightBrowser = new java.util.IdentityHashMap<Future<ToolResult>, Boolean>();
 
     public AgentLoop(LlmClient llm, ToolRegistry registry,
                      SystemPromptBuilder promptBuilder, ConfirmGate confirmGate, AgentUi ui,
@@ -1417,9 +1419,16 @@ public class AgentLoop {
     /** 请求中断正在执行的工具批次：Future.cancel(true) 立即让 futures.get() 抛 CancellationException 使主循环让路；
      *  工作线程本身不响应中断时的前台进程/JDBC 强杀由 SessionLifecycle.hardCancelForegroundWorkForSteer 负责。 */
     private void cancelInFlightTools() {
-        List<Future<ToolResult>> cancelThese;
-        synchronized (inFlight) { cancelThese = new ArrayList<Future<ToolResult>>(inFlight); }
-        for (Future<ToolResult> f : cancelThese) f.cancel(true);
+        List<Future<ToolResult>> cancelThese, browserCalls = new ArrayList<Future<ToolResult>>();
+        synchronized (inFlight) {
+            cancelThese = new ArrayList<Future<ToolResult>>(inFlight);
+            for (Future<ToolResult> f : cancelThese) if (inFlightBrowser.containsKey(f)) browserCalls.add(f);
+        }
+        // 浏览器调用先协作中止（置中止标记 + 停页面加载），给一段软退出窗口再硬中断（browser.steerGracefulAbort；
+        // 关着就是原路径：立刻 f.cancel(true)）。只看本对话自己的工具注册表：别的对话、子 Agent 的浏览器调用不碰。等窗口的那段在守护线程上，这里不等
+        com.minion.core.tools.browser.BrowserSteerAbort.cancelBrowserFutures(
+                browserCalls, registry == null ? java.util.Collections.<com.minion.core.tools.Tool>emptyList() : registry.all());
+        for (Future<ToolResult> f : cancelThese) if (!browserCalls.contains(f)) f.cancel(true);
     }
 
     /** 运行中引导让路时回给模型的工具回执。tool_call 与 tool 结果必须一一配对，否则下一次请求会被接口 400 */
@@ -1437,6 +1446,14 @@ public class AgentLoop {
         drainControlNotices();
         pushContextStats();
         persistSession();
+    }
+
+    /** 被引导打断的那条回执：这一批里有浏览器调用、而且开着协作中止时，后面多一句面板核对提示（否则模型会自己去猜 resumeToken） */
+    private String steerInterruptedResult(List<ToolCall> calls, int from) {
+        boolean browser = false;
+        for (int i = from; i < calls.size(); i++) if (com.minion.core.tools.browser.BrowserSteerAbort.browserTool(calls.get(i).name)) { browser = true; break; }
+        return browser ? STEER_INTERRUPTED_RESULT + com.minion.core.tools.browser.BrowserSteerAbort.panelHint(
+                registry == null ? java.util.Collections.<com.minion.core.tools.Tool>emptyList() : registry.all()) : STEER_INTERRUPTED_RESULT;
     }
 
     private void appendSteerResult(ToolCall call, String note) {
@@ -1594,6 +1611,8 @@ public class AgentLoop {
         }
         synchronized (inFlight) {
             inFlight.addAll(futures);
+            for(int i=0;i<futures.size()&&i<calls.size();i++)
+                if(com.minion.core.tools.browser.BrowserSteerAbort.browserTool(calls.get(i).name))inFlightBrowser.put(futures.get(i),Boolean.TRUE);
             if(interrupted)for(Future<ToolResult> future:futures)future.cancel(true);
         }
         // 提交与登记之间来了引导（那一刻还登记不上，引导那边取消不到）：登记完由会话线程自己补一次取消（等用户决定时不取消）
@@ -1713,11 +1732,12 @@ public class AgentLoop {
             phaseTimings.record(com.minion.core.llm.PhaseTimings.Phase.TOOL,elapsedMs(toolBatchStarted));
             synchronized (inFlight) {
                 inFlight.clear();
+                inFlightBrowser.clear();
             }
         }
         // 运行中引导打断了这一批、旧调度器又丢掉了余下调用的结果：逐个补上，tool_call 与结果保持一一配对（用户停止是 interrupted，不走这里）
         if (cutBySteer && !interrupted)
-            for (int i = collected; i < futures.size(); i++) appendSteerResult(calls.get(i), STEER_INTERRUPTED_RESULT);
+            for (int i = collected; i < futures.size(); i++) appendSteerResult(calls.get(i), steerInterruptedResult(calls, i));
         pushContextStats(); // 工具结果入历史：进度增长
         // §5.8 工具批摘要（toolSummary.enabled 默认 false）：SideQuery 异步生成面向
         // 用户的短摘要；失败只省略；子代理批（owner 非根）不生成

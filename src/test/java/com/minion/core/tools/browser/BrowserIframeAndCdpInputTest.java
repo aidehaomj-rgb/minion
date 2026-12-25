@@ -296,6 +296,9 @@ public class BrowserIframeAndCdpInputTest {
 
     @Test public void changedFrameContentRejectsTheRefActionBeforeAnythingIsDispatched() throws Exception {
         BrowserManager m = manager(false);
+        // 这一条守的是 2.4.40 的口径（browser.scopedPageVersion=false）：目标所在的 frame 里任何变化都算快照过期。
+        // 默认口径（2026-12-25 浏览器对标优化 P0-3）下，同一个 frame 里别处变了、目标节点自己没变，不再按过期拦——那一条另见 BrowserScopedPageVersionTest
+        m.config().scopedPageVersion = false;   // 直接改管理器那份配置：会话每次取用都按它算
         JsonObject snapshot = openAndSnapshot(m);
         Map<String, String> refs = refs(snapshot);
         String version = snapshot.get("snapshotVersion").getAsString();
@@ -314,6 +317,45 @@ public class BrowserIframeAndCdpInputTest {
         JsonObject fresh = parse(tool.execute(json("action", "snapshot", "selector", "#log", "frameSelector", "#f_same")));
         assertTrue(fresh.toString(), fresh.get("text").getAsString().startsWith("click|true|btn|OLD"));
     }
+
+    /**
+     * 默认口径（browser.scopedPageVersion=true，2026-12-25 浏览器对标优化 P0-3）：同一个 frame 里别处变了（这里是日志多了一行）、
+     * 目标节点自己没变（按 CDP 的无障碍节点比角色和名字，真实 Chrome 上认得），不再按过期拦——门户 / 云擎这类页面里时钟、角标一直在变，
+     * 以前每做一步都要重新 ax_snapshot
+     */
+    @Test public void anUnrelatedChangeInTheFramesDocumentNoLongerStalesARefActionOnAnUnchangedTarget() throws Exception {
+        BrowserManager m = manager(false);
+        JsonObject snapshot = openAndSnapshot(m);
+        Map<String, String> refs = refs(snapshot);
+        String version = snapshot.get("snapshotVersion").getAsString();
+        BrowserActionTool tool = tool(m);
+        String child = frameLabel(snapshot, "child");
+        ToolResult click = tool.execute(json("action", "click", "ref", "@" + buttonRef(refs, "child"), "expectedVersion", version,
+                "receiptSelector", "#log", "receiptText", "click|true|btn|", "receiptFrame", child));
+        assertTrue(click.output, click.ok);
+        ToolResult typed = tool.execute(json("action", "type", "ref", refs.get("child|textbox|姓名"), "value", "新口径下输进去了", "expectedVersion", version,
+                "receiptSelector", "#log", "receiptText", "input|true|name|新口径下输进去了", "receiptFrame", child, "timeoutMs", "1500"));
+        assertTrue("frame 里别处变了、目标没变：同一条旧引用照常可用：" + typed.output, typed.ok);
+        assertEquals("ready", m.session().automationState().get("status").getAsString());
+    }
+
+    /** 同一个默认口径下：目标节点自己被换成了一个新的（长得一样的输入框），仍然按过期拦下，而且明确没执行 */
+    @Test public void aReplacedTargetIsStillRejectedBeforeAnythingIsTyped() throws Exception {
+        BrowserManager m = manager(false);
+        JsonObject snapshot = openAndSnapshot(m);
+        Map<String, String> refs = refs(snapshot);
+        String version = snapshot.get("snapshotVersion").getAsString();
+        assertEquals("\"replaced\"", m.session().evaluate("(function(){var d=document.getElementById('f_same').contentDocument;"
+                + "var e=d.getElementById('name');var n=e.cloneNode(true);e.parentNode.replaceChild(n,e);return 'replaced';})()"));   // evaluate 回的是 JSON 文本
+        ToolResult stale = tool(m).execute(json("action", "type", "ref", refs.get("child|textbox|姓名"), "value", "不该输进去", "expectedVersion", version,
+                "receiptSelector", "#log", "receiptText", "input|true|name|不该输进去", "receiptFrame", frameLabel(snapshot, "child"), "timeoutMs", "1500"));
+        assertFalse(stale.output, stale.ok);
+        assertTrue(stale.output, stale.output.contains("stale_page"));
+        assertTrue("明确没执行（不是「结果不确定」）", stale.noSideEffect);
+        assertEquals("\"OLD\"", m.session().evaluate("document.getElementById('f_same').contentDocument.getElementById('name').value"));
+        assertEquals("ready", m.session().automationState().get("status").getAsString());
+    }
+
 
     /** 某个 frame 自己文档里的 #log 文字 */
     private static String logOf(BrowserManager m, String frame) throws IOException {

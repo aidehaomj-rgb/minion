@@ -142,6 +142,8 @@ public class BrowserAuditFlowTest {
     }
 
     @Test public void aNewTabRecordsTheAddressItWentToAndScreenshotsAreAuditedToo() throws Exception {
+        // 这里的工具都不带句柄：switch=true 的 new_tab 之后，同一条线程上不带句柄的调用跟着切过去的页签（2026-12-25 浏览器对标优化 P0-1：
+        // 不再动所有对话共用的当前页签，带句柄的工具靠句柄绑定跟过去，见 BrowserTabLeaseTest）
         // 开一个不切过去的新页签（另一个源上的夹具）：审计记的站点是它去的那个，不是当前页面的
         ToolResult background = tool.execute(json("action", "new_tab", "value", otherOrigin() + "/plain.html?ticket=abc", "switch", "false"));
         assertTrue(background.output, background.ok);

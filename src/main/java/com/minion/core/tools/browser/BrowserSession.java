@@ -29,21 +29,29 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import com.minion.core.tools.dev.ArtifactVerifier;
 import com.minion.core.tools.PathsGuard;
 import com.minion.core.tools.ToolArguments;
+import com.minion.core.tools.plugin.BrowserConfig;
 import com.minion.core.tools.browser.cursor.BrowserAgentActionEvent;
 import com.minion.core.tools.browser.cursor.BrowserAgentActionHub;
 import com.minion.core.tools.browser.cursor.BrowserAgentActionNames;
 
 /**
  * 浏览器会话:懒启动 Chrome、封装 CDP 命令、网络/console 事件查询。
- * 应用内单例(BrowserSession 非线程安全,工具执行已串行化)。
+ * 应用内单例。所有对话的浏览器工具都经 {@link #withHandle} 进来，落在各自的页签上。
  *
  * <p>连接有两种形态。「直连」连的是单个页面的调试端点，整条连接只服务一个页签（测试替身与老路径）。
  * 「扁平化附着」连浏览器级端点，一条连接上用 Target.attachToTarget(flatten=true) 挂多个页签，
  * 每个页签各有自己的会话与 AX 快照，切换页签不断线；跨进程 iframe（OOPIF）由 Target.setAutoAttach
  * 自动挂到所属页签的会话下。两条路径对外的方法完全一样。</p>
+ *
+ * <p>互斥（浏览器对标优化 P0-2，2026-12-25）：原来公开方法全靠会话监视器（synchronized）把所有页签串成一队。
+ * 现在 tools.json 的 browser.sessionMonitorNarrowing=true 且是扁平模式时，每次调用只拿自己页签的那把锁
+ * （{@link #locked}），不同页签上的调用并行，页签记在 {@link #cur()} 这条线程的调用作用域里；
+ * 关着、或者直连模式，走的还是原来那一把会话监视器。方法都写成「公开的壳负责上锁 + xxxLocked 方法体」。</p>
  */
 public class BrowserSession {
 
@@ -54,6 +62,8 @@ public class BrowserSession {
     private static final class Tab {
         final String targetId;
         String sessionId;
+        /** 这个页签上的调用互斥（browser.sessionMonitorNarrowing）：锁挂在页签对象上，随页签生灭；不同页签互不相干 */
+        final ReentrantLock callLock = new ReentrantLock(true);
         boolean domainsEnabled, helperInjected, autoAttached;
         /** 页签被关掉后由 CDP 事件置位（别的线程写） */
         volatile boolean detached;
@@ -140,15 +150,24 @@ public class BrowserSession {
     private volatile boolean closed;
     /** 工作区可视化光标的动作事件流（2026-12-23）：真实动作链路上只发元数据，发射不抛异常、不等订阅方 */
     private final BrowserAgentActionHub agentActions = new BrowserAgentActionHub();
-    /** 当前这一次动作的发射句柄；动作方法都在会话锁里串行跑，普通字段就够。没有动作时是空句柄 */
-    private volatile BrowserAgentActionHub.Action cursorAction = BrowserAgentActionHub.Action.none();
+    /**
+     * 当前这一次动作的发射句柄；没有动作时是空句柄。按线程记（浏览器对标优化 P0-2，2026-12-25）：会话监视器收窄之后
+     * 不同页签上的动作在不同的线程上并行，一次动作的句柄只属于发它的那条线程；同一条线程上嵌套的动作（流程里的步骤）由 cursorBegin / cursorEnd 存取还原
+     */
+    private final ThreadLocal<BrowserAgentActionHub.Action> cursorAction = new ThreadLocal<BrowserAgentActionHub.Action>() {
+        @Override protected BrowserAgentActionHub.Action initialValue() { return BrowserAgentActionHub.Action.none(); }
+    };
     /** 最近一个已知指针 CSS 坐标（供无自身坐标的 scroll / 导航提示锚点使用，不碰 CDP） */
     private volatile boolean hasLastCursorCss;
     private volatile double lastCursorCssX, lastCursorCssY;
     /** 站点策略 / 危险动作（tools.json 的 browser.allowedOrigins / deniedOrigins / dangerousPatterns；BR8）。默认 = 没有任何限制 */
     private volatile BrowserPolicy policy = BrowserPolicy.none();
-    /** 这一下调用是要离开当前页面（open / back）：当前页面在策略里是什么待遇，不关这次导航的事。公开方法都是 synchronized 的，普通字段就够 */
-    private boolean leaving;
+    /**
+     * 这一下调用是要离开当前页面（open / back）：当前页面在策略里是什么待遇，不关这次导航的事。按线程记：它是「这一次调用」的标记，
+     * 收窄之后各个页签上的调用各记各的
+     */
+    private final ThreadLocal<Boolean> leaving = new ThreadLocal<Boolean>();
+    private boolean isLeaving() { return Boolean.TRUE.equals(leaving.get()); }
     /** 站点并发锁（内网浏览器方案 BR10）：tools.json 的 browser.siteLockTimeoutMs，<= 0 = 不加锁。默认 = 整个 JVM 共用的那一份、没开 */
     private volatile SiteLockManager siteLocks = SiteLockManager.shared();
     private volatile long siteLockTimeoutMs = 0;
@@ -214,7 +233,182 @@ public class BrowserSession {
     /** 已经在它自己的会话上请求过自动挂接的跨进程 iframe：一个会话只请求一次 */
     private final java.util.Set<String> autoAttachRequested =
             java.util.Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    /**
+     * 所有对话共用的「默认页签」。带句柄的调用经 {@link #withHandle} 落在句柄自己绑的页签上，不动它；
+     * 没有句柄的用法（固定会话、测试）和没开关收窄的旧路径才在它上面做。有测试用反射直接写它，字段名和类型不要改。
+     */
     private volatile Tab current;
+
+    // ==================== 调用作用域与页签级互斥（浏览器对标优化 P0-2，2026-12-25） ====================
+    /**
+     * 一次调用在这条线程上的上下文。{@code browser.sessionMonitorNarrowing=true} 且连的是扁平模式（一条连接上多个页签）时，
+     * 每次调用只锁自己页签的那把锁、页签记在这里，不去改所有对话共用的 {@link #current}；别的对话在别的页签上的调用照常并行。
+     * 收窄关着、或者直连模式：{@link #tab} 为 null，照旧走会话监视器（{@link #locked} 里就是 synchronized (this)，和外面的 synchronized (session) 是同一把锁）。
+     */
+    private static final class CallScope {
+        /** 这次调用的页签；null = 沿用共用的 current（旧路径） */
+        final Tab tab;
+        /** 发起调用的句柄；没有（固定会话的用法）为 null */
+        final BrowserTabHandle handle;
+        /** 这次调用里「上次 open 的地址」的副本；null = 沿用共用的 currentUrl */
+        String url;
+        /** 中止代次的基线是按哪个页签记的（旧路径下调用进来时还不知道会落在哪个页签上，切过去之后才记） */
+        volatile Tab epochTab;
+        /** 那个页签在记基线时的中止代次：之后有人请求中止（运行中引导），轮询循环看到代次变了就退出 */
+        volatile long abortEpoch;
+        /** 被请求中止（运行中引导的软退出）：在飞的调用直接标上，轮询循环下一轮就退 */
+        volatile boolean aborted;
+        /** 正在等页面加载（导航之后的 waitForPage）：被中止时先停掉页面加载 */
+        volatile boolean loading;
+        /** 这次调用已经结束 */
+        volatile boolean finished;
+        CallScope(Tab tab, BrowserTabHandle handle, String url, long abortEpoch) {
+            this.tab = tab; this.handle = handle; this.url = url; this.abortEpoch = abortEpoch; this.epochTab = tab;
+        }
+    }
+
+    /** 这次调用现在落在 {@code tab} 上：按它记中止代次的基线（第一次、或者旧路径刚切到别的页签上） */
+    private void watchAbort(CallScope scope, Tab tab) {
+        if (scope == null || tab == null || tab == scope.epochTab) return;
+        scope.epochTab = tab;
+        scope.abortEpoch = abortEpoch(tab.targetId);
+    }
+
+    private final ThreadLocal<CallScope> callScope = new ThreadLocal<CallScope>();
+    /** 这条线程上刚跑完的那一次调用 */
+    private static final class LastCall {
+        final Tab tab;
+        /** 那个页签当时的地址；不知道是空串 */
+        final String url;
+        /** 这次调用没带句柄（固定会话、测试的用法）：之后的「当前页签」跟着它走 */
+        final boolean ownerless;
+        LastCall(Tab tab, String url, boolean ownerless) { this.tab = tab; this.url = url == null ? "" : url; this.ownerless = ownerless; }
+    }
+
+    /**
+     * 这条线程上刚跑完的那次调用落在哪个页签（收窄模式下才有）。两处用它：
+     * 调用之外、同一条线程上紧接着问「当前地址」的（几个工具记审计那几行）拿到的是它刚动过的页签的地址——各对话用各的页签之后，
+     * 共用的默认页签多半是空白页，再按它记就记错了；不带句柄的用法（测试、固定会话）之后的调用跟着它走，
+     * 和 2.4.40 在同一条线程上的表现一样，但不动共用的默认页签
+     */
+    private final ThreadLocal<LastCall> lastCall = new ThreadLocal<LastCall>();
+
+    /**
+     * 这条线程「此刻在哪个页签上」。在调用里面是这次调用自己的页签；不在调用里、这条线程上一次的调用没带句柄的，是那个页签；
+     * 其余是共用的默认页签。带句柄的调用不走这里（它落在句柄绑的页签上）
+     */
+    private Tab threadTab() {
+        if (callScope.get() != null) return cur();
+        Tab followed = followedTab();
+        return followed != null ? followed : current;
+    }
+
+    /** 这条线程上一次不带句柄的调用落在哪个页签；没有、带的是句柄、或者那个页签已经没了，是 null */
+    private Tab followedTab() {
+        LastCall last = lastCall.get();
+        if (last == null || !last.ownerless || last.tab == null) return null;
+        // 从在用的页签表里找，不认手里那个旧对象：页签刚被关掉时 Chrome 的分离事件还没到，旧对象上还没有标记
+        Tab live = tabsById.get(last.tab.targetId);
+        return live == null || live.detached ? null : live;
+    }
+
+    /**
+     * 这条线程上、最外面那次调用里用不带句柄的 switchTab 切过去的页签（点击带 follow=true 就是这一种：切页签发生在点击那次调用的里面）。
+     * 调用收尾时「这条线程的当前页签」按它算，不然会被外层那个页签盖回去（2.4.40 是直接改共用的当前页签，所以留得住）
+     */
+    private final ThreadLocal<Tab> switchedWithoutHandle = new ThreadLocal<Tab>();
+
+    /**
+     * 不带句柄的一次 switchTab 切到了这个页签上：切页签自己就是最外面那次调用（switch_tab、new_tab switch=true）的直接记下；
+     * 嵌在别的调用里面的（点击带 follow=true），等最外面那次收尾时再算——在那之前出去，外层那个页签还在用
+     */
+    private void rememberSwitch(Tab tab) {
+        if (callHandle() != null || tab == null) return;
+        if (callScope.get() == null) lastCall.set(new LastCall(tab, tab.url, true));
+        else switchedWithoutHandle.set(tab);
+    }
+
+    /** 所有对话共用的那个默认页签（诊断 / 测试看「有没有被谁改走」用）；没有是空串 */
+    String sharedDefaultTabId() { return current == null ? "" : current.targetId; }
+
+    /** 还没结束的调用（按对象认）：协作中止从这里找在飞的浏览器调用 */
+    private final ConcurrentMap<CallScope, Boolean> activeScopes = new ConcurrentHashMap<CallScope, Boolean>();
+    /** 会话结构（建连接、附着页签、页签表增删、选默认页签）的锁：都是短临界区，拿着它的时候不等任何页签的锁 */
+    private final Object structureLock = new Object();
+
+    /** 这次调用所在的页签：收窄时是调用自己的页签，否则是共用的 current（没连上、没有页签时为 null） */
+    private Tab cur() { CallScope c = callScope.get(); return c != null && c.tab != null ? c.tab : current; }
+    private String curUrl() { CallScope c = callScope.get(); return c != null && c.url != null ? c.url : currentUrl; }
+    private void setCurUrl(String url) {
+        CallScope c = callScope.get();
+        if (c != null && c.url != null) c.url = url; else currentUrl = url;
+    }
+    /** 发起这次调用的句柄（调用之外为 null） */
+    private BrowserTabHandle callHandle() { CallScope c = callScope.get(); return c == null ? null : c.handle; }
+    /** 发起这次调用的对话（句柄登记的会话号）；没有句柄、或者句柄没登记会话号，是空串 */
+    private String callOwner() { BrowserTabHandle h = callHandle(); return h == null ? "" : h.ownerKey(); }
+
+    /** 这份会话的开关来源：BrowserManager 取会话时接上 tools.json 的那一份（同一个对象，改了立刻生效）；没接过按出厂值 */
+    private volatile BrowserConfig options = new BrowserConfig();
+    /** 接上开关来源（null = 恢复出厂值） */
+    public void adoptConfig(BrowserConfig config) { options = config == null ? new BrowserConfig() : config; }
+    BrowserConfig cfg() { BrowserConfig c = options; return c == null ? new BrowserConfig() : c; }
+    /**
+     * 这次要不要按页签并行：开关开着，并且连的是浏览器级端点（扁平模式）。直连模式切页签要断开重连，
+     * 绝不能并发，一律串行
+     */
+    private boolean narrowed() { return flatten && cfg().sessionMonitorNarrowing; }
+
+    /** 还没有页签时（没连上）用的那一把：不代表任何页签 */
+    private final ReentrantLock noTabLock = new ReentrantLock(true);
+    /** 拿页签锁最多等多久：和执行守卫里原来那把全局锁一样是有界等待，等不到回 TAB_BUSY，不无限排队 */
+    static final long TAB_LOCK_WAIT_MS = 2000;
+    static final String TAB_BUSY_CODE = "TAB_BUSY";
+    /** 页签级互斥：锁挂在页签对象上（随页签生灭，不是一张只增不减的锁表），不同页签互不相干，不会因为哈希撞车互相等 */
+    private ReentrantLock tabCallLock(Tab tab) { return tab == null ? noTabLock : tab.callLock; }
+    /** 页签正忙时给模型的结构化结果（没有执行、没有副作用；不说「去停掉别的对话」） */
+    static String tabBusyMessage(String targetId) {
+        JsonObject out = new JsonObject();
+        out.addProperty("ok", false); out.addProperty("code", TAB_BUSY_CODE);
+        out.addProperty("message", "该标签页正忙（同一个页签上的另一个动作还没做完），本次未执行；稍后重试");
+        out.addProperty("targetId", targetId == null ? "" : targetId);
+        out.addProperty("elapsedMs", TAB_LOCK_WAIT_MS); out.addProperty("retryAfterMs", 800);
+        out.addProperty("noSideEffect", true);
+        return out.toString();
+    }
+    @FunctionalInterface
+    private interface Body<T, E extends Throwable> { T call() throws E; }
+    /**
+     * 一次页签级临界区（原来靠方法上的 synchronized）。收窄时拿本线程所在页签的锁锁（有界等待；同一条线程重入直接过），
+     * 旧路径就是会话监视器——和 BrowserActionTool 外面那个 synchronized (session) 仍是同一把锁。
+     * 方法体抛什么受检异常，这里就原样抛什么（E 按方法体推出来），不用每个壳方法都写 throws IOException。
+     * 锁的顺序永远是 会话监视器 → 页签锁 → 结构锁（拿着结构锁的时候不等页签锁），不会反过来
+     */
+    private <T, E extends Throwable> T locked(Body<T, E> body) throws E {
+        // 没经过调用入口、直接调进来的（固定会话的用法、测试）：探针脚本同样按会话的配置决定版本串带不带目标指纹
+        boolean versionScope = callScope.get() == null;
+        if (versionScope) BrowserReliability.scopedPageVersion(cfg().scopedPageVersion);
+        try {
+            if (!narrowed()) { synchronized (this) { return body.call(); } }
+            ReentrantLock lock = tabCallLock(cur());
+            if (!acquireTabLock(lock, TAB_LOCK_WAIT_MS)) return busy(cur() == null ? "" : cur().targetId);
+            try { return body.call(); } finally { lock.unlock(); }
+        } finally { if (versionScope) BrowserReliability.scopedPageVersion(false); }
+    }
+    /** 页签正忙：从 throws E 的方法里把「没执行」抛出去（E 是按调用方推出来的类型变量，这里按它的上界转一次） */
+    private static <T, E extends Throwable> T busy(String targetId) throws E {
+        throw (E) new NotDispatched(tabBusyMessage(targetId));
+    }
+    /** 同 {@link #locked}，给方法体声明了别的受检异常（throws Exception）的方法用 */
+    private <T> T lockedCall(java.util.concurrent.Callable<T> body) throws Exception { return locked(body::call); }
+    private boolean acquireTabLock(ReentrantLock lock) { return acquireTabLock(lock, TAB_LOCK_WAIT_MS); }
+    /** 拿页签锁，最多等 waitMs；被中断按没拿到 */
+    private boolean acquireTabLock(ReentrantLock lock, long waitMs) {
+        if (lock.tryLock()) return true;
+        try { return lock.tryLock(waitMs, TimeUnit.MILLISECONDS); }
+        catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return false; }
+    }
+
     /** 附着模式下 minion 自己开的页签：不动用户手工打开的页签 */
     private volatile String ownedTargetId = "";
     /**
@@ -241,12 +435,13 @@ public class BrowserSession {
     private static final String SET_VALUE_HELPER = "window.__minion_set_value=function(el,v){var d=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value');if(d&&d.set){d.set.call(el,v);}else{el.value=v;}el.dispatchEvent(new el.ownerDocument.defaultView.Event('input',{bubbles:true}));el.dispatchEvent(new el.ownerDocument.defaultView.Event('change',{bubbles:true}));};";
 
     /** 当前页签的状态；还没连上浏览器（没有当前页签）时是那一个不代表任何页签的 */
-    BrowserReliability reliability() { return current == null ? noTab : reliabilityFor(current.targetId); }
+    BrowserReliability reliability() { return cur() == null ? noTab : reliabilityFor(cur().targetId); }
 
     /**
-     * 用户在右侧面板上点了「接管」（内网浏览器方案 BR13）：按整个浏览器记——暂停 / 不确定是按页签记的，用户接管却是整个浏览器的事。
-     * 用户在动手期间，模型的动作落到哪个页签上都要停（{@link #assertAutomaticAllowed}、{@link #checkLatch}、{@link #assertAutomaticAllowedOn} 三个闸口都查它），
-     * 直到用户点「继续」。不落盘：minion 重启之后就没有了。
+     * 用户在右侧面板上点了「接管」（内网浏览器方案 BR13）：暂停 / 不确定是按页签记的，用户接管记在会话这一层。
+     * 用户在动手期间，被接管的那个对话（browser.userTakeoverScope=browser 时是所有对话）的模型动作落到哪个页签上都停
+     * （{@link #assertAutomaticAllowed}、{@link #checkLatch}、{@link #assertAutomaticAllowedOn} 三个闸口都查它），
+     * 直到用户点「继续」。不落盘：minion 重启之后就没有了。字段名和类型不要改：BrowserNeedsYouTest 用反射直接写它。
      */
     private volatile boolean userTakeover;
     private volatile long userTakeoverExpiresAt;
@@ -254,12 +449,38 @@ public class BrowserSession {
     static boolean takeoverExpired(long expiresAt, long now) { return expiresAt > 0 && expiresAt < now; }
     /** 亲手在面板上点的按钮（{@link #asUser}）在这条线程上：用户正在接管时照做——接管拦的是模型的自动动作，不拦用户自己 */
     private final ThreadLocal<Boolean> userDriving = new ThreadLocal<Boolean>();
+    /** 这次接管停哪些对话（browser.userTakeoverScope=sessionTabs）：被接管对话的会话号；takeoverScopeAll 时是整个浏览器都停，这张表不用 */
+    private final java.util.Set<String> takeoverOwners = java.util.Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private volatile boolean takeoverScopeAll = true;
+    /** 这次接管的范围是没带会话号的那一路（光标桥）按「最近一次调用是谁」猜的：紧接着带会话号的精确那一路来了，就按它重算 */
+    private volatile boolean takeoverGuessed;
+    /** 只保护「置位 + 作用域 + 过期时间」这一小段：不拿会话监视器、不在这里面发 CDP，点「接管」不用等正在跑的长动作 */
+    private final Object takeoverLock = new Object();
+    /** 最近一次带句柄的调用是哪个对话、落在哪个页签：没带会话号的「接管」按它算范围；面板不带页签问状态时也看它 */
+    private volatile String lastCallOwner = "";
+    private volatile Tab lastCallTab;
 
-    boolean userTakeover() { return userTakeover; }
+    /** 这次调用是不是被「用户接管」停住（模型那条 resume 也看它）。没有会话号的调用按整个浏览器算，和 2.4.40 一样 */
+    boolean userTakeover() { return takeoverAppliesTo(callOwner()); }
+
+    /** 这次接管停不停这个对话的调用 */
+    private boolean takeoverAppliesTo(String owner) {
+        if (!userTakeover) return false;
+        if (takeoverScopeAll || owner == null || owner.isEmpty()) return true;
+        return takeoverOwners.contains(owner);
+    }
+
+    /** 这个页签是不是被接管的对话正在用的（登记了租约的按租约算；整个浏览器都停、或者范围是直接写标记弄出来的，都算） */
+    private boolean takeoverCoversTab(String targetId) {
+        if (!userTakeover) return false;
+        if (takeoverScopeAll || takeoverOwners.isEmpty()) return true;
+        String holder = leases.ownerOf(targetId);
+        return holder != null && takeoverOwners.contains(holder);
+    }
 
     /** 闸口：用户正在接管就拒绝模型的动作（面板上用户亲手点的除外） */
     private void refuseDuringUserTakeover() throws IOException {
-        if (!userTakeover || userDriving.get() != null) return;
+        if (!takeoverAppliesTo(callOwner()) || userDriving.get() != null) return;
         throw new NotDispatched("waiting_user: " + BrowserReliability.TAKEOVER_REASON
                 + "；只能由用户在右侧面板上点「继续」解除，不要用 resume、也不要换到别的页签操作");
     }
@@ -279,33 +500,291 @@ public class BrowserSession {
     /**
      * 用户在右侧面板上点了「接管」（内网浏览器方案 BR13）：之后模型的下一个动作会停下并看到原因是「用户正在接管」。
      * 还没连上浏览器（一次都没打开过页面）时报错说明——不会因为点了面板上的按钮就去连接 / 启动 Chrome。
-     * 要拿会话的锁：只能在后台线程上调（界面上不能等一个正在跑的浏览器工具）。
+     * 不拿会话锁（浏览器对标优化 P0-6，2026-12-25）：模型正在跑长动作时也立刻置位，正在等的那几个循环看到就退。
+     * 作用域按 browser.userTakeoverScope：sessionTabs 只停发起调用的那个对话（在调用之外调，按最近一次调用是谁），browser 停整个浏览器。
      */
-    public synchronized JsonObject pauseForUserTakeover() throws IOException {
+    public JsonObject pauseForUserTakeover() throws IOException { return pauseForUserTakeover(null, "", false); }
+
+    /** 同上，面板带着会话号的那一路：{@code ownerKey} 是被接管那个对话的会话号（范围按它算，不猜） */
+    public JsonObject pauseForUserTakeover(String ownerKey) throws IOException { return pauseForUserTakeover(ownerKey, "", true); }
+
+    /** 同上；{@code targetId} 是那个对话绑的页签——返回的状态按这个页签自己的暂停 / 不确定算（不知道它的页签就按最近的调用算） */
+    public JsonObject pauseForUserTakeover(String ownerKey, String targetId) throws IOException { return pauseForUserTakeover(ownerKey, targetId, true); }
+
+    private JsonObject pauseForUserTakeover(String ownerKey, String targetId, boolean precise) throws IOException {
         if (current == null) throw new IOException("还没有打开任何页面，没有可以接管的浏览器会话");
-        userTakeover = true;
-        userTakeoverExpiresAt = System.currentTimeMillis() + USER_TAKEOVER_TTL_MS;
-        return latchState();
+        String owner = precise ? ownerKey == null ? "" : ownerKey.trim() : callOwner().isEmpty() ? lastCallOwner : callOwner();
+        String tab = targetId != null && !targetId.isEmpty() ? targetId
+                : owner.length() > 0 && owner.equals(lastCallOwner) && lastCallTab != null ? lastCallTab.targetId : "";
+        synchronized (takeoverLock) {
+            boolean wasActive = userTakeover;
+            userTakeover = true;
+            userTakeoverExpiresAt = System.currentTimeMillis() + USER_TAKEOVER_TTL_MS;
+            if (cfg().takeoverStopsWholeBrowser() || owner.isEmpty()) {
+                takeoverScopeAll = true; takeoverOwners.clear(); takeoverGuessed = false;
+            } else if (!wasActive) {
+                takeoverScopeAll = false; takeoverOwners.clear(); takeoverOwners.add(owner); takeoverGuessed = !precise;
+            } else if (takeoverScopeAll) {
+                takeoverGuessed = false;   // 已经是整个浏览器都停：保持
+            } else if (precise) {
+                if (takeoverGuessed) takeoverOwners.clear();
+                takeoverOwners.add(owner); takeoverGuessed = false;
+            }
+            // 没带会话号的那一路撞上已经在进行的接管：不扩大范围
+        }
+        return takeoverBrief(tab);
+    }
+
+    /** 只读内存的闩锁摘要（不带回执清单、不探页面、不拿会话锁）：置位和面板状态行都用它。给了页签按那个页签的暂停 / 不确定算 */
+    private JsonObject takeoverBrief(String targetId) {
+        BrowserReliability own;
+        if (targetId != null && !targetId.isEmpty()) own = reliabilityByTab.getOrDefault(targetId, noTab);
+        else { Tab tab = cur(); own = tab == null ? noTab : reliabilityFor(tab.targetId); }
+        JsonObject out = own.briefState();
+        if (userTakeover && (callOwner().isEmpty() ? takeoverAppliesTo("") : takeoverAppliesTo(callOwner()))) {
+            out.addProperty("status", "waiting_user");
+            if (text(out, "reason").isEmpty()) out.addProperty("reason", BrowserReliability.TAKEOVER_REASON);
+            out.addProperty("userTakeover", true);
+            out.addProperty("takeoverExpiresAt", userTakeoverExpiresAt);
+            out.addProperty("takeoverExpired", takeoverExpired(userTakeoverExpiresAt, System.currentTimeMillis()));
+        }
+        return out;
+    }
+
+    private void clearTakeover() {
+        synchronized (takeoverLock) {
+            userTakeover = false; userTakeoverExpiresAt = 0;
+            takeoverScopeAll = true; takeoverOwners.clear(); takeoverGuessed = false;
+        }
+    }
+
+    /** 这个页签所属对话的接管结束；被接管的对话都没有了，整件接管结束 */
+    private void releaseTakeoverForTab(String targetId, String ownerKey) {
+        synchronized (takeoverLock) {
+            if (!userTakeover) return;
+            String owner = ownerKey != null && !ownerKey.isEmpty() ? ownerKey : leases.ownerOf(targetId);
+            if (takeoverScopeAll || owner == null || owner.isEmpty()) { takeoverScopeAll = true; takeoverOwners.clear(); }
+            else takeoverOwners.remove(owner);
+            takeoverGuessed = false;
+            if (takeoverOwners.isEmpty()) { userTakeover = false; userTakeoverExpiresAt = 0; takeoverScopeAll = true; }
+        }
     }
 
     /**
      * 用户在面板上点了「继续」：核对当前页稳不稳（还在跳转 / 停在登录页 / 还有登录验证码控件就拒绝并说清原因），稳就记一条回执、
      * 清掉「用户接管」。这个页签原来的登录暂停照旧留着，要模型按规矩 resume。同样只能在后台线程上调。
+     * browser.takeoverTtlEnforced=true 才按 15 分钟过期拒绝（2.4.40 的限制）；默认只标过期不拦。
      */
-    public synchronized JsonObject resumeFromUserTakeover() throws IOException {
+    public JsonObject resumeFromUserTakeover() throws IOException { return locked(() -> resumeFromUserTakeoverLocked()); }
+    private JsonObject resumeFromUserTakeoverLocked() throws IOException {
         if (!userTakeover) throw new IOException("当前没有「用户接管」，不能从面板上继续");
-        if (current == null) throw new IOException("还没有打开任何页面，没有可以继续的浏览器会话");
-        if (takeoverExpired(userTakeoverExpiresAt, System.currentTimeMillis()))
+        if (cur() == null) throw new IOException("还没有打开任何页面，没有可以继续的浏览器会话");
+        if (cfg().takeoverTtlEnforced && takeoverExpired(userTakeoverExpiresAt, System.currentTimeMillis()))
             throw new IOException("这次接管已超过 15 分钟，旧恢复授权已过期；请重新点「接管」核对当前页面，再点「继续」");
         JsonObject scene = reliability().userTakeoverFinished();
-        userTakeover = false; userTakeoverExpiresAt = 0;
+        clearTakeover();
         JsonObject out = latchState(); out.addProperty("userTakeoverDone", true); out.add("page", scene); return out;
     }
 
-    /** 给模型和面板看的闩锁状态：当前页签自己的暂停 / 不确定，加上整个浏览器的「用户接管」（只读内存，不探页面） */
-    public synchronized JsonObject latchState() {
+    // ==================== 面板「接管 / 继续」的统一状态与恢复（浏览器对标优化 P0-6，2026-12-25） ====================
+
+    public static final String STATE_IDLE = "IDLE", STATE_USER_TAKEOVER = "USER_TAKEOVER", STATE_PAUSED_LOGIN = "PAUSED_LOGIN",
+            STATE_UNCERTAIN_WRITE = "UNCERTAIN_WRITE", STATE_PAUSED_OTHER = "PAUSED_OTHER";
+    /** 面板「继续」最多等这个页签上正在跑的动作多久 */
+    static final long PANEL_RESUME_WAIT_MS = 3000;
+
+    private String panelStateOf(BrowserReliability r, boolean underTakeover) {
+        if (underTakeover) return STATE_USER_TAKEOVER;
+        if (r == null) return STATE_IDLE;
+        if (!r.uncertainAction().isEmpty()) return STATE_UNCERTAIN_WRITE;
+        if (!r.pauseReasonText().isEmpty()) return r.loginPause() ? STATE_PAUSED_LOGIN : STATE_PAUSED_OTHER;
+        return STATE_IDLE;
+    }
+
+    /**
+     * 面板不带页签问：最近一次调用所在的页签（只有一个对话在用浏览器时就是面板正显示的那个）。
+     * 多个对话并行、面板要看的那一个不一定最近用过时，用 {@link #panelTakeoverStatus(String, String)}。
+     */
+    public JsonObject panelTakeoverStatus() { return panelTakeoverStatus(lastCallTab == null ? "" : lastCallTab.targetId, ""); }
+
+    /** 同上，按页签问 */
+    public JsonObject panelTakeoverStatus(String targetId) { return panelTakeoverStatus(targetId, ""); }
+
+    /**
+     * 面板的状态：不拿会话大锁、不探页面，只读内存。
+     * {@code state}：IDLE / USER_TAKEOVER / PAUSED_LOGIN（登录 / 验证码暂停）/ UNCERTAIN_WRITE（有发出去但没核对的写动作）/ PAUSED_OTHER（别的人工暂停）。
+     * {@code ownerKey} 是面板那个对话的会话号：没登记租约的页签按它判断在不在接管范围里。
+     */
+    public JsonObject panelTakeoverStatus(String targetId, String ownerKey) {
+        String id = targetId == null ? "" : targetId, owner = safe(ownerKey);
+        BrowserReliability r = id.isEmpty() || current == null ? (current == null ? noTab : reliabilityFor(current.targetId))
+                : reliabilityByTab.getOrDefault(id, noTab);
+        boolean under = takeoverCovers(id, owner);
+        String state = panelStateOf(r, under);
+        JsonObject out = new JsonObject();
+        out.addProperty("state", state);
+        out.addProperty("latchState", latchDescription(state));
+        out.addProperty("userTakeover", under);
+        out.addProperty("paused", !r.pauseReasonText().isEmpty());
+        out.addProperty("uncertain", !r.uncertainAction().isEmpty());
+        out.addProperty("targetId", id);
+        if (under) {
+            out.addProperty("takeoverExpiresAt", userTakeoverExpiresAt);
+            out.addProperty("takeoverExpired", takeoverExpired(userTakeoverExpiresAt, System.currentTimeMillis()));
+        }
+        return out;
+    }
+
+    /** 这个页签在不在接管范围里：给了会话号按对话算（那个对话的调用在哪个页签上都停），没给按页签算 */
+    private boolean takeoverCovers(String targetId, String owner) {
+        return owner.isEmpty() ? takeoverCoversTab(targetId) : takeoverAppliesTo(owner);
+    }
+
+    private static String latchDescription(String state) {
+        if (STATE_USER_TAKEOVER.equals(state)) return "你正在接管：这个页签上模型的操作已停，等你点「继续」";
+        if (STATE_UNCERTAIN_WRITE.equals(state)) return "有一个动作已经发出、结果没有核对：请在面板上选「已生效」或「未生效」";
+        if (STATE_PAUSED_LOGIN.equals(state)) return "停在登录 / 验证码这一步，等你处理完点「继续」";
+        if (STATE_PAUSED_OTHER.equals(state)) return "模型停下来等人工处理，处理完点「继续」";
+        return "没有接管，也没有暂停";
+    }
+
+    /** 面板不带页签：最近一次调用所在的页签 */
+    public JsonObject resumeFromPanel(String resolution) throws IOException {
+        return resumeFromPanel(lastCallTab == null ? "" : lastCallTab.targetId, "", resolution);
+    }
+
+    /** 同上，按页签 */
+    public JsonObject resumeFromPanel(String targetId, String resolution) throws IOException {
+        return resumeFromPanel(targetId, "", resolution);
+    }
+
+    /**
+     * 面板「继续」的统一恢复，只给面板在用户亲手点按钮之后调（Java 代码里调，不是工具入口；模型那边要解开暂停仍然只能走
+     * BrowserReliability.resume：userConfirmed + resumeToken）。返回 {ok, message, state}：
+     * <ul>
+     * <li>IDLE：不报错，告诉你本来就没事。</li>
+     * <li>USER_TAKEOVER：核对当前页（稳定、不在登录页、没有可见的登录 / 验证码控件）通过才结束接管；同一页签上残留的登录暂停核对通过了一并解开。</li>
+     * <li>PAUSED_LOGIN / PAUSED_OTHER：resolution 是 "" 或 confirm_login 时按人工确认核对（登记过锚点要锚点可见），通过就解开，写一条人工回执。</li>
+     * <li>UNCERTAIN_WRITE：不给 resolution 保持不动；applied / not_applied 记下人工核对结果再解开。</li>
+     * </ul>
+     * browser.takeoverUnifiedResume=false：退回旧严格逻辑（没接管就报「当前没有用户接管」）。
+     */
+    public JsonObject resumeFromPanel(String targetId, String ownerKey, String resolution) throws IOException {
+        final String choice = resolution == null ? "" : resolution.trim();
+        final String id = targetId == null ? "" : targetId, owner = safe(ownerKey);
+        final JsonObject out = new JsonObject();
+        out.addProperty("targetId", id);
+        if (!cfg().takeoverUnifiedResume) return resumeFromPanelLegacy(out);
+        if (current == null && !client.isConnected()) {
+            out.addProperty("ok", false); out.addProperty("state", STATE_IDLE);
+            out.addProperty("message", "还没有打开任何页面，没有可以继续的浏览器会话");
+            return out;
+        }
+        final Tab tab = panelTab(id);
+        if (tab == null) {
+            String gone = id.isEmpty() ? STATE_IDLE : panelStateOf(reliabilityByTab.getOrDefault(id, noTab), takeoverCovers(id, owner));
+            out.addProperty("ok", STATE_IDLE.equals(gone)); out.addProperty("state", gone);
+            out.addProperty("message", STATE_IDLE.equals(gone) ? "当前没有接管或暂停，模型可以直接操作"
+                    : "这个页签已经不在了（关掉了，或者浏览器重连过）；它上面还挂着暂停，但没处核对页面");
+            return out;
+        }
+        final BrowserReliability r = reliabilityFor(tab.targetId);
+        String state = panelStateOf(r, takeoverCovers(tab.targetId, owner));
+        if (STATE_IDLE.equals(state)) {
+            out.addProperty("ok", true); out.addProperty("state", STATE_IDLE);
+            out.addProperty("message", "当前没有接管或暂停，模型可以直接操作");
+            return out;
+        }
+        if (!choice.isEmpty() && !"confirm_login".equals(choice) && !"applied".equals(choice) && !"not_applied".equals(choice)) {
+            out.addProperty("ok", false); out.addProperty("state", state);
+            out.addProperty("message", "不认识的 resolution「" + cut(choice, 40) + "」：可以不填（继续）、confirm_login（登录已完成）、applied / not_applied（上一次动作已生效 / 未生效）");
+            return out;
+        }
+        try {
+            return runOnTab(tab, null, PANEL_RESUME_WAIT_MS, () -> resumeFromPanelOn(tab, r, owner, choice, out));
+        } catch (IOException | RuntimeException problem) {
+            String state2 = panelStateOf(reliabilityFor(tab.targetId), takeoverCovers(tab.targetId, owner));
+            out.addProperty("ok", false); out.addProperty("state", state2);
+            out.addProperty("message", problem.getMessage() == null ? problem.toString() : problem.getMessage());
+            return out;
+        }
+    }
+
+    private JsonObject resumeFromPanelLegacy(JsonObject out) {
+        try {
+            JsonObject resumed = resumeFromUserTakeover();
+            out.addProperty("ok", true); out.addProperty("state", STATE_IDLE);
+            out.addProperty("message", "已继续：模型可以接着操作浏览器");
+            out.add("detail", resumed);
+        } catch (IOException | RuntimeException problem) {
+            out.addProperty("ok", false);
+            out.addProperty("state", userTakeover ? STATE_USER_TAKEOVER : STATE_IDLE);
+            out.addProperty("message", problem.getMessage() == null ? problem.toString() : problem.getMessage());
+        }
+        return out;
+    }
+
+    /** 统一恢复的主体：已经在这个页签的临界区里（模型的动作进不来） */
+    private JsonObject resumeFromPanelOn(Tab tab, BrowserReliability r, String owner, String choice, JsonObject out) throws IOException {
+        boolean under = takeoverCovers(tab.targetId, owner);
+        boolean answered = "applied".equals(choice) || "not_applied".equals(choice);
+        String needChoice = "这个页签有一个动作已经发出、结果没有核对：请在面板上选「已生效」或「未生效」；模型不会自己重放";
+        // ① 结束接管：先核对当前页（稳定、不在登录页、没有可见的登录 / 验证码控件），没过就保持接管、说清原因
+        if (under) {
+            // browser.takeoverTtlEnforced=true 才保留 2.4.40 的限制（接管超过 15 分钟要重新点「接管」）；默认只标过期不拦
+            if (cfg().takeoverTtlEnforced && takeoverExpired(userTakeoverExpiresAt, System.currentTimeMillis()))
+                throw new IOException("这次接管已超过 15 分钟，旧恢复授权已过期；请重新点「接管」核对当前页面，再点「继续」");
+            r.userTakeoverFinished();
+            releaseTakeoverForTab(tab.targetId, owner);
+            under = takeoverCovers(tab.targetId, owner);
+            needChoice = "接管已结束；" + needChoice;
+        }
+        // ② 不确定动作：不替用户猜，applied / not_applied 是用户亲手选的才解开
+        if (!r.uncertainAction().isEmpty() && !answered) {
+            out.addProperty("ok", false); out.addProperty("state", STATE_UNCERTAIN_WRITE);
+            out.addProperty("message", needChoice);
+            return out;
+        }
+        if (!r.uncertainAction().isEmpty())
+            r.clearAfterHuman("用户在面板上核对了上一次动作的结果", r.quietScene(), choice);
+        // ③ 残留的人工暂停（登录 / 验证码 / 模型请人做的事）：用户点「继续」就是人工确认，核对通过才解开
+        if (!r.pauseReasonText().isEmpty()) {
+            if (answered) {
+                out.addProperty("ok", false); out.addProperty("state", panelStateOf(r, under));
+                out.addProperty("message", "核对结果已记下；这个页签还在等人工处理（登录 / 验证码 / 模型请你做的事），处理完点「继续」");
+                return out;
+            }
+            r.clearAfterHuman(r.loginPause() ? "用户在面板上确认登录 / 验证码已处理完" : "用户在面板上确认人工处理已完成",
+                    r.panelVerified(), "");
+        }
+        String state = panelStateOf(r, under);
+        out.addProperty("ok", true); out.addProperty("state", state);
+        if (STATE_USER_TAKEOVER.equals(state)) out.addProperty("message", "核对结果已记下；你还在接管中，点「继续」结束接管");
+        else out.addProperty("message", "已继续：模型可以接着操作浏览器");
+        return out;
+    }
+
+    /**
+     * 面板要问的那个页签：指定了按 targetId 找（没附着过、已经关了为 null）；没指定用最近一次调用的，再没有用共用默认页签。
+     * 指定的页签不在了、它上面却还挂着暂停：那个暂停只认得出状态，没处核对页面
+     */
+    private Tab panelTab(String targetId) {
+        if (targetId.isEmpty()) {
+            if (lastCallTab != null && !lastCallTab.detached && tabsById.containsKey(lastCallTab.targetId)) return lastCallTab;
+            return cur();
+        }
+        Tab tab = cur() != null && targetId.equals(cur().targetId) ? cur() : tabsById.get(targetId);
+        return tab == null || tab.detached ? null : tab;
+    }
+
+    private static String safe(String s) { return s == null ? "" : s.trim(); }
+    private static String cut(String s, int max) { return s.length() > max ? s.substring(0, max) : s; }
+
+    /** 给模型和面板看的闩锁状态：当前页签自己的暂停 / 不确定，加上「用户接管」（只读内存，不探页面）。接管按作用域算：别的对话被接管，这里不带 */
+    public JsonObject latchState() { return locked(() -> latchStateLocked()); }
+    private JsonObject latchStateLocked() {
         JsonObject out = reliability().state();
-        if (userTakeover) {
+        if (takeoverAppliesTo(callOwner())) {
             out.addProperty("status", "waiting_user");
             if (text(out, "reason").isEmpty()) out.addProperty("reason", BrowserReliability.TAKEOVER_REASON);
             out.addProperty("userTakeover", true);
@@ -322,13 +801,13 @@ public class BrowserSession {
     public String needsYouLabel(String targetId) {
         BrowserReliability r;
         if (targetId != null && !targetId.isEmpty()) {
-            Tab tab = current;
-            if (userTakeover && (reliabilityByTab.containsKey(targetId)
+            Tab tab = cur();
+            if (userTakeover && takeoverCoversTab(targetId) && (reliabilityByTab.containsKey(targetId)
                     || tab != null && targetId.equals(tab.targetId))) return "浏览器由你接管中";
             r = reliabilityByTab.get(targetId);
         } else {
-            if (userTakeover) return "浏览器由你接管中";
-            Tab tab = current;
+            Tab tab = cur();
+            if (userTakeover && takeoverCoversTab(tab == null ? "" : tab.targetId)) return "浏览器由你接管中";
             r = tab == null ? noTab : reliabilityByTab.get(tab.targetId);
         }
         if (r != null && r.waitingForUser()) return "浏览器等待人工处理";
@@ -343,10 +822,11 @@ public class BrowserSession {
      * 当前页签在登录页上（按地址认，内网浏览器方案 BR9）也在这里停下来：暂停会话、带回 resumeToken，等用户手工登录之后 resume。
      * 已经暂停 / 不确定的先按原来的话说，不再压一条新的暂停原因。用户正在面板上接管时也在这里停下（按整个浏览器记）。
      */
-    public synchronized void assertAutomaticAllowed() throws IOException {
+    public void assertAutomaticAllowed() throws IOException { locked(() -> { assertAutomaticAllowedLocked(); return null; }); }
+    private void assertAutomaticAllowedLocked() throws IOException {
         forgetSettledInterrupted();
         refuseDuringUserTakeover();
-        String where = tabUrl(current);
+        String where = tabUrl(cur());
         // 不知道页签在哪个地址上（只有直连、而且连 /json 都取不到才会这样）：不因为「不知道」拒绝。知道的一律按策略判。
         // 闸口的三处拒绝都是写前预检（动作还没发出去），一律带 NotDispatched：工具层据此回 noSideEffect，不看报错文字
         try {
@@ -370,7 +850,7 @@ public class BrowserSession {
     private void checkLoginPage(String where) throws IOException {
         String reason = BrowserLogin.loginPageReason(where);
         if (reason == null) return;
-        reliability().pause("需要登录：当前在登录页（" + reason + "）：" + where + "。" + LOGIN_HINT);
+        reliability().pause("需要登录：当前在登录页（" + reason + "）：" + where + "。" + LOGIN_HINT, null, BrowserReliability.PAUSE_LOGIN);
         throw new IOException(reliability().state().toString());
     }
 
@@ -380,10 +860,11 @@ public class BrowserSession {
      * 否则暂停会话（记下锚点，resume 不带 selector 就用它）并返回 {@code loggedIn=false} + 原因 + resumeToken。不看暂停状态——暂停了正是要用它。
      * 还没打开任何页面时不暂停，只报「先 open」。
      */
-    public synchronized JsonObject ensureLogin(String anchor, String frame) throws IOException {
+    public JsonObject ensureLogin(String anchor, String frame) throws IOException { return locked(() -> ensureLoginLocked(anchor, frame)); }
+    private JsonObject ensureLoginLocked(String anchor, String frame) throws IOException {
         forgetSettledInterrupted();
         JsonObject out = new JsonObject();
-        if (!client.isConnected() || current == null) {
+        if (!client.isConnected() || cur() == null) {
             out.addProperty("loggedIn", false);
             out.addProperty("loginProblem", "还没有打开任何页面；先 Browser open，再 ensure_login");
             return out;
@@ -392,7 +873,7 @@ public class BrowserSession {
         JsonObject page = null;
         try {
             // 页面停在弹窗上时不探（探测本身会被弹窗挡住，内网浏览器方案 BR3）：只按地址判
-            if (client.rawPendingDialog(current.sessionId) == null) {
+            if (client.rawPendingDialog(cur().sessionId) == null) {
                 page = reliability().probe("", "", false);
                 live = text(page, "url");
             }
@@ -417,7 +898,7 @@ public class BrowserSession {
                     : "不在登录页、没有可见的登录 / 验证码控件（通用规则，不证明业务上一定已登录；要确定就带 selector 给一个登录成功后才有的锚点）");
             return out;
         }
-        JsonObject paused = reliability().pause("需要登录：" + problem + "。" + LOGIN_HINT, anchor);
+        JsonObject paused = reliability().pause("需要登录：" + problem + "。" + LOGIN_HINT, anchor, BrowserReliability.PAUSE_LOGIN);
         paused.addProperty("loggedIn", false);
         paused.addProperty("loginProblem", problem);
         paused.addProperty("url", url);
@@ -442,13 +923,15 @@ public class BrowserSession {
     public BrowserSiteStore sites() { return sites; }
 
     /** 当前页面属于哪个站点（按当前页面的源比档案里的源）；没打开页面、不属于任何站点、没有档案目录 = null */
-    public synchronized BrowserSite currentSite() {
+    public BrowserSite currentSite() { return locked(() -> currentSiteLocked()); }
+    private BrowserSite currentSiteLocked() {
         BrowserSiteStore store = sites;
         return store == null ? null : store.match(currentPageUrl());
     }
 
     /** 给模型 / 面板的站点摘要：{id, name, notes（截到 600 字）, denyClickText}；当前页面不属于任何站点 = null */
-    public synchronized JsonObject siteSummary() {
+    public JsonObject siteSummary() { return locked(() -> siteSummaryLocked()); }
+    private JsonObject siteSummaryLocked() {
         BrowserSite site = currentSite();
         if (site == null) return null;
         JsonObject out = new JsonObject();
@@ -477,7 +960,8 @@ public class BrowserSession {
      * 点击之前用的那份危险动作清单：tools.json 的 browser.dangerousPatterns 加上当前页面所属站点的 denyClickText（内网浏览器方案 BR15）。
      * 站点清单（允许 / 拒绝）不受影响。每次现算：换了页面就换
      */
-    public synchronized BrowserPolicy dangerPolicy() {
+    public BrowserPolicy dangerPolicy() { return locked(() -> dangerPolicyLocked()); }
+    private BrowserPolicy dangerPolicyLocked() {
         return dangerPolicyForUrl(currentPageUrl());
     }
 
@@ -501,7 +985,7 @@ public class BrowserSession {
      * 调用方已经过了暂停 / 策略那一关；这里只管「同一个站点不并着写」
      */
     public <T> T onSiteLock(final TabCall<T> call) throws IOException {
-        return siteLocks.run(SiteLockManager.site(tabUrl(current)), siteLockTimeoutMs, call::run);
+        return siteLocks.run(SiteLockManager.site(tabUrl(cur())), siteLockTimeoutMs, call::run);
     }
 
     /** 给 status 看的：开没开、等多久、当前页签在哪个站点、那个站点现在有没有人拿着 / 几个在排队 */
@@ -509,7 +993,7 @@ public class BrowserSession {
         JsonObject out = new JsonObject();
         out.addProperty("timeoutMs", siteLockTimeoutMs);
         if (siteLockTimeoutMs <= 0) return out;
-        String site = SiteLockManager.site(tabUrl(current));
+        String site = SiteLockManager.site(tabUrl(cur()));
         out.addProperty("site", site);
         out.addProperty("heldByAnother", !site.isEmpty() && siteLocks.held(site));
         out.addProperty("queued", siteLocks.queued(site));
@@ -530,8 +1014,9 @@ public class BrowserSession {
     public String defaultDownloadDir() { return defaultDownloadDir; }
 
     /** 可能触发下载的动作票据；后续只读状态查询不会覆盖它。 */
-    public synchronized void noteDownloadAction(String kind, String targetId) {
-        String target = targetId == null || targetId.trim().isEmpty() ? current == null ? "" : current.targetId : targetId.trim();
+    public void noteDownloadAction(String kind, String targetId) { locked(() -> { noteDownloadActionLocked(kind, targetId); return null; }); }
+    private void noteDownloadActionLocked(String kind, String targetId) {
+        String target = targetId == null || targetId.trim().isEmpty() ? cur() == null ? "" : cur().targetId : targetId.trim();
         lastDownloadAction = new DownloadAction(UUID.randomUUID().toString(), kind, target, currentOrigin(), System.currentTimeMillis());
     }
 
@@ -582,10 +1067,19 @@ public class BrowserSession {
     }
 
     /** 宿主直接读取的事实，不经过子 Agent 摘要；不连接、不启动浏览器。 */
-    public synchronized JsonObject hostFacts() {
+    public JsonObject hostFacts() { return locked(() -> hostFactsLocked()); }
+    private JsonObject hostFactsLocked() {
         JsonObject out = automationState();
         out.addProperty("url", currentPageUrl()); out.addProperty("origin", currentOrigin());
         pruneDownloadAssociations();
+        JsonArray downloads = downloadRows();
+        out.add("downloads", downloads);
+        return out;
+    }
+
+    /** 已登记的下载逐条现状（在 downloadLock 里读会话级的那几张表） */
+    private JsonArray downloadRows() {
+        synchronized (downloadLock) {
         JsonArray downloads = new JsonArray();
         java.util.Set<String> ids = new java.util.HashSet<String>();
         ids.addAll(downloadAssociations.keySet()); ids.addAll(trackedDownloads.keySet()); ids.addAll(dangerousDownloads.keySet());
@@ -598,8 +1092,8 @@ public class BrowserSession {
             if (dangerousDownloads.containsKey(guid)) row.addProperty("blocked", true);
             downloads.add(row);
         }
-        out.add("downloads", downloads);
-        return out;
+        return downloads;
+        }
     }
 
     /** 这个地址按策略放不放行；不放行就抛，说明是哪个站点、撞了哪个清单、怎么办 */
@@ -618,7 +1112,7 @@ public class BrowserSession {
     private String tabUrl(Tab tab) throws IOException {
         if (tab == null) return "";
         if (!tab.url.isEmpty()) return tab.url;
-        if (tab == current && !currentUrl.isEmpty()) return currentUrl;
+        if (tab == cur() && !curUrl().isEmpty()) return curUrl();
         if (!flatten || tab.targetId.isEmpty() || !client.isConnected()) return "";
         for (JsonObject t : pageTargets())
             if (tab.targetId.equals(value(t, "targetId")) && "page".equals(value(t, "type"))) { tab.url = value(t, "url"); break; }
@@ -626,9 +1120,10 @@ public class BrowserSession {
     }
 
     /** 当前页签所在的源（给审计记站点用）；不知道是空串 */
-    public synchronized String currentOrigin() {
+    public String currentOrigin() { return locked(() -> currentOriginLocked()); }
+    private String currentOriginLocked() {
         String where;
-        try { where = tabUrl(current); } catch (IOException | RuntimeException unknown) { where = ""; }
+        try { where = tabUrl(cur()); } catch (IOException | RuntimeException unknown) { where = ""; }
         return policy.origin(where);
     }
 
@@ -641,10 +1136,10 @@ public class BrowserSession {
     private void noteNavigation(String sessionId, String url) {
         observationEpoch.incrementAndGet();
         if (!flatten) {
-            if (current != null) {
-                current.url = url;
-                current.navigatedSinceSnapshot = true;
-                current.focusStale = true;
+            if (cur() != null) {
+                cur().url = url;
+                cur().navigatedSinceSnapshot = true;
+                cur().focusStale = true;
             }
             agentActions.advanceEpoch("页面跳转");   // 可视化光标：旧页面上的指针、轨迹作废
             return;
@@ -654,7 +1149,7 @@ public class BrowserSession {
             tab.url = url;
             tab.navigatedSinceSnapshot = true;
             tab.focusStale = true;
-            if (tab == current) agentActions.advanceEpoch("页面跳转");
+            if (tab == cur()) agentActions.advanceEpoch("页面跳转");
         }
     }
 
@@ -676,9 +1171,9 @@ public class BrowserSession {
      * 只在配了站点策略时才用——没配的话多这一趟往返没有意义
      */
     private String landedUrl() {
-        Tab tab = current;
-        if (tab == null) return currentUrl;
-        if (client.rawPendingDialog(tab.sessionId) != null) return currentUrl;
+        Tab tab = cur();
+        if (tab == null) return curUrl();
+        if (client.rawPendingDialog(tab.sessionId) != null) return curUrl();
         return pageInfoUrl();
     }
 
@@ -686,16 +1181,17 @@ public class BrowserSession {
     private void checkLanded() throws IOException {
         if (!policy.restricted()) return;
         String landed = landedUrl();
-        currentUrl = landed;
-        if (current != null) current.url = landed;
+        setCurUrl(landed);
+        if (cur() != null) cur().url = landed;
         checkSitePolicy(landed);
     }
 
     /** 当前页签按站点策略不放行的原因；放行、没配策略、不知道在哪个地址 = null */
-    public synchronized String policyRefusal() {
+    public String policyRefusal() { return locked(() -> policyRefusalLocked()); }
+    private String policyRefusalLocked() {
         if (!policy.restricted()) return null;
         try {
-            String where = tabUrl(current);
+            String where = tabUrl(cur());
             if (where.isEmpty()) return null;
             BrowserPolicy.Decision decision = policy.check(where);
             return decision.allowed ? null : decision.reason;
@@ -703,19 +1199,32 @@ public class BrowserSession {
     }
 
     /** 当前页签所在的地址（给审计记「哪一次动作落在哪个页面」用）；不知道是空串。只读已记下的，不问浏览器 */
-    public synchronized String currentPageUrl() { return current != null && !current.url.isEmpty() ? current.url : currentUrl; }
+    /**
+     * 当前页签的地址（给审计记「哪一次动作落在哪个页面」用）；不知道是空串。只读已记下的，不问浏览器、不拿页签的锁。
+     * 在调用里面是这次调用所在的页签；browser.auditActualTargetUrl=true（默认）时、收窄模式下、调用之外、同一条线程上刚跑完一次调用的
+     * （记审计的那几行）是那一次的页签；其余（包括关掉这个开关时）是共用的默认页签——和 2.4.40 一样
+     */
+    public String currentPageUrl() {
+        LastCall last = callScope.get() == null && cfg().auditActualTargetUrl ? lastCall.get() : null;
+        if (last != null && !last.url.isEmpty()) return last.url;
+        return cur() != null && !cur().url.isEmpty() ? cur().url : curUrl();
+    }
     /** 当前页签的暂停 / 不确定状态（带页签 id），加上整个浏览器的「用户接管」（内网浏览器方案 BR13） */
-    public synchronized JsonObject automationState() {
+    public JsonObject automationState() { return locked(() -> automationStateLocked()); }
+    private JsonObject automationStateLocked() {
         JsonObject state = latchState();
-        state.addProperty("tab", current == null ? "" : current.targetId);
+        state.addProperty("tab", cur() == null ? "" : cur().targetId);
         return state;
     }
 
     /** 是否连在浏览器级端点上（一条连接多个页签） */
-    public synchronized boolean isFlatten() { return flatten; }
+    public boolean isFlatten() { return flatten; }
 
-    /** 放弃这条会话（配置变更/退出）：只断开自己的调试连接，不关用户自己启动的 Chrome；清掉 HUD 监听与回执线程 */
-    public synchronized void close() {
+    /**
+     * 放弃这条会话（配置变更/退出）：只断开自己的调试连接，不关用户自己启动的 Chrome；清掉 HUD 监听与回执线程。
+     * 旧路径下拿着会话监视器做（和还在跑的调用互斥）；页签表这些结构在结构锁里清
+     */
+    public void close() {
         closed = true;
         try { agentActions.close("会话关闭"); } catch (RuntimeException ignored) { /* 可视化收尾失败不影响断开 */ }
         synchronized (activityLock) {
@@ -723,11 +1232,14 @@ public class BrowserSession {
             if (activityThrottle != null) { activityThrottle.close(); activityThrottle = null; }
         }
         receiptWorker.shutdownNow();
-        client.disconnect();
-        current = null; userTakeover = false; userTakeoverExpiresAt = 0; lastDownloadAction = null;
-        downloadAssociations.clear(); dangerousDownloads.clear(); dangerousDownloadTimes.clear();
-        tabs.clear(); tabsById.clear(); tabBySession.clear(); frameBySession.clear(); autoAttachRequested.clear();
-        reliabilityByTab.clear(); forgetPages();
+        synchronized (this) { synchronized (structureLock) {
+            client.disconnect();
+            current = null; currentUrl = ""; clearTakeover(); lastCallOwner = ""; lastCallTab = null; activeScopes.clear(); lastDownloadAction = null;
+            tabAbortEpoch.clear(); leases.clear();
+            downloadAssociations.clear(); dangerousDownloads.clear(); dangerousDownloadTimes.clear();
+            tabs.clear(); tabsById.clear(); tabBySession.clear(); frameBySession.clear(); autoAttachRequested.clear();
+            reliabilityByTab.clear(); forgetPages();
+        } }
     }
 
     /** 面板 / 运行页 / 回执卡读取的弹窗与文件抽屉（内存、有界、已脱敏） */
@@ -759,20 +1271,20 @@ public class BrowserSession {
 
     /** 一次动作开始：拿发射句柄（没有订阅者时是空句柄）。返回上一层的那一个，收尾时 {@link #cursorEnd} 还回去 */
     BrowserAgentActionHub.Action cursorBegin(String action) {
-        BrowserAgentActionHub.Action previous = cursorAction;
-        Tab tab = current;
-        cursorAction = agentActions.begin(BrowserAgentActionNames.label(action), BrowserAgentActionNames.phase(action))
-                .on(tab == null ? "" : tab.targetId);
+        BrowserAgentActionHub.Action previous = cursorAction.get();
+        Tab tab = cur();
+        cursorAction.set(agentActions.begin(BrowserAgentActionNames.label(action), BrowserAgentActionNames.phase(action))
+                .on(tab == null ? "" : tab.targetId));
         return previous;
     }
 
     void cursorEnd(BrowserAgentActionHub.Action previous) {
-        cursorAction.end();
-        cursorAction = previous;
+        cursorAction.get().end();
+        cursorAction.set(previous);
     }
 
     /** 当前这一次动作的发射句柄（选择器路径的 BrowserReliability 用；没有动作时是空句柄） */
-    BrowserAgentActionHub.Action cursor() { return cursorAction; }
+    BrowserAgentActionHub.Action cursor() { return cursorAction.get(); }
 
     void noteCursorCss(double x, double y) {
         if (!Double.isNaN(x) && !Double.isInfinite(x) && !Double.isNaN(y) && !Double.isInfinite(y)) {
@@ -785,7 +1297,7 @@ public class BrowserSession {
     /** 光标锚点 CSS 坐标：优先最近指针位置，否则取主视口中心（仅在已有光标订阅者时读布局视口；取不到退回 800x600 的中心） */
     double[] cursorAnchorCss() {
         if (hasLastCursorCss) return new double[]{lastCursorCssX, lastCursorCssY};
-        Tab tab = current;
+        Tab tab = cur();
         if (tab == null) return new double[]{400.0, 300.0};
         try {
             JsonObject metrics = cmd(tab, "Page.getLayoutMetrics", new JsonObject());
@@ -821,7 +1333,7 @@ public class BrowserSession {
     private void cursorAimAtRect(Plan plan) {
         if (plan != null && plan.hasRect) {
             noteCursorCss(plan.rectX + plan.rectW / 2.0, plan.rectY + plan.rectH / 2.0);
-            cursorAction.aim(plan.rectX + plan.rectW / 2.0, plan.rectY + plan.rectH / 2.0,
+            cursorAction.get().aim(plan.rectX + plan.rectW / 2.0, plan.rectY + plan.rectH / 2.0,
                     BrowserAgentActionEvent.RECT_CENTER_ESTIMATE);
         }
     }
@@ -830,11 +1342,11 @@ public class BrowserSession {
     private void cursorFail(String detail) {
         String reason = detail == null ? "" : detail.trim();
         if (reason.startsWith("AX 动作明确未执行: ")) reason = reason.substring("AX 动作明确未执行: ".length());   // NotExecuted 自己带的前缀
-        cursorAction.result(false, true, reason.isEmpty() ? "未执行" : "未执行：" + reason);
+        cursorAction.get().result(false, true, reason.isEmpty() ? "未执行" : "未执行：" + reason);
     }
 
     private void cursorPending(String statusText) {
-        cursorAction.result(false, false, statusText);
+        cursorAction.get().result(false, false, statusText);
     }
 
     /** 面板可见时挂活动监听（HUD 用）；不可见 / 关闭时摘掉，不能泄漏监听或线程 */
@@ -915,11 +1427,34 @@ public class BrowserSession {
         } catch (RuntimeException rejected) { /* 队列满 / 已关闭：丢弃，不阻塞工具执行 */ }
     }
 
-    /** 后台线程：按目标 cssRect 扩边 48px 裁局部缩略图；PNG 只留内存。等当前动作释放会话锁后再截，不挡主流程 */
-    private synchronized void captureReceipt(BrowserActivity activity) {
-        if (closed || current == null || !client.isConnected() || activity == null || !activity.hasRect()) return;
+    /**
+     * 后台线程：按目标 cssRect 扩边 48px 裁局部缩略图；PNG 只留内存。等这个页签上的动作放开页签（旧路径是会话锁）再截，不挡主流程。
+     * 收窄之后按活动自己的页签来：等的是那个页签，别的页签上的动作再长也不耽误
+     */
+    private void captureReceipt(BrowserActivity activity) {
+        if (closed || activity == null || !activity.hasRect()) return;
+        if (!narrowed()) { synchronized (this) { captureReceiptOn(activity); } return; }
+        if (activity.targetId == null || activity.targetId.isEmpty()) return;
+        Tab target = tabsById.get(activity.targetId);
+        if (target == null || target.detached || !client.isConnected()) return;
+        ReentrantLock lock = tabCallLock(target);
+        lock.lock();
+        CallScope previous = callScope.get();
+        boolean entered = false;
+        try {
+            callScope.set(new CallScope(target, null, currentUrl, abortEpoch(target.targetId))); entered = true;
+            captureReceiptOn(activity);
+        } finally {
+            if (entered) { if (previous != null) callScope.set(previous); else callScope.remove(); }
+            lock.unlock();
+        }
+    }
+
+    /** 已经在页签（旧路径：会话）的临界区里 */
+    private void captureReceiptOn(BrowserActivity activity) {
+        if (closed || cur() == null || !client.isConnected() || activity == null || !activity.hasRect()) return;
         // 锁内核对活动归属：跨页签 / 空 targetId 不能截当前页签冒充原会话回执
-        if (activity.targetId == null || activity.targetId.isEmpty() || !activity.targetId.equals(current.targetId)) return;
+        if (activity.targetId == null || activity.targetId.isEmpty() || !activity.targetId.equals(cur().targetId)) return;
         double cssWidth = 0, cssHeight = 0;
         try {
             JsonObject metrics = cmd("Page.getLayoutMetrics", new JsonObject());
@@ -967,7 +1502,7 @@ public class BrowserSession {
             }
             @Override public void targetCrashed(String sessionId) {
                 Tab tab=sessionId==null||sessionId.isEmpty()?null:tabBySession.get(sessionId);
-                if(tab==null&&current!=null&&java.util.Objects.equals(sessionId,current.sessionId))tab=current;
+                if(tab==null&&cur()!=null&&java.util.Objects.equals(sessionId,cur().sessionId))tab=cur();
                 if(tab!=null)tab.crashed=true;
             }
         });
@@ -975,7 +1510,11 @@ public class BrowserSession {
         client.setTargetListener(new CdpClient.TargetListener() {
             @Override public void targetCreated(JsonObject info) { notePage(info); }
             @Override public void targetInfoChanged(JsonObject info) { notePage(info); }
-            @Override public void targetDestroyed(String targetId) { SeenPage gone = pages.get(targetId); if (gone != null) gone.closed = true; }
+            @Override public void targetDestroyed(String targetId) {
+                SeenPage gone = pages.get(targetId);
+                if (gone != null) gone.closed = true;
+                leases.releaseTarget(targetId);   // 页签关了，它的租约作废
+            }
         });
         // 主框架导航（内网浏览器方案 BR8）：页签换地址了，站点策略跟着看
         client.setNavigationListener(new CdpClient.NavigationListener() {
@@ -1026,11 +1565,13 @@ public class BrowserSession {
     }
 
     private void forgetPages() {
-        pages.clear(); popupsReportedUpTo.clear(); discoveryOn = false;
+        pages.clear(); discoveryOn = false;
+        synchronized (popupsReportedUpTo) { popupsReportedUpTo.clear(); }
     }
 
-    // 注意:AgentLoop 同回合并行执行工具,公开方法用 synchronized 串行化,
-    // 避免多个工具并发触发 ensureConnected 的双连接竞态。
+    // 注意：AgentLoop 同回合并行执行工具。建连接（可能要启动 Chrome）在结构锁里做，两个工具同时触发也只会连一次。
+    // 连上之后每次调用各自拿自己页签的锁（见 locked）：browser.sessionMonitorNarrowing=true 且是扁平模式时不同页签并行，
+    // 关着、或者直连模式，仍然是原来那一把会话监视器。
 
     private void ensureConnected() throws IOException {
         if (client.isConnected()) {
@@ -1038,60 +1579,102 @@ public class BrowserSession {
             else if (current == null) current = new Tab("", null, "");
             return;
         }
-        // 断线重连:旧页面的域启用/辅助函数注入均失效,需重新执行
-        String listed = "";
-        try {
-            String browserWs = launcher.browserEndpoint();
-            if (browserWs != null) {
-                client.connect(browserWs);
-                flatten = true;
-            } else {
-                String endpoint = launcher.pageEndpoint();
-                client.connect(endpoint);
-                flatten = false;
-                listed = listedPageUrl(endpoint);   // 直连只有这一个页签：地址取 /json 里对得上这条端点的那个
+        synchronized (structureLock) {
+            if (client.isConnected()) {
+                if (flatten) ensureCurrentTab();
+                else if (current == null) current = new Tab("", null, "");
+                return;
             }
-        } catch (Exception e) {
-            throw new IOException("浏览器启动失败: " + e.getMessage());
+            // 断线重连:旧页面的域启用/辅助函数注入均失效,需重新执行
+            String listed = "";
+            try {
+                String browserWs = launcher.browserEndpoint();
+                if (browserWs != null) {
+                    client.connect(browserWs);
+                    flatten = true;
+                } else {
+                    String endpoint = launcher.pageEndpoint();
+                    client.connect(endpoint);
+                    flatten = false;
+                    listed = listedPageUrl(endpoint);   // 直连只有这一个页签：地址取 /json 里对得上这条端点的那个
+                }
+            } catch (Exception e) {
+                throw new IOException("浏览器启动失败: " + e.getMessage());
+            }
+            tabs.clear(); tabsById.clear();
+            tabBySession.clear();
+            frameBySession.clear();
+            autoAttachRequested.clear();
+            current = null;
+            forgetPages();
+            if (flatten) { enableTargetDiscovery(); ensureCurrentTab(); }
+            else { current = new Tab("", null, listed); currentUrl = listed; }
+            // 重连之后租约只留页签还在的（Chrome 没重启时页签都还在，各对话的专属页照旧）
+            leases.retain(id -> pages.containsKey(id) && !pages.get(id).closed);
+            agentActions.advanceEpoch("连接浏览器");
+            BrowserLockPolicy.attached(cfg(), flatten);   // 执行守卫据它决定浏览器调用怎么上锁：直连模式一律全局串行
+            if(downloadDirectory!=null)restoreDownloadBehavior();
         }
-        tabs.clear(); tabsById.clear();
-        tabBySession.clear();
-        frameBySession.clear();
-        autoAttachRequested.clear();
-        current = null;
-        forgetPages();
-        if (flatten) { enableTargetDiscovery(); ensureCurrentTab(); }
-        else { current = new Tab("", null, listed); currentUrl = listed; }
-        agentActions.advanceEpoch("连接浏览器");
-        if(downloadDirectory!=null)restoreDownloadBehavior();
     }
     private void restoreDownloadBehavior() throws IOException {
         JsonObject p=new JsonObject();p.addProperty("behavior","allow");p.addProperty("downloadPath",downloadDirectory.toString());p.addProperty("eventsEnabled",true);
         try{browserCommand("Browser.setDownloadBehavior",p);}catch(IOException oldChrome){cmd("Page.setDownloadBehavior",p);}
-        downloadCursor=client.eventCursor();
+        synchronized (downloadLock) { downloadCursor=client.eventCursor(); }
     }
 
-    /** 扁平化下选定默认页签：附着模式用 minion 自己开的页签（没有就开一个），启动模式用第一个页面 */
+    /**
+     * 扁平化下选定默认页签：附着模式用 minion 自己开的页签（没有就开一个），启动模式用第一个页面。
+     * 这个页签是所有对话共用的（没有句柄的用法、没赶上专属页签的对话才用它）：不能落在谁的专属页（租约页）上，
+     * 第一个页面已经被租走就换一个没被租的，都租出去了就另开一个空白页
+     */
     private void ensureCurrentTab() throws IOException {
         if (current != null && !current.detached) return;
-        current = null;
-        if (launcher.attachOnly()) {
-            Tab owned = ownedTargetId.isEmpty() ? null : attachExisting(ownedTargetId, false);
-            if (owned == null) {
-                JsonObject p = new JsonObject(); p.addProperty("url", "about:blank");
-                String id = value(browserCommand("Target.createTarget", p), "targetId");
-                if (id.isEmpty()) throw new IOException("无法在已运行的 Chrome 里打开页签");
-                ownedTargetId = id;
-                owned = attach(id, "about:blank");
+        synchronized (structureLock) {
+            if (current != null && !current.detached) return;
+            current = null;
+            if (launcher.attachOnly()) {
+                Tab owned = ownedTargetId.isEmpty() ? null : attachExisting(ownedTargetId, false);
+                if (owned == null) {
+                    String id = createBlankTarget();
+                    if (id.isEmpty()) throw new IOException("无法在已运行的 Chrome 里打开页签");
+                    ownedTargetId = id;
+                    owned = attach(id, "about:blank");
+                }
+                current = owned;
+            } else {
+                JsonObject first = firstUnleasedPage();
+                String firstId = first == null ? "" : value(first, "id");
+                if (firstId.isEmpty()) {
+                    firstId = firstPageTarget();
+                    if (!firstId.isEmpty() && leases.ownerOf(firstId) != null) firstId = "";
+                }
+                if (firstId.isEmpty()) firstId = createBlankTarget();
+                if (firstId.isEmpty()) throw new IOException("Chrome 里没有可用的页面标签");
+                current = attach(firstId, first != null && firstId.equals(value(first, "id")) ? value(first, "url") : "");
             }
-            current = owned;
-        } else {
-            JsonObject first = firstPageFromList();
-            String firstId = first == null ? firstPageTarget() : value(first, "id");
-            if (firstId.isEmpty()) throw new IOException("Chrome 里没有可用的页面标签");
-            current = attach(firstId, first == null ? "" : value(first, "url"));
+            client.setDefaultSession(current.sessionId);
         }
-        client.setDefaultSession(current.sessionId);
+    }
+
+    /** 新开一个空白页，返回 targetId（开不出来是空串） */
+    private String createBlankTarget() throws IOException {
+        JsonObject p = new JsonObject(); p.addProperty("url", "about:blank");
+        return value(browserCommand("Target.createTarget", p), "targetId");
+    }
+
+    /** /json 列表里第一个没被别的对话租着的页面（没开专属页签时就是第一个页面）；取不到是 null */
+    private JsonObject firstUnleasedPage() {
+        try {
+            JsonArray pages = JsonParser.parseString(launcher.pagesJson()).getAsJsonArray();
+            for (JsonElement e : pages)
+                if (e.isJsonObject()) {
+                    JsonObject p = e.getAsJsonObject();
+                    if (!"page".equals(value(p, "type")) || value(p, "id").isEmpty()) continue;
+                    if (leases.ownerOf(value(p, "id")) != null) continue;
+                    return p;
+                }
+        } catch (RuntimeException | IOException unavailable) { }
+        return null;
     }
 
     /**
@@ -1144,8 +1727,10 @@ public class BrowserSession {
         String sessionId = value(client.command(CdpClient.BROWSER, "Target.attachToTarget", p), "sessionId");
         if (sessionId.isEmpty()) throw new IOException("附着页签失败: " + targetId);
         Tab tab = new Tab(targetId, sessionId, url);
-        tabs.put(targetId, tab); tabsById.put(targetId, tab);
-        tabBySession.put(sessionId, tab);
+        synchronized (structureLock) {
+            tabs.put(targetId, tab); tabsById.put(targetId, tab);
+            tabBySession.put(sessionId, tab);
+        }
         watchDialogs(sessionId);
         return tab;
     }
@@ -1161,7 +1746,7 @@ public class BrowserSession {
     public void setDialogPolicy(String policy) { dialogPolicy = normalizeDialogPolicy(policy); }
 
     /** 现在生效的弹窗策略（ask / accept / dismiss） */
-    public synchronized String dialogPolicy() { return dialogPolicy; }
+    public String dialogPolicy() { return dialogPolicy; }
 
     private void watchDialogs(String sessionId) {
         client.setDialogWatch(sessionId, new CdpClient.DialogWatch() {
@@ -1176,18 +1761,22 @@ public class BrowserSession {
         });
     }
 
-    private synchronized void noteHandled(String sessionId, JsonObject dialog, String how) {
+    /** 替用户处理掉一个弹窗：会话级的清单，自己的小锁（不再靠会话监视器：不同页签上的调用并行时也在记） */
+    private void noteHandled(String sessionId, JsonObject dialog, String how) {
         JsonObject entry = dialog.deepCopy();
         entry.addProperty("handled", how);
-        handledDialogs.add(entry);
-        if (handledDialogs.size() > 20) handledDialogs.remove(0);
+        synchronized (handledDialogs) {
+            handledDialogs.add(entry);
+            if (handledDialogs.size() > 20) handledDialogs.remove(0);
+        }
         activityFeed.dialogAnswered(sessionId, value(dialog, "url"), value(dialog, "type"), value(dialog, "message"),
                 "agent", how);
     }
 
     /** 当前页签（含它下面跨进程 iframe 的会话）上挂着的弹窗；没有 = null */
-    public synchronized JsonObject pendingDialog() {
-        return current == null ? null : pendingDialogOf(current);
+    public JsonObject pendingDialog() { return locked(() -> pendingDialogLocked()); }
+    private JsonObject pendingDialogLocked() {
+        return cur() == null ? null : pendingDialogOf(cur());
     }
 
     private JsonObject pendingDialogOf(Tab tab) {
@@ -1233,8 +1822,9 @@ public class BrowserSession {
      * 处理当前页签上挂着的弹窗；之前有动作被它打断的话，接着把那个动作做完（等那条命令回来、核对回执）。
      * 输入到 prompt 里的文字只回长度，不进结果。
      */
-    public synchronized JsonObject handleDialog(boolean accept, String promptText) throws IOException {
-        Tab tab = current;
+    public JsonObject handleDialog(boolean accept, String promptText) throws IOException { return locked(() -> handleDialogLocked(accept, promptText)); }
+    private JsonObject handleDialogLocked(boolean accept, String promptText) throws IOException {
+        Tab tab = cur();
         if (tab == null) throw new IOException("浏览器未连接,请先执行 Browser 工具");
         String session = dialogSession(tab);
         JsonObject dialog = session == null ? null : client.pendingDialog(session);
@@ -1289,12 +1879,14 @@ public class BrowserSession {
         try {
             if (!was.objectGroup.isEmpty()) { release(was.objectGroup, was.frameSession); release(was.objectGroup, tab.sessionId); }
         } catch (RuntimeException gone) { /* 引用随页面走了 */ }
-        reliabilityFor(tab.targetId).pause("页面弹窗已经关了（不是 minion 处理的），被打断的「" + was.kind + "」没有核对回执；人工核对后 resume");
+        reliabilityFor(tab.targetId).pause("页面弹窗已经关了（不是 minion 处理的），被打断的「" + was.kind + "」没有核对回执；人工核对后 resume", null,
+                BrowserReliability.PAUSE_INTERRUPTED);
     }
 
     /** 当前页签上有没有「弹窗已经关了、却没人续做」的被打断动作（有就按上面的办法收尾）：处理别的弹窗之前、看状态之前、允许自动操作之前都要过一遍 */
-    synchronized void forgetSettledInterrupted() {
-        if (current != null) forgetSettledInterrupted(current);
+    void forgetSettledInterrupted() { locked(() -> { forgetSettledInterruptedLocked(); return null; }); }
+    private void forgetSettledInterruptedLocked() {
+        if (cur() != null) forgetSettledInterrupted(cur());
     }
 
     /** 弹窗处理之后，把被打断的动作做完：等那条命令回来，核对回执，解开不确定闩锁 */
@@ -1341,6 +1933,7 @@ public class BrowserSession {
         long end = BrowserReliability.deadline(was.timeoutMs);
         JsonObject after = null;
         do {
+            checkWait(true);   // 动作早发出去了（被弹窗打断的那一个）
             after = was.target != null ? receiptProbe(was.args, was.receiptSelector, false) : r.probe(was.receiptSelector, was.frame, false);
             if (BrowserReliability.bool(after, "authRequired")) throw new IOException("动作后登录失效/验证码");
             if (BrowserReliability.matches(after, text(was.args, "receiptText"))) return after;
@@ -1350,19 +1943,35 @@ public class BrowserSession {
     }
 
     /** 从这里起替用户处理过哪些弹窗（给动作结果带上） */
-    synchronized int dialogMark() { return handledDialogs.size(); }
+    int dialogMark() { synchronized (handledDialogs) { return handledDialogs.size(); } }
 
-    synchronized JsonArray dialogsSince(int mark) {
+    /**
+     * 标记之后替用户处理掉的弹窗。只带这次调用所在页签（含它下面的跨进程 iframe）上的：不同页签上的调用并行时，
+     * 别的页签处理掉的弹窗不混进这一次动作的结果
+     */
+    JsonArray dialogsSince(int mark) {
         JsonArray out = new JsonArray();
-        for (int i = mark; i < handledDialogs.size(); i++) out.add(handledDialogs.get(i));
+        Tab tab = cur();
+        synchronized (handledDialogs) {
+            for (int i = mark; i < handledDialogs.size(); i++) {
+                JsonObject entry = handledDialogs.get(i).getAsJsonObject();
+                String where = value(entry, "sessionId");
+                if (tab != null && tab.sessionId != null && !where.isEmpty() && !where.equals(tab.sessionId) && tabBySession.get(where) != tab) continue;
+                out.add(entry);
+            }
+        }
         return out;
     }
 
     /** selector 路径的动作被弹窗打断（BrowserReliability.act 里那句 evaluate 中的 e.click() 触发的）：记到当前页签上，弹窗处理之后接着核对回执 */
-    synchronized void noteInterrupted(String action, JsonObject args, String receiptSelector, String frame, int timeoutMs, CdpClient.DialogInterrupted opened) {
-        if (current == null) return;
-        current.interrupted = new Interrupted(opened, "selector_" + action, args.deepCopy(), receiptSelector, frame, timeoutMs, null, 0, null, "", "");
+    void noteInterrupted(String action, JsonObject args, String receiptSelector, String frame, int timeoutMs, CdpClient.DialogInterrupted opened) { locked(() -> { noteInterruptedLocked(action, args, receiptSelector, frame, timeoutMs, opened); return null; }); }
+    private void noteInterruptedLocked(String action, JsonObject args, String receiptSelector, String frame, int timeoutMs, CdpClient.DialogInterrupted opened) {
+        if (cur() == null) return;
+        cur().interrupted = new Interrupted(opened, "selector_" + action, args.deepCopy(), receiptSelector, frame, timeoutMs, null, 0, null, "", "");
     }
+
+    /** 这次调用所在页签的会话号：事件查询按它取，不跟着连接上共用的默认会话走（直连为 null） */
+    private String tabSession() { return cur() == null ? null : cur().sessionId; }
 
     /** 浏览器级命令（Target.* / Browser.*）：扁平化走浏览器会话，直连走页面连接 */
     private JsonObject browserCommand(String method, JsonObject params) throws IOException {
@@ -1371,11 +1980,11 @@ public class BrowserSession {
 
     /** Network/Runtime 事件域启用(幂等):网络记录与 console 日志的前提 */
     private void enableDomains() throws IOException {
-        Tab tab = current;
+        Tab tab = cur();
         if (tab == null || tab.domainsEnabled) return;
         // 刚连上 / 刚切过来的页签：闸口（assertAutomaticAllowed）跑的时候它还不存在，地址是附着时才知道的——在这里补判一次站点策略
         // （内网浏览器方案 BR8）。要离开当前页面的 open / back 不算
-        if (!leaving) { String where = tabUrl(tab); if (!where.isEmpty()) checkSitePolicy(where); }
+        if (!isLeaving()) { String where = tabUrl(tab); if (!where.isEmpty()) checkSitePolicy(where); }
         cmd("Network.enable", new JsonObject());
         cmd("Runtime.enable", new JsonObject());
         cmd("Page.enable", new JsonObject());
@@ -1396,7 +2005,7 @@ public class BrowserSession {
      * 模型填表时直接用,不用手写事件细节。
      */
     private void ensureHelper() throws IOException {
-        Tab tab = current;
+        Tab tab = cur();
         if (tab == null || tab.helperInjected) return;
         JsonObject params = new JsonObject();
         params.addProperty("expression", SET_VALUE_HELPER);
@@ -1406,7 +2015,7 @@ public class BrowserSession {
     }
 
     private JsonObject cmd(String method, JsonObject params) throws IOException {
-        return cmd(current, method, params);
+        return cmd(cur(), method, params);
     }
 
     /** 在页签会话上发命令；直连（sessionId 为 null）等同不带 sessionId。页面上挂着弹窗时直接拒绝，不发出去等超时 */
@@ -1418,7 +2027,7 @@ public class BrowserSession {
 
     /** 在某个 frame 上发命令：frame 有自己的会话（跨进程 iframe）就用它，否则用页签会话 */
     JsonObject cmdInFrame(String frameSessionId, String method, JsonObject params) throws IOException {
-        Tab tab = current;
+        Tab tab = cur();
         if (tab == null) throw new IOException("浏览器未连接,请先执行 Browser 工具");
         String session = frameSessionId == null ? tab.sessionId : frameSessionId;
         noDialogOn(session);
@@ -1432,7 +2041,7 @@ public class BrowserSession {
     }
 
     /** 当前页签的 CDP 会话（直连时为 null） */
-    String mainSession() { return current == null ? null : current.sessionId; }
+    String mainSession() { return cur() == null ? null : cur().sessionId; }
 
     /** 取某个 frame 的 iframe 元素对象（在它父文档的执行环境里）；frame 已不在页面上时抛 IOException */
     String frameOwnerObject(String frameId) throws IOException {
@@ -1461,12 +2070,13 @@ public class BrowserSession {
      * 回执/状态到哪个文档里探测：receiptFrame（本次快照里的 frame 编号，如 f2）优先，其次 frameSelector
      * （顶层文档里某个同源 iframe 的选择器），都没有就是顶层文档。
      */
-    public synchronized JsonObject receiptProbe(JsonObject args, String selector, boolean interactive) throws IOException {
+    public JsonObject receiptProbe(JsonObject args, String selector, boolean interactive) throws IOException { return locked(() -> receiptProbeLocked(args, selector, interactive)); }
+    private JsonObject receiptProbeLocked(JsonObject args, String selector, boolean interactive) throws IOException {
         String label = text(args, "receiptFrame").trim().toLowerCase(Locale.ROOT);
         String frameSelector = text(args, "frameSelector");
         if (label.isEmpty()) return reliability().probe(selector, frameSelector, interactive);
         if (!frameSelector.isEmpty()) throw new IOException("frameSelector 与 receiptFrame 只能指定一个");
-        AccessibilitySnapshot snapshot = current == null ? null : current.accessibilitySnapshot;
+        AccessibilitySnapshot snapshot = cur() == null ? null : cur().accessibilitySnapshot;
         if (snapshot == null) throw new IOException("ref 动作需要先执行 ax_snapshot；未执行");
         if (label.startsWith("f")) label = label.substring(1);
         int index = -1;
@@ -1477,14 +2087,16 @@ public class BrowserSession {
     }
 
     /** 同 {@link #receiptProbe} 的探测范围，等到元素真正可见为止 */
-    public synchronized JsonObject receiptWait(JsonObject args, String selector, int timeout) throws IOException {
+    public JsonObject receiptWait(JsonObject args, String selector, int timeout) throws IOException { return locked(() -> receiptWaitLocked(args, selector, timeout)); }
+    private JsonObject receiptWaitLocked(JsonObject args, String selector, int timeout) throws IOException {
         if (text(args, "receiptFrame").trim().isEmpty()) return reliability().waitFor(selector, text(args, "frameSelector"), false, timeout);
         long end = BrowserReliability.deadline(timeout);
         JsonObject last;
         do {
+            checkWait(false);
             last = receiptProbe(args, selector, false);
             if (BrowserReliability.bool(last, "authRequired")) {
-                reliability().pause("检测到可见登录/验证码控件，需要人工接管");
+                reliability().pause("检测到可见登录/验证码控件，需要人工接管", null, BrowserReliability.PAUSE_LOGIN);
                 throw new IOException(reliability().state().toString());
             }
             if (BrowserReliability.bool(last, "visible")) return last;
@@ -1493,8 +2105,194 @@ public class BrowserSession {
         throw new IOException("等待真正可见/可交互元素超时: " + last);
     }
 
+    // ==================== 页签租约（浏览器对标优化 P0-1，2026-12-25） ====================
+    /** 哪个对话专属用哪个页签：每个浏览器会话一份（Chrome 重启就重来）。挂在这儿，BrowserManager 和工具都够得着 */
+    private final TabLeaseRegistry leases = new TabLeaseRegistry();
+
+    /** 这份会话的页签租约表（只读查询用：谁租着哪个页签、现在几张） */
+    public TabLeaseRegistry leases() { return leases; }
+
+    /** 某个页签现在已知的地址（只读内存，不探页面、不拿页签的锁）；不认识这个页签是空串 */
+    public String knownTabUrl(String targetId) {
+        Tab tab = targetId == null || targetId.isEmpty() ? current : tabsById.get(targetId);
+        return tab == null ? "" : tab.url;
+    }
+
+    /** 别的对话的专属页签：挡回去时说的话（不说「去停掉那个对话」） */
+    private static String leaseRefusal(String targetId) {
+        return "标签页 " + targetId + " 是另一个对话的专属页签；本次未执行。请用 new_tab 建立自己的页签，或者 switch_tab 回自己的页签";
+    }
+
+    /** 这个页签是别的对话登记了租约的专属页：挡回去。没开专属页签就没有租约；tabLeaseEnforced=false 不查 */
+    private void refuseForeignLease(String owner, String targetId) throws IOException {
+        if (!cfg().tabLeaseEnforced || !cfg().tabLeaseAutoCreate || targetId == null || targetId.isEmpty()) return;
+        if (leases.leasedByOther(owner == null ? "" : owner, targetId)) throw new NotDispatched(leaseRefusal(targetId));
+    }
+
+    /** 共用的默认页签是哪个（没连上为 null） */
+    private Tab defaultTab() { return current; }
+
+    /**
+     * 这次调用会不会改页面。标记说了算（执行守卫给每次浏览器调用设的只读 / 会改，Browser 工具给导航设的）；
+     * 没设过标记的——不经守卫的直接调用（固定会话的用法、面板上用户亲手点的、测试）——只有导航算会改，其余按 2.4.40 的方式绑定
+     */
+    private boolean callChangesPage() {
+        Boolean mark = BrowserCallContext.readOnlyMark();
+        if (mark != null) return !mark;
+        return BrowserCallContext.navigation();
+    }
+
+    /**
+     * 这个句柄这次调用落在哪个页签上：
+     * <ul>
+     * <li>tabLeaseAutoCreate=false（或者直连模式、句柄没登记会话号）：和 2.4.40 一样，直接绑这条线程当前的页签。</li>
+     * <li>这个对话原来就有专属页签（重建过句柄）：接着用。</li>
+     * <li>还没绑、这次不改页面（只读、或者没设过标记）：临时绑在这条线程当前的页签上（多半是所有对话共用的默认页签），不专门建页签。</li>
+     * <li>这次要改页面：临时绑着的那个页签不是空白页（用户在面板里给它打开过页面）就认领它——这个对话接着用这个页面，
+     *   不另开空白页；其余情况新建专属页签并登记租约。</li>
+     * <li>还是临时绑定：共用的默认页签换过了跟着换；这个对话自己 new_tab / switch_tab 切走了就按切走的算。</li>
+     * </ul>
+     * 返回 true = 这次刚换到新建的专属页签上（调用方据此把依据旧页签观察的动作挡回去）。
+     */
+    private boolean bindForCall(BrowserTabHandle handle) throws IOException {
+        if (handle.bound() && !handle.provisional()) return false;
+        // 先连上再判断：应用启动后第一次浏览器调用同时也是建连接的那一次，连上之前还不知道是不是扁平模式（能不能开专属页签）
+        ensureConnected();
+        String owner = handle.ownerKey();
+        boolean auto = cfg().tabLeaseAutoCreate && flatten && !owner.isEmpty();
+        boolean changes = auto && callChangesPage();
+        if (!handle.bound()) {
+            if (!auto) {   // 和 2.4.40 一样：绑当时的默认页签
+                Tab now = cur(); handle.bind(now == null ? "" : now.targetId);
+                return false;
+            }
+            Tab held = liveLeasedTab(owner);
+            if (held != null) { handle.provisional(false); handle.bind(held.targetId); return false; }   // 这个对话原来就有的专属页签：接着用
+            Tab now = current;   // 临时绑定、到上限时的回退：都只落所有对话共用的默认页签，不取别的对话正在用的
+            if (now == null) now = cur();
+            if (!changes) {
+                handle.bind(now == null ? "" : now.targetId); handle.provisional(now == null ? "" : now.targetId);
+                return false;
+            }
+            if (claimableBy(owner, now)) { handle.provisional(false); handle.bind(now.targetId); return false; }
+            Tab created = createDedicatedTab(owner);
+            if (created != null) { handle.provisional(false); handle.bind(created.targetId); return true; }
+            handle.bind(now == null ? "" : now.targetId);   // 到上限了：沿用当前的页签（旧行为）
+            return false;
+        }
+        if (!handle.targetId().equals(handle.provisionalTarget())) {   // 这个对话自己 new_tab / switch_tab 切到别的页签上了
+            handle.provisional(false);
+            return false;
+        }
+        if (!changes) {
+            // 还只是看看：临时绑着的那个共用的默认页签换过了就跟着换
+            Tab shared = current;
+            if (shared != null && !shared.targetId.isEmpty() && !shared.targetId.equals(handle.targetId())) { handle.bind(shared.targetId); handle.provisional(shared.targetId); }
+            return false;
+        }
+        if (claimableBy(owner, tabsById.get(handle.targetId()))) { handle.provisional(false); return false; }   // 这个页签上已经打开过页面：认领
+        Tab created = createDedicatedTab(owner);
+        if (created == null) { handle.provisional(false); return false; }   // 到上限了：就在原来那个页签上做（旧行为）
+        handle.provisional(false); handle.bind(created.targetId); return true;
+    }
+
+    /**
+     * 这个页签能不能给这个对话当专属页签用（认领）：还在、没被别的对话租着、而且上面已经打开过页面（不是空白页）。
+     * 认领之后它不再当所有对话共用的默认页签——下一次要默认页签时另挑一个没被租的（或者新开一个空白页）
+     */
+    private boolean claimableBy(String owner, Tab tab) {
+        if (tab == null || tab.detached || tab.targetId.isEmpty()) return false;
+        String holder = leases.ownerOf(tab.targetId);
+        if (holder != null && !holder.equals(owner)) return false;
+        if (blankPage(tab.url)) return false;
+        leases.bind(owner, tab.targetId);
+        if (tab == current) current = null;
+        return true;
+    }
+
+    /** 空白页：没有地址、about:blank、浏览器的「新标签页」 */
+    static boolean blankPage(String url) {
+        String u = url == null ? "" : url.trim();
+        return u.isEmpty() || "about:blank".equals(u) || u.startsWith("chrome://newtab") || u.startsWith("chrome://new-tab-page") || u.startsWith("chrome://newtab-page");
+    }
+
+    /** 这个对话原来租着的专属页签；已经关掉了（或者不保留）为 null，顺手把作废的租约去掉 */
+    private Tab liveLeasedTab(String owner) throws IOException {
+        String held = leases.targetOf(owner);
+        if (held == null) return null;
+        if (!cfg().preserveLeaseOnRebind) { leases.release(owner); return null; }
+        try { Tab live = lookupTab(held); if (live != null && !live.detached) return live; }
+        catch (IOException | RuntimeException gone) { /* 页签关掉了：下面重新建 */ }
+        leases.releaseTarget(held);
+        return null;
+    }
+
+    /**
+     * 给这个对话新开一个专属页签（空白页）并登记租约。到了上限（browser.maxTabLeases）、开不出来：返回 null，
+     * 调用方退回共用的默认页签（旧行为），不去抢别人的租约页
+     */
+    private Tab createDedicatedTab(String owner) throws IOException {
+        ensureConnected();
+        leases.retain(this::tabAlive);
+        if (leases.size() >= cfg().maxTabLeasesClamped()) {
+            com.minion.core.diagnostics.DiagnosticLog.info("browser-lease", "专属页签已达上限 " + cfg().maxTabLeasesClamped()
+                    + "，这个对话沿用共用的默认页签");
+            return null;
+        }
+        String id = createBlankTarget();
+        if (id.isEmpty()) return null;
+        try { attach(id, "about:blank"); }
+        catch (IOException | RuntimeException notAttachable) { return null; }
+        leases.bind(owner, id);
+        return tabsById.get(id);
+    }
+
+    /** 页签还在不在：附着过的看附着记录，没附着过的看发现到的页面 */
+    private boolean tabAlive(String targetId) {
+        Tab tab = tabsById.get(targetId);
+        if (tab != null) return !tab.detached;
+        SeenPage page = pages.get(targetId);
+        return page != null && !page.closed;
+    }
+
+    /** 已经绑好的句柄：租约跟着句柄走（换页签就是换租约）；是别人的专属页就挡回去 */
+    private void followLease(BrowserTabHandle handle) throws IOException {
+        String owner = handle.ownerKey(), target = handle.targetId();
+        if (owner.isEmpty() || target.isEmpty()) return;
+        refuseForeignLease(owner, target);
+        if (!cfg().tabLeaseAutoCreate) return;
+        boolean had = leases.targetOf(owner) != null;
+        boolean shared = defaultTab() != null && target.equals(defaultTab().targetId);   // 共用的默认页签不登记成谁的租约
+        if (!shared && (had || leases.size() < cfg().maxTabLeasesClamped())) leases.bind(owner, target);
+        else if (had && shared) leases.release(owner);
+        leases.touch(owner);
+    }
+
+    /** 刚换到新建的专属页签上：依据共用页签上的观察做出来的动作挡回去，让模型在新页签上重新观察 */
+    private NotDispatched refuseOnFreshTab(BrowserTabHandle handle) {
+        return new NotDispatched("这个对话第一次使用浏览器：已经为它建了专属页签（targetId=" + handle.targetId()
+                + "），这次调用没有执行——它依据的是共用页签上的观察。请先在专属页签上重新观察（Browser open 打开要去的地址，"
+                + "或 BrowserAction status / ax_snapshot / 截图）再动作");
+    }
+
+    /** 绑着的页签没了（被关掉了）：租约作废、句柄解绑。下一次调用给这个对话另建专属页签，不会落回共用的默认页签 */
+    private void leaseLost(BrowserTabHandle handle) {
+        if (handle == null) return;
+        leases.releaseTarget(handle.targetId());
+        handle.reset();
+    }
+
     /** 在指定页签上执行一次调用；targetId 为空用默认页签。别的会话切页签不影响这里。 */
-    public synchronized <T> T onTab(String targetId, TabCall<T> call) throws IOException {
+    public <T> T onTab(String targetId, TabCall<T> call) throws IOException {
+        if (narrowed()) {
+            // 收窄：不动共用的 current。解析页签（必要时附着）在结构锁里，整次调用只拿这个页签的锁
+            Tab tab;
+            synchronized (structureLock) { ensureConnected(); tab = resolveTab(targetId); }
+            return runOnTab(tab, callHandle(), TAB_LOCK_WAIT_MS, call);
+        }
+        return locked(() -> onTabLocked(targetId, call));
+    }
+    private <T> T onTabLocked(String targetId, TabCall<T> call) throws IOException {
         ensureConnected();
         Tab tab = current;
         if (targetId != null && !targetId.isEmpty() && !targetId.equals(tab.targetId)) tab = lookupTab(targetId);
@@ -1504,6 +2302,7 @@ public class BrowserSession {
             client.setDefaultSession(tab.sessionId);
             enableDomains();
         }
+        watchAbort(callScope.get(), current);
         try { return call.run(); }
         finally {
             if (previous != null && previous != current) {
@@ -1513,42 +2312,262 @@ public class BrowserSession {
         }
     }
 
-    /**
-     * 一个 minion 会话的 5 个浏览器工具共用一个 handle：第一次调用时绑定当时的默认页签，
-     * 之后别的会话 switch_tab 不会把它带走；本会话自己 switch_tab / 传 targetId 才会改绑。
-     */
-    public synchronized <T> T withHandle(BrowserTabHandle handle, TabCall<T> call) throws IOException {
-        // 没有页签绑定（固定 session 的用法）就不在这里建连接：参数校验类的失败应该先于「浏览器启动失败」
-        if (handle == null) return call.run();
-        if (!handle.bound()) {
-            ensureConnected();
-            handle.bind(current == null ? "" : current.targetId);
-        }
-        try { return onTab(handle.targetId(), call); }
-        catch (IOException e) {
-            if (e.getMessage() != null && e.getMessage().startsWith("标签页不存在")) handle.reset();
-            throw e;
-        }
+    /** 这次调用要落的页签：指定了就找那个（不在就抛「标签页不存在」），没指定用当前页签 */
+    private Tab resolveTab(String targetId) throws IOException {
+        Tab tab = threadTab();
+        if (targetId != null && !targetId.isEmpty() && (tab == null || !targetId.equals(tab.targetId))) tab = lookupTab(targetId);
+        return tab;
     }
 
     /**
-     * 同 {@link #withHandle}，只是这一次调用指定了页签（动作参数里的 targetId）：先确认那个页签还在，才把绑定改过去。
-     * 页签不存在时直接报「标签页不存在」，原来的绑定原样留着（以前是先改绑再报错，一次手误就把有效的绑定冲掉了）。
+     * 在这个页签上跑一次调用（收窄路径）：拿它的页签锁（最多等 waitMs，同一条线程、同一个页签重入直接过），进调用作用域。
+     * 调用期间 CDP 命令都显式带这个页签的会话号，不去改连接上共用的默认会话
      */
-    public synchronized <T> T withHandle(BrowserTabHandle handle, String targetId, TabCall<T> call) throws IOException {
-        if (targetId == null || targetId.isEmpty()) return withHandle(handle, call);
-        ensureConnected();
-        Tab tab = targetId.equals(current.targetId) ? current : lookupTab(targetId);   // 不存在就在这里抛「标签页不存在」
-        if (handle != null) handle.bind(tab.targetId);
-        return withHandle(handle, call);
+    private <T> T runOnTab(Tab tab, BrowserTabHandle handle, long waitMs, TabCall<T> call) throws IOException {
+        CallScope previous = callScope.get();
+        boolean reentrant = previous != null && previous.tab == tab && tab != null;   // 嵌套在同一条线程、同一个页签的调用里
+        ReentrantLock lock = tabCallLock(tab);
+        if (!reentrant && !acquireTabLock(lock, waitMs)) throw new NotDispatched(tabBusyMessage(tab == null ? "" : tab.targetId));
+        boolean entered = false;
+        try {
+            CallScope mine = new CallScope(tab, handle, currentUrl, abortEpoch(tab == null ? "" : tab.targetId));
+            callScope.set(mine); activeScopes.put(mine, Boolean.TRUE); entered = true;
+            if (previous == null) BrowserReliability.scopedPageVersion(cfg().scopedPageVersion);   // 探针脚本按它决定版本串带不带目标指纹
+            noteCaller(handle, tab);
+            enableDomains();
+            return call.run();
+        } finally {
+            if (entered) {
+                CallScope mine = callScope.get();
+                if (mine != null) { mine.finished = true; activeScopes.remove(mine); }
+                // 调用之外、同一条线程上紧接着问「当前地址」的（记审计那几行）：拿到的是这一次的页签。
+                // 「这条线程在哪个页签上」（不带句柄的用法跟着它走）只被显式的 switchTab 改变：别的页签上的调用——带句柄的工具、
+                // 动作之后工具回到原来那个页签做的收尾——都不改变它
+                Tab ended = cur();
+                String endedUrl = ended != null && !ended.url.isEmpty() ? ended.url : curUrl();
+                LastCall done;
+                Tab switched = switchedWithoutHandle.get();
+                switchedWithoutHandle.remove();
+                Tab followed = followedTab();
+                if (switched != null && !switched.detached) done = new LastCall(switched, switched.url, true);
+                else if (followed != null) done = new LastCall(followed, followed.url, true);
+                else done = new LastCall(ended, endedUrl == null ? "" : endedUrl, handle == null);
+                if (previous != null) callScope.set(previous);
+                else { callScope.remove(); lastCall.set(done); BrowserReliability.scopedPageVersion(false); }
+            }
+            if (!reentrant) lock.unlock();
+        }
+    }
+
+    /** 这次调用是谁、落在哪个页签：没带会话号的「接管」、面板不带页签问状态，都按它算 */
+    private void noteCaller(BrowserTabHandle handle, Tab tab) {
+        if (tab != null) lastCallTab = tab;
+        if (handle != null && !handle.ownerKey().isEmpty()) { lastCallOwner = handle.ownerKey(); leases.touch(handle.ownerKey()); }
+    }
+
+    /**
+     * 一个 minion 会话的 5 个浏览器工具共用一个 handle：第一次调用时绑定当时的默认页签，
+     * 之后别的会话 switch_tab 不会把它带走；本会话自己 switch_tab / 传 targetId 才会改绑。
+     * 开了专属页签（browser.tabLeaseAutoCreate）时第一次调用拿到的是这个对话自己的页签，见 {@link #bindForCall}。
+     */
+    public <T> T withHandle(BrowserTabHandle handle, TabCall<T> call) throws IOException {
+        return withHandle(handle, "", call);
+    }
+
+    /**
+     * 同 {@link #withHandle(BrowserTabHandle, TabCall)}，只是这一次调用指定了页签（动作参数里的 targetId）：先确认那个页签还在，才把绑定改过去。
+     * 页签不存在时直接报「标签页不存在」，原来的绑定原样留着（以前是先改绑再报错，一次手误就把有效的绑定冲掉了）。
+     * 绑着的页签没了之后句柄解绑；开着专属页签时下一次调用另建专属页签，不会落回共用的默认页签。
+     */
+    public <T> T withHandle(BrowserTabHandle handle, String targetId, TabCall<T> call) throws IOException {
+        // 带句柄的调用反正都要先连上（和 2.4.40 一样）：先连，再判断走哪条路。不然应用启动后头两个对话同时来，
+        // 后进来的那个看到「还没连上」走了串行的老路，得等第一个对话整次调用做完
+        if (handle != null) { synchronized (structureLock) { ensureConnected(); } }
+        if (!narrowed()) return locked(() -> withHandleLocked(handle, targetId, call));
+        return withHandleNarrowed(handle, targetId, call);
+    }
+
+    /** 旧路径（直连、或者关着收窄）：整次调用拿会话监视器，页签照旧走共用的 current */
+    private <T> T withHandleLocked(BrowserTabHandle handle, String targetId, TabCall<T> call) throws IOException {
+        // 没有页签绑定（固定 session 的用法）就不在这里建连接：参数校验类的失败应该先于「浏览器启动失败」
+        if (handle == null) return inLegacyScope(null, call);
+        return inLegacyScope(handle, new TabCall<T>() {
+            @Override public T run() throws IOException {
+                if (!targetId.isEmpty()) {
+                    ensureConnected();
+                    Tab tab = resolveTab(targetId);   // 不存在就在这里抛「标签页不存在」
+                    refuseForeignLease(handle.ownerKey(), tab.targetId);
+                    handle.provisional(false); handle.bind(tab.targetId);
+                }
+                boolean fresh = bindForCall(handle);
+                followLease(handle);
+                noteCaller(handle, null);
+                if (fresh && !BrowserCallContext.navigation() && userDriving.get() == null) throw refuseOnFreshTab(handle);
+                try { return onTab(handle.targetId(), call); }
+                catch (IOException e) {
+                    if (e.getMessage() != null && e.getMessage().startsWith("标签页不存在")) leaseLost(handle);
+                    throw e;
+                }
+            }
+        });
+    }
+
+    /** 旧路径的一次调用：在会话监视器里跑，登记成一次在飞的调用（协作中止、按调用方算的接管都要认得它） */
+    private <T> T inLegacyScope(BrowserTabHandle handle, TabCall<T> call) throws IOException {
+        synchronized (this) {
+            CallScope previous = callScope.get();
+            CallScope mine = new CallScope(null, handle, null, 0);
+            callScope.set(mine); activeScopes.put(mine, Boolean.TRUE);
+            if (previous == null) BrowserReliability.scopedPageVersion(cfg().scopedPageVersion);
+            try { return call.run(); }
+            finally {
+                mine.finished = true; activeScopes.remove(mine);
+                // 口径同 {@link #runOnTab} 的收尾：不带句柄的 switchTab 切过去的页签算数；没有在跟随的页签就从这一次所在的开始
+                Tab switched = switchedWithoutHandle.get();
+                switchedWithoutHandle.remove();
+                if (switched != null && !switched.detached) lastCall.set(new LastCall(switched, switched.url, true));
+                else if (followedTab() == null) {
+                    Tab ended = cur();
+                    lastCall.set(new LastCall(ended, ended == null || ended.url.isEmpty() ? "" : ended.url, handle == null));
+                }
+                if (previous != null) callScope.set(previous);
+                else { callScope.remove(); BrowserReliability.scopedPageVersion(false); }
+            }
+        }
+    }
+
+    /** 收窄路径：绑定在结构锁里定下来，调用本身只拿句柄那个页签的锁 */
+    private <T> T withHandleNarrowed(BrowserTabHandle handle, String targetId, TabCall<T> call) throws IOException {
+        if (handle == null) {
+            Tab tab;
+            synchronized (structureLock) { ensureConnected(); tab = resolveTab(""); }
+            return runOnTab(tab, null, TAB_LOCK_WAIT_MS, call);
+        }
+        boolean fresh;
+        Tab tab;
+        synchronized (structureLock) {
+            ensureConnected();
+            if (!targetId.isEmpty()) {
+                tab = resolveTab(targetId);   // 不存在就在这里抛「标签页不存在」
+                refuseForeignLease(handle.ownerKey(), tab.targetId);
+                handle.provisional(false); handle.bind(tab.targetId);
+            }
+            fresh = bindForCall(handle);
+            followLease(handle);
+            try { tab = resolveTab(handle.targetId()); }
+            catch (IOException gone) { leaseLost(handle); throw gone; }
+        }
+        if (fresh && !BrowserCallContext.navigation() && userDriving.get() == null) throw refuseOnFreshTab(handle);
+        return runOnTab(tab, handle, TAB_LOCK_WAIT_MS, call);
     }
 
     private Tab lookupTab(String targetId) throws IOException {
         if (!flatten) { switchLegacy(targetId); return current; }
-        Tab tab = tabs.get(targetId);
+        Tab tab = tabsById.get(targetId);
         if (tab != null && !tab.detached) return tab;
         Tab found = attachExisting(targetId, true);
         return found;
+    }
+
+    // ==================== 协作中止（运行中引导打断浏览器调用，浏览器对标优化 P1-3，2026-12-25） ====================
+
+    /**
+     * 一次等待被协作中止（运行中引导的软退出）。{@code dispatched} = 中止之前动作已经发到页面上了（结果不确定，闩锁照留）；
+     * false = 还没发出（没有副作用）
+     */
+    public static final class BrowserActionAborted extends IOException {
+        private static final long serialVersionUID = 1L;
+        public final boolean dispatched;
+        public final String targetId;
+        BrowserActionAborted(boolean dispatched, String targetId) {
+            super("已中止：用户发来了新的运行中引导，这次等待提前结束（动作" + (dispatched ? "已经发出，结果还没有核对" : "还没有发出") + "）");
+            this.dispatched = dispatched; this.targetId = targetId == null ? "" : targetId;
+        }
+    }
+
+    /** 页签的中止代次：targetId → 代次。请求中止时 +1，在飞的轮询循环看到代次变了就退出；无锁读、无锁写 */
+    private final ConcurrentHashMap<String, AtomicLong> tabAbortEpoch = new ConcurrentHashMap<String, AtomicLong>();
+
+    private long abortEpoch(String targetId) {
+        AtomicLong epoch = tabAbortEpoch.get(targetId == null ? "" : targetId);
+        return epoch == null ? 0 : epoch.get();
+    }
+
+    /** 请求中止某个页签上正在进行的等待：这个页签的中止代次 +1，在飞的调用立刻标记成已中止。不拿任何会话锁，返回新的代次 */
+    public long requestAbortTab(String targetId, String reason) {
+        String id = targetId == null ? "" : targetId;
+        AtomicLong epoch = tabAbortEpoch.get(id);
+        if (epoch == null) {
+            AtomicLong fresh = new AtomicLong();
+            AtomicLong raced = tabAbortEpoch.putIfAbsent(id, fresh);
+            epoch = raced == null ? fresh : raced;
+        }
+        long now = epoch.incrementAndGet();
+        for (CallScope c : activeScopes.keySet())
+            if (c.tab != null && id.equals(c.tab.targetId)) c.aborted = true;
+        return now;
+    }
+
+    /** 请求中止全部在飞的浏览器调用（不分哪个对话） */
+    public AbortTicket requestAbortInFlightBrowserCalls(String reason) {
+        List<CallScope> hit = new ArrayList<CallScope>(activeScopes.keySet());
+        return abortScopes(hit, reason);
+    }
+
+    /** 只中止这个句柄（这个对话）在飞的调用：别的对话在同一浏览器里的调用不动。返回「退出票据」 */
+    public AbortTicket requestAbortForHandle(BrowserTabHandle handle, String reason) {
+        List<CallScope> hit = new ArrayList<CallScope>();
+        for (CallScope c : activeScopes.keySet()) if (c.handle == handle) hit.add(c);
+        return abortScopes(hit, reason);
+    }
+
+    private AbortTicket abortScopes(List<CallScope> hit, String reason) {
+        java.util.Set<String> tabs = new java.util.HashSet<String>();
+        for (CallScope c : hit) {
+            if (c.finished) continue;
+            c.aborted = true;
+            if (c.tab != null) tabs.add(c.tab.targetId);
+        }
+        for (String tab : tabs) requestAbortTab(tab, reason);
+        return new AbortTicket(hit);
+    }
+
+    /** 协作中止的退出票据：看着的那几个调用都退出了 {@link #settled()} 就是 true */
+    public static final class AbortTicket {
+        private final List<CallScope> watched;
+        AbortTicket(List<CallScope> watched) { this.watched = new ArrayList<CallScope>(watched); }
+        public int count() { return watched.size(); }
+        public boolean settled() {
+            for (CallScope c : watched) if (!c.finished) return false;
+            return true;
+        }
+    }
+
+    /** 轮询循环每一轮开头调：这次调用被请求中止（运行中引导的软退出）就抛 {@link BrowserActionAborted}；还在等页面加载的先停掉加载 */
+    void checkAborted(boolean dispatched) throws IOException {
+        CallScope c = callScope.get();
+        if (c == null || c.finished) return;
+        Tab tab = c.tab != null ? c.tab : cur();
+        watchAbort(c, tab);   // 旧路径下第一次查的时候才记基线：记基线之前请求的中止不算在这次调用头上
+        if (!c.aborted && tab != null && c.abortEpoch != abortEpoch(tab.targetId)) c.aborted = true;
+        if (!c.aborted) return;
+        if (c.loading && tab != null) stopLoading(tab);
+        throw new BrowserActionAborted(dispatched, tab == null ? "" : tab.targetId);
+    }
+
+    /** 等待类循环每一轮开头调：被请求中止、或者用户在面板上点了接管，就不等了。dispatched 的意思同 {@link #checkAborted} */
+    void checkWait(boolean dispatched) throws IOException {
+        checkAborted(dispatched);
+        if (!takeoverAppliesTo(callOwner()) || userDriving.get() != null) return;
+        if (dispatched) throw new IOException("用户正在接管浏览器；动作已经发出，回执没有核对");
+        throw new NotDispatched("waiting_user: " + BrowserReliability.TAKEOVER_REASON + "；动作还没有发出，这次等待提前结束");
+    }
+
+    /** 协作中止：让页面停止加载（Chrome 74 / 109 都支持 Page.stopLoading）。只发不等；没连上、老内核不认、发不出去都当没有，不影响主流程 */
+    private void stopLoading(Tab tab) {
+        if (tab == null || tab.sessionId == null || !client.isConnected()) return;
+        try { client.notify(tab.sessionId, "Page.stopLoading", new JsonObject()); }
+        catch (RuntimeException unsupported) { /* 降级：停不了就只退出等待 */ }
     }
 
     /** 已知 targetId 的页签不在表里（附着后第一次用、或别的客户端先附着过）：确认还在就附着 */
@@ -1570,7 +2589,7 @@ public class BrowserSession {
     }
 
     private void invalidateAccessibilitySnapshot() {
-        Tab tab = current;
+        Tab tab = cur();
         if (tab == null) return;
         tab.accessibilitySnapshotVersion++;
         observationEpoch.incrementAndGet();
@@ -1581,19 +2600,23 @@ public class BrowserSession {
         tab.visualObservation = null;
     }
 
-    public synchronized String open(String url) throws IOException {
+    public String open(String url) throws IOException { return locked(() -> openLocked(url)); }
+    private String openLocked(String url) throws IOException {
         // 站点策略看的是要去的地方，不是现在所在的页面（不然被拒之后连离开都不行）；闩锁照旧（内网浏览器方案 BR8）。
         // 放在建连接之前：参数层面的拒绝先于「浏览器启动失败」
         checkLatch();
         checkSitePolicy(url);
-        leaving = true;
+        leaving.set(Boolean.TRUE);
         try {
             String opened = navigate(url);
             // 打开来就是登录页（登录过期被跳到 SSO 之类）：这一次 open 就带回暂停状态和 resumeToken，不等下一个动作才发现（内网浏览器方案 BR9）
-            checkLoginPage(tabUrl(current));
+            checkLoginPage(tabUrl(cur()));
             return opened;
-        } finally { leaving = false; }
+        } finally { leaving.remove(); }
     }
+
+    /** 导航之后等 readyState=complete 最多等多久（毫秒）；两种口径共用，单测调小 */
+    volatile int navigationWaitMs = 15000;
 
     private String navigate(String url) throws IOException {
         ensureConnected();
@@ -1602,19 +2625,103 @@ public class BrowserSession {
         params.addProperty("url", url);
         JsonObject navigation = cmd("Page.navigate", params);
         if (navigation.has("errorText")) throw new IOException("导航失败: " + navigation.get("errorText").getAsString());
-        current.helperInjected = false;
+        cur().helperInjected = false;
         invalidateAccessibilitySnapshot();
-        currentUrl = url;
-        if (current != null) current.url = url;
+        setCurUrl(url);
+        if (cur() != null) cur().url = url;
         if (navigation.has("loaderId")) waitForLoader(navigation.get("loaderId").getAsString(),15000);
-        waitForPage(15000);
-        checkLanded();   // 重定向到清单之外的：页面是打开了，但从这一句起这个页面上的动作都不执行
-        return "已打开: " + url;
+        if (!cfg().openVerifyContent) {
+            waitForPage(navigationWaitMs);
+            checkLanded();   // 重定向到清单之外的：页面是打开了，但从这一句起这个页面上的动作都不执行
+            return "已打开: " + url;
+        }
+        // 浏览器对标优化 P0-4：到点还没加载完不抛「未确认导航完成」（模型会当成没打开，再去刷新一遍），探一次落地页如实带回
+        JsonObject wait = waitForPageState(navigationWaitMs);
+        checkLanded();
+        return landingReceipt("open", url, wait, "已打开");
     }
 
-    public synchronized String back() throws IOException {
+    /** 落地探针（一次求值，只读）：真实落地的地址、标题、readyState、节点数、正文字数和开头 */
+    private static final String LANDING_PROBE = "(function(){try{var d=document,t='';try{t=String(d.body&&(d.body.innerText||d.body.textContent)||'');}catch(e){}"
+            + "t=t.replace(/\\s+/g,' ').trim();var u='';try{u=String(d.location.href||d.URL||'');}catch(e){}"
+            + "return {url:u,title:String(d.title||''),readyState:String(d.readyState||''),"
+            + "domNodes:d.getElementsByTagName?Math.min(20000,d.getElementsByTagName('*').length):0,"
+            + "bodyTextChars:t.length,bodyPreview:t.slice(0,200),childElementCount:d.documentElement?d.documentElement.childElementCount:0};}"
+            + "catch(e){return {probeError:String(e&&e.message||e)};}})()";
+
+    /** 探一次落地页；探不到（页面还在换文档、脚本不让跑）回空对象：只少几项，不影响导航本身的结论 */
+    private JsonObject landingProbe() {
+        try {
+            JsonObject params = new JsonObject();
+            params.addProperty("expression", LANDING_PROBE);
+            params.addProperty("returnByValue", true);
+            JsonObject r = cmd("Runtime.evaluate", params);
+            if (r.has("exceptionDetails")) return new JsonObject();
+            JsonElement value = r.has("result") ? r.getAsJsonObject("result").get("value") : null;
+            return value != null && value.isJsonObject() ? value.getAsJsonObject() : new JsonObject();
+        } catch (IOException | RuntimeException notProbed) { return new JsonObject(); }
+    }
+
+    /** 主框架在 CDP 里的地址：浏览器的错误页（打不开的地址）在这里是 chrome-error://…，页面里的 location.href 反而还显示原来的地址 */
+    private String mainFrameUrl() {
+        try {
+            JsonObject tree = cmd("Page.getFrameTree", new JsonObject());
+            return tree.has("frameTree") && tree.getAsJsonObject("frameTree").has("frame")
+                    ? value(tree.getAsJsonObject("frameTree").getAsJsonObject("frame"), "url") : "";
+        } catch (IOException | RuntimeException unknown) { return ""; }
+    }
+
+    /**
+     * 导航之后的落地回执（browser.openVerifyContent）：第一行是人话，第二行是结构化的一行 JSON——真实落地的地址、标题、readyState、
+     * 节点数、正文字数、是不是空白 / 还在加载。没加载完、疑似空白都不写成「已经打开好了」。
+     * {@code head} 是动作原来那一句话的开头（已打开 / 已后退 / 已刷新 / 已前进）；页面正常时第一行和 2.4.40 一样
+     */
+    private String landingReceipt(String action, String requested, JsonObject wait, String head) throws IOException {
+        JsonObject landing = landingProbe();
+        String url = text(landing, "url");
+        if (url.isEmpty()) url = tabUrl(cur());
+        String frameUrl = mainFrameUrl();
+        if (url.startsWith("chrome-error://") || frameUrl.startsWith("chrome-error://"))
+            throw new IOException("导航失败: 页面打不开（浏览器给了错误页）" + (requested.isEmpty() ? "" : "：" + requested));
+        boolean complete = BrowserReliability.bool(wait, "complete");
+        int domNodes = integer(landing, "domNodes", -1), bodyChars = integer(landing, "bodyTextChars", -1);
+        boolean known = domNodes >= 0 && bodyChars >= 0;
+        boolean aboutBlank = url.isEmpty() || "about:blank".equals(url);
+        boolean blank = known && (aboutBlank || (domNodes <= 3 && bodyChars == 0));
+        boolean spaShell = known && complete && !aboutBlank && domNodes > 30 && bodyChars < 30;
+        String ready = !text(landing, "readyState").isEmpty() ? text(landing, "readyState") : text(wait, "readyState");
+        String status, line;
+        if (!complete) {
+            status = "opened_loading";
+            line = "页面已响应，但到现在还没加载完（readyState=" + (ready.isEmpty() ? "未知" : ready) + "）: " + url;
+        } else if (blank) {
+            status = "opened_blank_or_loading";
+            line = "页面已响应，但内容是空的（空白页 / 单页应用还没渲染出来 / 中间跳转页）: " + url;
+        } else {
+            status = "opened";
+            line = "open".equals(action) ? head + ": " + url : head;
+        }
+        JsonObject out = new JsonObject();
+        out.addProperty("status", status); out.addProperty("action", action);
+        out.addProperty("targetId", cur() == null ? "" : cur().targetId);
+        out.addProperty("url", url);
+        if (!requested.isEmpty() && !requested.equals(url)) out.addProperty("requestedUrl", requested);
+        if (!text(landing, "title").isEmpty()) out.addProperty("title", text(landing, "title"));
+        out.addProperty("readyState", ready); out.addProperty("complete", complete);
+        if (known) { out.addProperty("domNodes", domNodes); out.addProperty("bodyTextChars", bodyChars); out.addProperty("nonBlank", !blank); }
+        else out.addProperty("nonBlank", "unknown");
+        out.addProperty("blankSuspected", blank); out.addProperty("spaShellOnly", spaShell);
+        if (landing.has("probeError")) out.addProperty("probeError", text(landing, "probeError"));
+        if (blank) out.addProperty("hint", "内容还没出来：先用 wait_text / wait_selector 确认要的东西出来没有，不要重复 open 刷新");
+        else if (!complete) out.addProperty("hint", "页面还在加载：先 wait / network_idle 或直接 ax_snapshot 看现状，不要重复 open 刷新");
+        else if (spaShell) out.addProperty("hint", "页面节点不少但几乎还没有文字：单页应用可能还在渲染，先 wait_text 确认");
+        return line + "\n" + out.toString();
+    }
+
+    public String back() throws IOException { return locked(() -> backLocked()); }
+    private String backLocked() throws IOException {
         checkLatch();   // 后退去哪由历史决定：落地地址在导航之后判（BR8）
-        leaving = true;
+        leaving.set(Boolean.TRUE);
         try {
             ensureConnected();
             enableDomains();
@@ -1624,18 +2731,20 @@ public class BrowserSession {
             JsonObject back = new JsonObject();
             back.addProperty("entryId", history.getAsJsonArray("entries").get(index - 1).getAsJsonObject().get("id").getAsInt());
             cmd("Page.navigateToHistoryEntry", back);
-            current.helperInjected = false;
+            cur().helperInjected = false;
             invalidateAccessibilitySnapshot();
-            waitForPage(15000);
+            if (cfg().openVerifyContent) { JsonObject wait = waitForPageState(navigationWaitMs); checkLanded(); return landingReceipt("back", "", wait, "已后退"); }
+            waitForPage(navigationWaitMs);
             checkLanded();
             return "已后退";
-        } finally { leaving = false; }
+        } finally { leaving.remove(); }
     }
 
     /** 前进一步（右侧「浏览器」面板的「前进」按钮用，内网浏览器方案 BR13）；没有可前进的历史页面时报错。规矩同 {@link #back()} */
-    public synchronized String forward() throws IOException {
+    public String forward() throws IOException { return locked(() -> forwardLocked()); }
+    private String forwardLocked() throws IOException {
         checkLatch();
-        leaving = true;
+        leaving.set(Boolean.TRUE);
         try {
             ensureConnected();
             enableDomains();
@@ -1646,72 +2755,104 @@ public class BrowserSession {
             JsonObject forward = new JsonObject();
             forward.addProperty("entryId", entries.get(index + 1).getAsJsonObject().get("id").getAsInt());
             cmd("Page.navigateToHistoryEntry", forward);
-            current.helperInjected = false;
+            cur().helperInjected = false;
             invalidateAccessibilitySnapshot();
-            waitForPage(15000);
+            if (cfg().openVerifyContent) { JsonObject wait = waitForPageState(navigationWaitMs); checkLanded(); return landingReceipt("forward", "", wait, "已前进"); }
+            waitForPage(navigationWaitMs);
             checkLanded();
             return "已前进";
-        } finally { leaving = false; }
+        } finally { leaving.remove(); }
     }
 
-    public synchronized String refresh() throws IOException {
+    public String refresh() throws IOException { return locked(() -> refreshLocked()); }
+    private String refreshLocked() throws IOException {
         // 开头那一次闸口已经包含「当前在登录页上就停」；刷新 / 后退之后落到登录页的，下一个动作会停下来（不在落地这里再判一次：
         // 那一刻页面脚本可能还在往登录页跳，地址还没换过来）
         assertAutomaticAllowed();
         ensureConnected();
         enableDomains();
         cmd("Page.reload", new JsonObject());
-        current.crashed=false;
-        current.helperInjected = false;
+        cur().crashed=false;
+        cur().helperInjected = false;
         invalidateAccessibilitySnapshot();
-        waitForPage(15000);
+        if (cfg().openVerifyContent) { JsonObject wait = waitForPageState(navigationWaitMs); checkLanded(); return landingReceipt("refresh", "", wait, "已刷新"); }
+        waitForPage(navigationWaitMs);
         checkLanded();
         return "已刷新";
     }
 
     /** 等待页面加载完成(readyState=complete,上限 timeoutMs;未连接/SPA 无 load 事件时不阻塞) */
-    public synchronized void waitForPage(int timeoutMs) throws IOException {
-        if (!client.isConnected() || current == null) return; // 未连接由后续 ensureConnected 负责
-        long deadline = BrowserReliability.deadline(timeoutMs);
-        while (System.nanoTime() < deadline) {
-            try {
-                JsonObject params = new JsonObject();
-                params.addProperty("expression", "document.readyState");
-                params.addProperty("returnByValue", true);
-                JsonObject r = cmd("Runtime.evaluate", params);
-                if(r.has("exceptionDetails"))throw new IOException("JS 异常: "+r.getAsJsonObject("exceptionDetails"));
-                if (r.has("result") && r.getAsJsonObject("result").has("value")
-                        && "complete".equals(r.getAsJsonObject("result").get("value").getAsString())) {
-                    return;
-                }
-            } catch (IOException e) {
-                if(!e.getMessage().contains("Execution context was destroyed")&&!e.getMessage().contains("Cannot find context"))throw e;
-            }
-            try { Thread.sleep(300); }
-            catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException("等待页面已取消", e); }
-        }
-        throw new IOException("等待页面readyState=complete超时，未确认导航完成");
+    public void waitForPage(int timeoutMs) throws IOException { locked(() -> { waitForPageLocked(timeoutMs); return null; }); }
+    private void waitForPageLocked(int timeoutMs) throws IOException {
+        JsonObject state = waitForPageState(timeoutMs);
+        // 旧口径（browser.openVerifyContent=false）：到点还没到 complete 就抛原来的错
+        if (!cfg().openVerifyContent && BrowserReliability.bool(state, "checked") && !BrowserReliability.bool(state, "complete"))
+            throw new IOException("等待页面readyState=complete超时，未确认导航完成");
     }
 
-    private void waitForLoader(String loaderId,int timeoutMs)throws IOException {
-        long end=BrowserReliability.deadline(timeoutMs);
-        do {
-            JsonObject tree=cmd("Page.getFrameTree",new JsonObject());
-            if(tree.has("frameTree")&&loaderId.equals(value(tree.getAsJsonObject("frameTree").getAsJsonObject("frame"),"loaderId")))return;
-            ArtifactVerifier.pause(100);
-        }while(System.nanoTime()<end);
-        throw new IOException("导航loader未更新，旧页面不能当新页面完成");
+    /**
+     * 等页面加载到 readyState=complete。返回这一刻的真实状态 {checked, complete, readyState}：到点没等到不抛错，如实带回
+     * （没连接、没有页签时 checked=false）。每一轮开头先看这次调用是不是被请求中止（运行中引导）、用户是不是点了接管
+     */
+    private JsonObject waitForPageState(int timeoutMs) throws IOException {
+        JsonObject state = new JsonObject();
+        state.addProperty("checked", false); state.addProperty("complete", false); state.addProperty("readyState", "");
+        if (!client.isConnected() || cur() == null) return state; // 未连接由后续 ensureConnected 负责
+        state.addProperty("checked", true);
+        CallScope scope = callScope.get();
+        if (scope != null) scope.loading = true;   // 正在等页面加载：被协作中止时先停掉加载
+        try {
+            long deadline = BrowserReliability.deadline(timeoutMs);
+            while (System.nanoTime() < deadline) {
+                checkWait(true);   // 导航已经发出去了：被中止、被接管都按「已发出」处理
+                try {
+                    JsonObject params = new JsonObject();
+                    params.addProperty("expression", "document.readyState");
+                    params.addProperty("returnByValue", true);
+                    JsonObject r = cmd("Runtime.evaluate", params);
+                    if(r.has("exceptionDetails"))throw new IOException("JS 异常: "+r.getAsJsonObject("exceptionDetails"));
+                    if (r.has("result") && r.getAsJsonObject("result").has("value") && r.getAsJsonObject("result").get("value").isJsonPrimitive()) {
+                        String ready = r.getAsJsonObject("result").get("value").getAsString();
+                        state.addProperty("readyState", ready);
+                        if ("complete".equals(ready)) { state.addProperty("complete", true); return state; }
+                    }
+                } catch (IOException e) {
+                    String message = e.getMessage() == null ? "" : e.getMessage();
+                    if(!message.contains("Execution context was destroyed")&&!message.contains("Cannot find context"))throw e;
+                }
+                try { Thread.sleep(300); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IOException("等待页面已取消", e); }
+            }
+            return state;
+        } finally { if (scope != null) scope.loading = false; }
+    }
+
+    private void waitForLoader(String loaderId,int timeoutMs)throws IOException{
+        CallScope scope = callScope.get();
+        if (scope != null) scope.loading = true;   // 也是在等页面加载：被协作中止时先停掉加载
+        try {
+            long end=BrowserReliability.deadline(timeoutMs);
+            do {
+                checkWait(true);   // 导航已经发出去了：被中止、被接管都按「已发出」处理
+                JsonObject tree=cmd("Page.getFrameTree",new JsonObject());
+                if(tree.has("frameTree")&&loaderId.equals(value(tree.getAsJsonObject("frameTree").getAsJsonObject("frame"),"loaderId")))return;
+                ArtifactVerifier.pause(100);
+            }while(System.nanoTime()<end);
+            throw new IOException("导航loader未更新，旧页面不能当新页面完成");
+        } finally { if (scope != null) scope.loading = false; }
     }
 
     /** 执行 JS 并返回值;JS 异常附最近 3 条 console 错误 */
-    public synchronized String evaluate(String expression) throws IOException {
+    public String evaluate(String expression) throws IOException { return locked(() -> evaluateLocked(expression)); }
+    private String evaluateLocked(String expression) throws IOException {
         assertAutomaticAllowed();
         try { return inspect(expression); }
         finally { markFocusStale(); }   // 页面脚本可能改焦点：fail-closed 当作焦点可能已变
     }
 
     /** 仅包内固定探针使用；不可向模型暴露为任意 JS 绕过接管闩锁。 */
-    synchronized String inspect(String expression) throws IOException {
+    String inspect(String expression) throws IOException { return locked(() -> inspectLocked(expression)); }
+    private String inspectLocked(String expression) throws IOException {
         ensureConnected();
         enableDomains();
         ensureHelper();
@@ -1730,14 +2871,16 @@ public class BrowserSession {
     }
 
     /** M2 余项（extract_content / read_all）用的只读脚本前置：和 inspect 一样确保连接、域和页面辅助已就绪 */
-    synchronized void preparePageScript() throws IOException {
+    void preparePageScript() throws IOException { locked(() -> { preparePageScriptLocked(); return null; }); }
+    private void preparePageScriptLocked() throws IOException {
         ensureConnected();
         enableDomains();
         ensureHelper();
     }
 
     /** 只读探测脚本：可带对象组、可按值或返回远程对象句柄；失败时抛 JS 异常并附最近 console 错误 */
-    synchronized JsonObject evaluateScript(String expression, String objectGroup, boolean returnByValue) throws IOException {
+    JsonObject evaluateScript(String expression, String objectGroup, boolean returnByValue) throws IOException { return locked(() -> evaluateScriptLocked(expression, objectGroup, returnByValue)); }
+    private JsonObject evaluateScriptLocked(String expression, String objectGroup, boolean returnByValue) throws IOException {
         preparePageScript();
         JsonObject params = new JsonObject();
         params.addProperty("expression", expression);
@@ -1747,8 +2890,8 @@ public class BrowserSession {
     }
 
     /** 在当前页签会话里对远程对象调用函数（可返回对象句柄或按值返回） */
-    synchronized JsonObject callOnResult(String objectId, String objectGroup, String functionDeclaration,
-                                         boolean returnByValue, String... args) throws IOException {
+    JsonObject callOnResult(String objectId, String objectGroup, String functionDeclaration, boolean returnByValue, String... args) throws IOException { return locked(() -> callOnResultLocked(objectId, objectGroup, functionDeclaration, returnByValue, args)); }
+    private JsonObject callOnResultLocked(String objectId, String objectGroup, String functionDeclaration, boolean returnByValue, String... args) throws IOException {
         preparePageScript();
         JsonObject call = new JsonObject();
         call.addProperty("objectId", objectId);
@@ -1764,7 +2907,8 @@ public class BrowserSession {
     }
 
     /** 当前页签会话里远程对象的自有属性（读记录元素句柄用） */
-    synchronized JsonObject objectProperties(String objectId, String objectGroup) throws IOException {
+    JsonObject objectProperties(String objectId, String objectGroup) throws IOException { return locked(() -> objectPropertiesLocked(objectId, objectGroup)); }
+    private JsonObject objectPropertiesLocked(String objectId, String objectGroup) throws IOException {
         JsonObject params = new JsonObject();
         params.addProperty("objectId", objectId);
         params.addProperty("ownProperties", true);
@@ -1773,7 +2917,8 @@ public class BrowserSession {
     }
 
     /** 远程对象对应的 backendNodeId；取不到返回 0（read_all 附 ref 用） */
-    synchronized int backendNodeIdOfObject(String objectId, String objectGroup) throws IOException {
+    int backendNodeIdOfObject(String objectId, String objectGroup) throws IOException { return locked(() -> backendNodeIdOfObjectLocked(objectId, objectGroup)); }
+    private int backendNodeIdOfObjectLocked(String objectId, String objectGroup) throws IOException {
         JsonObject params = new JsonObject();
         params.addProperty("objectId", objectId);
         params.addProperty("depth", 0);
@@ -1783,14 +2928,16 @@ public class BrowserSession {
         return integer(described.getAsJsonObject("node"), "backendNodeId", 0);
     }
 
-    synchronized String currentTabSessionId() { return current == null ? "" : current.sessionId; }
+    String currentTabSessionId() { return cur() == null ? "" : cur().sessionId; }
 
-    synchronized void releaseScriptGroup(String objectGroup) { releaseScriptGroups(objectGroup, null); }
+    void releaseScriptGroup(String objectGroup) { locked(() -> { releaseScriptGroupLocked(objectGroup); return null; }); }
+    private void releaseScriptGroupLocked(String objectGroup) { releaseScriptGroups(objectGroup, null); }
 
-    synchronized void releaseScriptGroups(String objectGroup, String frameSession) {
+    void releaseScriptGroups(String objectGroup, String frameSession) { locked(() -> { releaseScriptGroupsLocked(objectGroup, frameSession); return null; }); }
+    private void releaseScriptGroupsLocked(String objectGroup, String frameSession) {
         if (objectGroup == null || objectGroup.isEmpty()) return;
         if (frameSession != null && !frameSession.isEmpty()) release(objectGroup, frameSession);
-        if (current != null) release(objectGroup, current.sessionId);
+        if (cur() != null) release(objectGroup, cur().sessionId);
     }
 
     private JsonObject scriptResult(JsonObject response) throws IOException {
@@ -1807,7 +2954,8 @@ public class BrowserSession {
     }
 
     /** 截图(路径已由工具层守卫;fullPage=true 时 captureBeyondViewport 截全页) */
-    public synchronized String screenshot(String absPath, boolean fullPage) throws IOException {
+    public String screenshot(String absPath, boolean fullPage) throws IOException { return locked(() -> screenshotLocked(absPath, fullPage)); }
+    private String screenshotLocked(String absPath, boolean fullPage) throws IOException {
         byte[] png = capturePng(fullPage);
         Path target = Paths.get(absPath);
         if (target.getParent() != null) Files.createDirectories(target.getParent());
@@ -1826,13 +2974,13 @@ public class BrowserSession {
 
     private byte[] captureElementPng(JsonObject args) throws IOException {
         ensureConnected();enableDomains();
-        String objectId,sessionId=current.sessionId;String group="minion-element-shot-"+UUID.randomUUID();
+        String objectId,sessionId=cur().sessionId;String group="minion-element-shot-"+UUID.randomUUID();
         try {
             if(!text(args,"ref").isEmpty()) {
                 AxContext context=axContext(args,true);sessionId=context.target.sessionFor(context.tab.sessionId);
                 objectId=resolveAxObject(context.target,group,sessionId);
             } else objectId=nodeInFrame(text(args,"frameSelector"),text(args,"selector"),"截图元素");
-            if(!java.util.Objects.equals(sessionId,current.sessionId))
+            if(!java.util.Objects.equals(sessionId,cur().sessionId))
                 throw new IOException("跨进程子框架元素截图缺少可靠的页面坐标偏移，已停止；请截取顶层元素");
             JsonObject query=new JsonObject();query.addProperty("objectId",objectId);
             JsonObject quads=cmdInFrame(sessionId,"DOM.getContentQuads",query);
@@ -1860,7 +3008,8 @@ public class BrowserSession {
     }
 
     /** 保存原始 PNG，同时给模型返回有界图片和可执行的视觉观察。 */
-    public synchronized BrowserVisual.Capture visualScreenshot(String absPath, boolean fullPage, JsonObject args) throws IOException {
+    public BrowserVisual.Capture visualScreenshot(String absPath, boolean fullPage, JsonObject args) throws IOException { return locked(() -> visualScreenshotLocked(absPath, fullPage, args)); }
+    private BrowserVisual.Capture visualScreenshotLocked(String absPath, boolean fullPage, JsonObject args) throws IOException {
         boolean element=args!=null&&(!text(args,"selector").isEmpty()||!text(args,"ref").isEmpty());
         byte[] bytes = element?captureElementPng(args):capturePng(fullPage);
         Path target = Paths.get(absPath);
@@ -1888,22 +3037,22 @@ public class BrowserSession {
             int rawBottom = (int) Math.ceil((cssY + cssH) * original.getHeight() / viewport[1]);
             shown = BrowserVisual.crop(original, rawX, rawY, rawRight - rawX, rawBottom - rawY);
             caption += "\n局部放大：原观察 " + base.id + "，CSS 区域=" + cssX + "," + cssY + " " + cssW + "x" + cssH;
-            observation = visualObservation(current, shown, cssX, cssY, cssW, cssH, now);
+            observation = visualObservation(cur(), shown, cssX, cssY, cssW, cssH, now);
             applyVisualScene(observation, scene);
-        } else if (!fullPage && !element && current != null) {
-            current.visualObservation = null;
+        } else if (!fullPage && !element && cur() != null) {
+            cur().visualObservation = null;
             JsonObject scene = visualScene();
             String pageVersion = text(scene, "pageVersion");
             if (!pageVersion.isEmpty()) {
-                observation = visualObservation(current, shown, 0, 0, viewport[0], viewport[1], pageVersion);
+                observation = visualObservation(cur(), shown, 0, 0, viewport[0], viewport[1], pageVersion);
                 applyVisualScene(observation, scene);
             }
-        } else if (current != null) current.visualObservation = null;
-        if(element&&current!=null)current.visualObservation=null;
+        } else if (cur() != null) cur().visualObservation = null;
+        if(element&&cur()!=null)cur().visualObservation=null;
         shown = BrowserVisual.bounded(shown);
         if (observation != null) {
             observation.imageWidth = shown.getWidth(); observation.imageHeight = shown.getHeight();
-            current.visualObservation = observation;
+            cur().visualObservation = observation;
             caption += "\nobservationId=" + observation.id + "；pageVersion=" + observation.pageVersion
                     + "；图像=" + shown.getWidth() + "x" + shown.getHeight()
                     + "；CSS区域=" + observation.cssX + "," + observation.cssY + " " + observation.cssWidth + "x" + observation.cssHeight
@@ -1962,8 +3111,8 @@ public class BrowserSession {
     }
 
     private BrowserVisual.Observation requireVisual(JsonObject args) throws IOException {
-        if (current == null || current.visualObservation == null) throw new IOException("缺少当前页签的视觉观察；先 BrowserScreenshot");
-        BrowserVisual.Observation observation = current.visualObservation;
+        if (cur() == null || cur().visualObservation == null) throw new IOException("缺少当前页签的视觉观察；先 BrowserScreenshot");
+        BrowserVisual.Observation observation = cur().visualObservation;
         String id = text(args, "observationId"), expected = text(args, "expectedVersion");
         if (!observation.id.equals(id)) throw new IOException("stale_visual_observation: 观察已过期；请重新 BrowserScreenshot");
         if (expected.isEmpty() || !expected.equals(observation.pageVersion))
@@ -1981,7 +3130,8 @@ public class BrowserSession {
     }
 
     /** 坐标动作执行前解析并实时复核页面版本；返回的 x/y 是主视口 CSS 坐标。 */
-    public synchronized JsonObject visualTarget(JsonObject args) throws IOException {
+    public JsonObject visualTarget(JsonObject args) throws IOException { return locked(() -> visualTargetLocked(args)); }
+    private JsonObject visualTargetLocked(JsonObject args) throws IOException {
         BrowserVisual.Observation observation = requireVisual(args);
         JsonObject scene = visualScene();
         assertVisualScene(observation, scene);
@@ -1993,7 +3143,8 @@ public class BrowserSession {
     }
 
     /** 坐标命中元素的危险字样与原生提交检查，和语义点击共用同一段探针。 */
-    public synchronized JsonObject dangerProbeAt(double x, double y) throws IOException {
+    public JsonObject dangerProbeAt(double x, double y) throws IOException { return locked(() -> dangerProbeAtLocked(x, y)); }
+    private JsonObject dangerProbeAtLocked(double x, double y) throws IOException {
         BrowserPolicy policy = dangerPolicy();
         String expression = "(function(){" + BrowserDom.DEEP_JS
                 + "var e=deepHit(document," + x + "," + y + ");if(!e)return {executed:false,error:'no element'};"
@@ -2002,7 +3153,8 @@ public class BrowserSession {
         return BrowserReliability.object(inspect(expression));
     }
 
-    public synchronized JsonObject visualAction(String action, JsonObject args) throws IOException {
+    public JsonObject visualAction(String action, JsonObject args) throws IOException { return locked(() -> visualActionLocked(action, args)); }
+    private JsonObject visualActionLocked(String action, JsonObject args) throws IOException {
         BrowserVisual.Observation observation = requireVisual(args);
         JsonObject target = visualTarget(args);
         BrowserAgentActionHub.Action cursorWas = cursorBegin(action);
@@ -2018,7 +3170,7 @@ public class BrowserSession {
                 wheel.addProperty("deltaX", Math.max(-10000, Math.min(10000, integer(args, "deltaX", 0))));
                 wheel.addProperty("deltaY", Math.max(-10000, Math.min(10000, integer(args, "deltaY", 600))));
                 cmd("Input.dispatchMouseEvent", wheel);
-                cursorAction.scroll(target.get("x").getAsDouble(), target.get("y").getAsDouble(), BrowserAgentActionEvent.PLAN_POINT,
+                cursorAction.get().scroll(target.get("x").getAsDouble(), target.get("y").getAsDouble(), BrowserAgentActionEvent.PLAN_POINT,
                         wheel.get("deltaX").getAsDouble(), wheel.get("deltaY").getAsDouble());
             } else {
                 String button = "xy_rightclick".equals(action) ? "right" : "left";
@@ -2035,12 +3187,12 @@ public class BrowserSession {
                 out.addProperty("status", "executed_unverified");
                 out.addProperty("hint", "输入事件已发送，但未证明业务结果；重新截图或指定 receiptSelector 核对，不要重复动作");
             }
-            reliability().finishUncertain(); current.visualObservation = null;
+            reliability().finishUncertain(); cur().visualObservation = null;
             markFocusStale();
             String hudAction = "xy_scroll".equals(action) ? "scroll" : "xy_drag".equals(action) ? "drag" : "click";
             broadcastActivity(BrowserActivity.point(hudAction, "坐标", target.get("x").getAsDouble(), target.get("y").getAsDouble(), currentTabId()));
             if (verified) reliability().addReceipt(out);
-            cursorAction.result(verified, false, verified ? CURSOR_VERIFIED : CURSOR_UNVERIFIED);
+            cursorAction.get().result(verified, false, verified ? CURSOR_VERIFIED : CURSOR_UNVERIFIED);
             return out;
         } catch (IOException | RuntimeException e) {
             reliability().failedUncertain("视觉动作已尝试发送，结果不确定，禁止自动重放: " + e.getMessage());
@@ -2053,34 +3205,34 @@ public class BrowserSession {
 
     private void clickVisual(double x, double y, String button, int count) throws IOException {
         noteCursorCss(x, y);
-        cursorAction.aim(x, y, BrowserAgentActionEvent.PLAN_POINT);
-        mouseMove(current.sessionId, x, y);
+        cursorAction.get().aim(x, y, BrowserAgentActionEvent.PLAN_POINT);
+        mouseMove(cur().sessionId, x, y);
         for (int i = 1; i <= count; i++) {
             JsonObject press = new JsonObject(); press.addProperty("type", "mousePressed");
             press.addProperty("x", x); press.addProperty("y", y); press.addProperty("button", button); press.addProperty("clickCount", i);
             cmd("Input.dispatchMouseEvent", press);
-            cursorAction.press(x, y);
+            cursorAction.get().press(x, y);
             JsonObject release = press.deepCopy(); release.addProperty("type", "mouseReleased");
             cmd("Input.dispatchMouseEvent", release);
-            cursorAction.release(x, y);
+            cursorAction.get().release(x, y);
         }
     }
 
     private void dragVisual(double x1, double y1, double x2, double y2) throws IOException {
-        cursorAction.aim(x1, y1, BrowserAgentActionEvent.PLAN_POINT);
-        mouseMove(current.sessionId, x1, y1);
+        cursorAction.get().aim(x1, y1, BrowserAgentActionEvent.PLAN_POINT);
+        mouseMove(cur().sessionId, x1, y1);
         JsonObject press = new JsonObject(); press.addProperty("type", "mousePressed");
         press.addProperty("x", x1); press.addProperty("y", y1); press.addProperty("button", "left"); press.addProperty("clickCount", 1);
         cmd("Input.dispatchMouseEvent", press);
-        cursorAction.press(x1, y1);
+        cursorAction.get().press(x1, y1);
         for (int i = 1; i <= 12; i++) {
             double sx = x1 + (x2 - x1) * i / 12, sy = y1 + (y2 - y1) * i / 12;
-            mouseMove(current.sessionId, sx, sy);
-            cursorAction.aim(sx, sy, BrowserAgentActionEvent.PLAN_POINT);   // 拖动跟着真实的采样点走
+            mouseMove(cur().sessionId, sx, sy);
+            cursorAction.get().aim(sx, sy, BrowserAgentActionEvent.PLAN_POINT);   // 拖动跟着真实的采样点走
         }
         JsonObject release = press.deepCopy(); release.addProperty("type", "mouseReleased"); release.addProperty("x", x2); release.addProperty("y", y2);
         cmd("Input.dispatchMouseEvent", release);
-        cursorAction.release(x2, y2);
+        cursorAction.get().release(x2, y2);
     }
 
     public String debugNetwork(int limit) { return debugNetwork(limit,"",0,false); }
@@ -2115,10 +3267,11 @@ public class BrowserSession {
     }
 
     /** 只读获取已记录请求的响应正文；二进制正文不转码回显。 */
-    public synchronized String responseBody(String requestId,int maxChars) throws IOException {
+    public String responseBody(String requestId, int maxChars) throws IOException { return locked(() -> responseBodyLocked(requestId, maxChars)); }
+    private String responseBodyLocked(String requestId, int maxChars) throws IOException {
         if(requestId==null||requestId.trim().isEmpty())throw new IOException("response_body 需要 requestId");
         ensureConnected();enableDomains();
-        String where=current==null?"":tabUrl(current);if(!where.isEmpty())checkSitePolicy(where);
+        String where=cur()==null?"":tabUrl(cur());if(!where.isEmpty())checkSitePolicy(where);
         String id=requestId.trim();boolean recorded=false;
         for(JsonObject event:eventData("Network.requestWillBeSent")) {
             if(!id.equals(value(event,"requestId")))continue;
@@ -2142,7 +3295,7 @@ public class BrowserSession {
     /** console 与未捕获异常按事件顺序合并；RemoteObject 缺 value 时保留可读描述。 */
     public String debugConsole(int limit) {
         List<String> rows=new ArrayList<String>();
-        for(JsonObject raw:client.events("Runtime.")) {
+        for(JsonObject raw:client.events(tabSession(), "Runtime.")) {
             String method=value(raw,"method");JsonObject e=raw.has("params")?raw.getAsJsonObject("params"):raw;
             if("Runtime.exceptionThrown".equals(method)) {
                 JsonObject detail=e.has("exceptionDetails")?e.getAsJsonObject("exceptionDetails"):new JsonObject();
@@ -2191,7 +3344,7 @@ public class BrowserSession {
      *  站点策略拒绝了这个页面、或者清单写错了的时候末尾多一行原因（BR8——status 不受策略限制，模型 / 用户靠它知道为什么动作都不执行）；
      *  当前页签按地址看着是登录页时也多一行（BR9） */
     public String pageInfo() {
-        Tab tab = current;
+        Tab tab = cur();
         if (!client.isConnected() || tab == null) {
             return "当前页面: (未打开,可用 action=open 打开)";
         }
@@ -2205,7 +3358,7 @@ public class BrowserSession {
                 info = "当前页面: " + r.getAsJsonObject("result").get("value").getAsString();
             }
         } catch (IOException ignored) { }
-        if (info == null) info = "当前页面: " + (currentUrl.isEmpty() ? "(未知)" : currentUrl);
+        if (info == null) info = "当前页面: " + (curUrl().isEmpty() ? "(未知)" : curUrl());
         JsonObject dialog = pendingDialogOf(tab);
         if (dialog != null) info += "\n页面停在弹窗上（别的操作都做不了）: " + value(dialog, "type") + " " + value(dialog, "message") + "；用 BrowserAction dialog_accept / dialog_dismiss 处理";
         String refused = policyRefusal();
@@ -2218,14 +3371,15 @@ public class BrowserSession {
             if (!site.denyClickText.isEmpty()) info += "\n  不要点: " + String.join("、", site.denyClickText) + "（这个站点的规矩，点了要用户确认）";
         }
         // 当前页签按地址看着是登录页（内网浏览器方案 BR9）：说一句，模型 / 用户知道接下来该由人登录
-        String loginPage = BrowserLogin.loginPageReason(!tab.url.isEmpty() ? tab.url : currentUrl);
+        String loginPage = BrowserLogin.loginPageReason(!tab.url.isEmpty() ? tab.url : curUrl());
         if (loginPage != null) info += "\n需要登录：当前在登录页（" + loginPage + "）；由用户在这个 Chrome 里手工登录，之后 BrowserAction resume（resumeToken + 登录成功后才有的锚点 selector）";
         return info;
     }
 
     /** 当前页面的标题（document.title）；没连接、没页面、取不到 = 空串。新建站点档案时名字的默认值用（内网浏览器方案 BR15） */
-    public synchronized String currentPageTitle() {
-        Tab tab = current;
+    public String currentPageTitle() { return locked(() -> currentPageTitleLocked()); }
+    private String currentPageTitleLocked() {
+        Tab tab = cur();
         if (!client.isConnected() || tab == null) return "";
         try {
             JsonObject params = new JsonObject();
@@ -2239,11 +3393,13 @@ public class BrowserSession {
     }
 
     /** 等到 performance 资源数稳定一段时间，适配 SPA/Ajax 页面。 */
-    public synchronized String waitForNetworkIdle(int timeoutMs, int idleMs) throws IOException {
+    public String waitForNetworkIdle(int timeoutMs, int idleMs) throws IOException { return locked(() -> waitForNetworkIdleLocked(timeoutMs, idleMs)); }
+    private String waitForNetworkIdleLocked(int timeoutMs, int idleMs) throws IOException {
         assertAutomaticAllowed();ensureConnected(); enableDomains();
         long end=BrowserReliability.deadline(timeoutMs),stableAt=System.nanoTime(),previous=-1;
         do {
-            int active=client.inflightCount(current==null?null:current.sessionId);
+            checkWait(false);
+            int active=client.inflightCount(cur()==null?null:cur().sessionId);
             long cursor=client.networkActivitySequence();
             if(active>0||cursor!=previous){stableAt=System.nanoTime();previous=cursor;}
             String ready=inspect("document.readyState");
@@ -2255,17 +3411,19 @@ public class BrowserSession {
     }
 
     /** 使用 CDP 为 file input 设置本机文件，绕过脚本无法写入 input.files 的浏览器限制。 */
-    public synchronized String upload(String selector, List<String> files) throws IOException {
+    public String upload(String selector, List<String> files) throws IOException { return locked(() -> uploadLocked(selector, files)); }
+    private String uploadLocked(String selector, List<String> files) throws IOException {
         assertAutomaticAllowed();
         return uploadUnchecked(selector, "", files);
     }
 
     /** selector 在顶层文档里找；给了 frameSelector 就在那个 frame 的文档里找（同源 frame，跨域报错不回退顶层）。 */
-    synchronized String uploadUnchecked(String selector, String frame, List<String> files) throws IOException {
+    String uploadUnchecked(String selector, String frame, List<String> files) throws IOException { return locked(() -> uploadUncheckedLocked(selector, frame, files)); }
+    private String uploadUncheckedLocked(String selector, String frame, List<String> files) throws IOException {
         ensureConnected();
         // 顶层和 frame 都走页面脚本里的 deepQueryAll：DOM.querySelectorAll 不穿透开放 shadowRoot
         String objectId = nodeInFrame(frame, selector);
-        setFiles(current.sessionId, 0, 0, objectId, files);
+        setFiles(cur().sessionId, 0, 0, objectId, files);
         return "已选择 " + files.size() + " 个文件（尚未验证上传成功，必须核对服务端页面回执）";
     }
 
@@ -2297,10 +3455,12 @@ public class BrowserSession {
         cmdInFrame(sessionId, "DOM.setFileInputFiles", params);
     }
 
-    public synchronized String configureDownloads(String path) throws IOException {
+    public String configureDownloads(String path) throws IOException { return locked(() -> configureDownloadsLocked(path)); }
+    private String configureDownloadsLocked(String path) throws IOException {
         assertAutomaticAllowed();
         ensureConnected();JsonObject p=new JsonObject();p.addProperty("behavior","allow");p.addProperty("downloadPath",path);p.addProperty("eventsEnabled",true);
         try{browserCommand("Browser.setDownloadBehavior",p);}catch(IOException e){cmd("Page.setDownloadBehavior",p);}
+        synchronized (downloadLock) {
         downloadDirectory = Paths.get(path).toAbsolutePath().normalize(); downloadCursor = client.eventCursor();
         existingDownloads.clear();
         // W13：上一轮还没记终态的下载，之后的事件不再覆盖它们——记成“状态不明”，不猜它完成还是没完成
@@ -2312,6 +3472,7 @@ public class BrowserSession {
             for(Path file:files){if(existingDownloads.size()>=10000)throw new IOException("下载目录文件过多，请使用新的独立目录");if(Files.isRegularFile(file))existingDownloads.put(file.toAbsolutePath().normalize(),Files.size(file)+"|"+Files.getLastModifiedTime(file).toMillis());}
         }
         return "下载目录已配置（不表示已下载）: "+path+"；完成需download_status校验CDP completed、真实稳定文件与SHA-256；旧Chrome无下载事件时为unknown";
+        }
     }
 
     /** 页签清单：一行一个页签「id  标题  地址」；由某个页签打开的新窗口在行尾多一段「opener=<打开它的页签>」（内网浏览器方案 BR4） */
@@ -2319,7 +3480,8 @@ public class BrowserSession {
      * 页签清单的结构化版本（右侧「浏览器」面板的下拉框用，内网浏览器方案 BR13）：每项 {targetId, title, url}，顺序同 /json。
      * 只问调试端点的 HTTP 接口，不碰页面；端口不可用时抛 IOException。
      */
-    public synchronized List<String[]> tabSummaries() throws IOException {
+    public List<String[]> tabSummaries() throws IOException { return locked(() -> tabSummariesLocked()); }
+    private List<String[]> tabSummariesLocked() throws IOException {
         List<String[]> out = new ArrayList<String[]>();
         for (JsonElement e : JsonParser.parseString(launcher.pagesJson()).getAsJsonArray()) {
             JsonObject p = e.getAsJsonObject();
@@ -2329,7 +3491,8 @@ public class BrowserSession {
         return out;
     }
 
-    public synchronized String tabs() throws IOException {
+    public String tabs() throws IOException { return locked(() -> tabsLocked()); }
+    private String tabsLocked() throws IOException {
         JsonArray listed=JsonParser.parseString(launcher.pagesJson()).getAsJsonArray();StringBuilder out=new StringBuilder();
         for(JsonElement e:listed){JsonObject p=e.getAsJsonObject();if(!"page".equals(value(p,"type")))continue;
             out.append(value(p,"id")).append("  ").append(value(p,"title")).append("  ").append(value(p,"url"));
@@ -2404,7 +3567,8 @@ public class BrowserSession {
      * 带 openerId 的是确定的；没带 openerId（noopener）但窗口里只新开了这一个，也算它，标 inferred
      */
     private JsonArray popupsOpenedBy(Tab tab, long since) {
-        Long upTo = popupsReportedUpTo.get(tab.targetId);
+        Long upTo;
+        synchronized (popupsReportedUpTo) { upTo = popupsReportedUpTo.get(tab.targetId); }
         long reportedUpTo = upTo == null ? Long.MIN_VALUE : upTo;
         String bestId = "", onlyId = "";
         SeenPage best = null, onlyFresh = null;
@@ -2436,25 +3600,29 @@ public class BrowserSession {
 
     private void markPopupsReported(Tab tab) {
         long now = System.currentTimeMillis();
-        Long upTo = popupsReportedUpTo.get(tab.targetId);
-        if (upTo == null || now > upTo) popupsReportedUpTo.put(tab.targetId, now);
+        synchronized (popupsReportedUpTo) {
+            Long upTo = popupsReportedUpTo.get(tab.targetId);
+            if (upTo == null || now > upTo) popupsReportedUpTo.put(tab.targetId, now);
+        }
     }
 
     /** 当前页签打开的、还开着、还没报告过的新窗口（上一次动作之后更晚才开的，比如定时器里的 window.open）；给 status 用 */
-    public synchronized JsonArray pendingPopups() {
+    public JsonArray pendingPopups() { return locked(() -> pendingPopupsLocked()); }
+    private JsonArray pendingPopupsLocked() {
         JsonArray out = new JsonArray();
-        if (current == null || current.targetId.isEmpty()) return out;
-        Long upTo = popupsReportedUpTo.get(current.targetId);
+        if (cur() == null || cur().targetId.isEmpty()) return out;
+        Long upTo;
+        synchronized (popupsReportedUpTo) { upTo = popupsReportedUpTo.get(cur().targetId); }
         long reportedUpTo = upTo == null ? Long.MIN_VALUE : upTo;
         for (Map.Entry<String, SeenPage> e : pages.entrySet()) {
             SeenPage p = e.getValue();
-            if (p.closed || p.born <= reportedUpTo || !current.targetId.equals(value(p.info, "openerId"))) continue;
+            if (p.closed || p.born <= reportedUpTo || !cur().targetId.equals(value(p.info, "openerId"))) continue;
             // 新页签刚建出来时地址还是空的（Target.targetCreated），随后 targetInfoChanged 才补上：地址没到先不报——
             // 这里只补报一次，不能拿一个空地址把这一次用掉（真浏览器上 BrowserPopupTest 曾因此偶发失败，2026-12-18）
             if (value(p.info, "url").isEmpty()) continue;
             out.add(popupSummary(e.getKey(), p));
         }
-        if (out.size() > 0) markPopupsReported(current);
+        if (out.size() > 0) markPopupsReported(cur());
         return out;
     }
 
@@ -2479,17 +3647,26 @@ public class BrowserSession {
     }
 
     /** 给选择器路径（BrowserReliability.act）用的两个入口：都作用在会话当前页签上 */
-    PopupWatch beforeClick() { return current == null ? null : beforeClick(current); }
+    PopupWatch beforeClick() { return cur() == null ? null : beforeClick(cur()); }
 
     /** 当前页签的 targetId（直连的老路径上是空串） */
-    public synchronized String currentTabId() { return current == null ? "" : current.targetId; }
+    /**
+     * 这次调用落在哪个页签上；直连的老路径上是空串。只读，不拿页签的锁。在调用里面是调用自己的页签；
+     * 不带句柄的用法在同一条线程上跟着上一次的页签走（{@link #threadTab}）；其余是共用的默认页签
+     */
+    public String currentTabId() {
+        Tab followed = callScope.get() == null ? followedTab() : null;
+        if (followed != null) return followed.targetId;
+        return cur() == null ? "" : cur().targetId;
+    }
 
     /**
      * 闭环只读回读：按 ref 在最新快照里找到 backendNodeId，在其原 frame 会话上做只读属性探针（不回写、不点按）。
      * 密码框只回非空布尔与长度，绝不回传密码明文；节点已被替换找不到时回 found=false 由调用方降级判断。
      */
-    synchronized JsonObject readbackRefNode(String ref) throws IOException {
-        Tab tab = current;
+    JsonObject readbackRefNode(String ref) throws IOException { return locked(() -> readbackRefNodeLocked(ref)); }
+    private JsonObject readbackRefNodeLocked(String ref) throws IOException {
+        Tab tab = cur();
         JsonObject out = new JsonObject();
         AccessibilitySnapshot snapshot = tab == null ? null : tab.accessibilitySnapshot;
         AccessibilitySnapshot.Ref target = snapshot == null ? null : snapshot.resolve(ref);
@@ -2520,9 +3697,10 @@ public class BrowserSession {
      * 受控重新观察（只重观察定位，不执行动作）：重新拉一份 ax_snapshot，在相同 frame 内按 role+name 找未禁用候选。
      * 只有候选恰好 1 个且未禁用才回 ok=true 与新 ref/expectedVersion；0 个、多个或禁用都回 ok=false 与 candidateCount。
      */
-    synchronized JsonObject reobserveRef(String ref) throws IOException {
+    JsonObject reobserveRef(String ref) throws IOException { return locked(() -> reobserveRefLocked(ref)); }
+    private JsonObject reobserveRefLocked(String ref) throws IOException {
         JsonObject out = new JsonObject();
-        Tab tab = current;
+        Tab tab = cur();
         AccessibilitySnapshot old = tab == null ? null : tab.accessibilitySnapshot;
         AccessibilitySnapshot.Ref original = old == null ? null : old.resolve(ref);
         if (original == null) {
@@ -2572,7 +3750,7 @@ public class BrowserSession {
     }
 
     void notePopups(PopupWatch w, JsonObject out, boolean nativeInput) {
-        if (w != null && current != null) notePopups(current, w, out, nativeInput);
+        if (w != null && cur() != null) notePopups(cur(), w, out, nativeInput);
     }
 
     /**
@@ -2596,7 +3774,8 @@ public class BrowserSession {
      * switch_tab 的参数解析：targetId 原样；否则 opener = 打开它的页签（取最新的那个）；否则 index = 页签清单里的第几个（从 1 起）。
      * 返回要切到的 targetId；指不出来就报错
      */
-    public synchronized String resolveTabRef(String targetId, int index, String opener) throws IOException {
+    public String resolveTabRef(String targetId, int index, String opener) throws IOException { return locked(() -> resolveTabRefLocked(targetId, index, opener)); }
+    private String resolveTabRefLocked(String targetId, int index, String opener) throws IOException {
         if (targetId != null && !targetId.trim().isEmpty()) return targetId.trim();
         if (opener != null && !opener.trim().isEmpty()) {
             String newestId = "";
@@ -2621,7 +3800,8 @@ public class BrowserSession {
         throw new IOException("switch_tab 需要 targetId、index（页签清单里第几个，从 1 起）或 opener（打开它的页签的 targetId）");
     }
 
-    public synchronized String newTab(String url) throws IOException {
+    public String newTab(String url) throws IOException { return locked(() -> newTabLocked(url)); }
+    private String newTabLocked(String url) throws IOException {
         String id = createTab(url);
         return "已创建标签页: "+(id.isEmpty()?"完成":id);
     }
@@ -2630,17 +3810,20 @@ public class BrowserSession {
      * 按某个页签的暂停 / 不确定状态把关（{@code latchTab} 为空 = 会话当前页签）。暂停是按页签记的，
      * 会话当前页签却是所有会话共用的：按它判的话，别的会话一暂停当前页签，这里就什么都做不了（2026-12-10 复核）
      */
-    public synchronized void assertAutomaticAllowedOn(String latchTab) throws IOException {
+    public void assertAutomaticAllowedOn(String latchTab) throws IOException { locked(() -> { assertAutomaticAllowedOnLocked(latchTab); return null; }); }
+    private void assertAutomaticAllowedOnLocked(String latchTab) throws IOException {
         refuseDuringUserTakeover();   // 用户接管是整个浏览器的事：换到哪个页签上都一样停（内网浏览器方案 BR13）
         if (latchTab == null || latchTab.trim().isEmpty()) { assertAutomaticAllowed(); return; }
         reliabilityFor(latchTab).assertAutomaticAllowed();
     }
 
     /** 新建页签并返回 targetId（直连的老路径拿不到 id 时为空串）；新页签不会自动成为当前页签 */
-    public synchronized String createTab(String url) throws IOException { return createTab(url, null); }
+    public String createTab(String url) throws IOException { return locked(() -> createTabLocked(url)); }
+    private String createTabLocked(String url) throws IOException { return createTab(url, null); }
 
     /** 同上；{@code latchTab} = 按哪个页签的暂停状态把关（null = 会话当前页签，见 {@link #assertAutomaticAllowedOn}） */
-    public synchronized String createTab(String url, String latchTab) throws IOException {
+    public String createTab(String url, String latchTab) throws IOException { return locked(() -> createTabLocked(url, latchTab)); }
+    private String createTabLocked(String url, String latchTab) throws IOException {
         assertAutomaticAllowedOn(latchTab);
         String target=url==null||url.trim().isEmpty()?"about:blank":url;
         checkSitePolicy(target);   // 新页签要去的地方（内网浏览器方案 BR8）：去不了的就不开
@@ -2649,16 +3832,45 @@ public class BrowserSession {
         return value(browserCommand("Target.createTarget",p),"targetId");
     }
 
-    public synchronized String switchTab(String targetId) throws IOException { return switchTab(targetId, null); }
+    public String switchTab(String targetId) throws IOException { return locked(() -> switchTabLocked(targetId)); }
+    private String switchTabLocked(String targetId) throws IOException { return switchTab(targetId, null); }
+
+    /** 发起页签管理动作的对话：调用里有句柄按句柄登记的会话号算；没有就按 latchTab（调用方句柄当时绑的页签）的租约持有者算 */
+    private String callerOwner(String latchTab) {
+        String owner = callOwner();
+        return owner.isEmpty() && latchTab != null && !latchTab.trim().isEmpty() ? safe(leases.ownerOf(latchTab)) : owner;
+    }
 
     /** 同上；{@code latchTab} 的意思见 {@link #createTab(String, String)} */
-    public synchronized String switchTab(String targetId, String latchTab) throws IOException {
+    public String switchTab(String targetId, String latchTab) throws IOException { return locked(() -> switchTabLocked(targetId, latchTab)); }
+    private String switchTabLocked(String targetId, String latchTab) throws IOException {
         assertAutomaticAllowedOn(latchTab);
+        refuseForeignLease(callerOwner(latchTab), targetId);   // browser.tabLeaseEnforced：别的对话的专属页签不切过去
         ensureConnected();
         // 已经知道那个页签在策略拒绝的站点上：不切过去（切过去之后的动作也都会被拒），先说清楚（BR8）
         SeenPage known=pages.get(targetId);
         if(known!=null)checkSitePolicy(value(known.info,"url"));
         Tab tab = lookupTab(targetId);
+        if (!cfg().switchTabTouchGlobalCurrent) {
+            // browser.switchTabTouchGlobalCurrent=false（默认）：只进到这个页签的上下文——共用的 current、连接上的默认会话、
+            // 全局光标代次都不动（调用方随后自己 handle.bind）。收窄时拿目标页签的锁，不在人家正在跑的动作中间插进去
+            if (narrowed()) {
+                String out = runOnTab(tab, callHandle(), TAB_LOCK_WAIT_MS, new TabCall<String>() {
+                    @Override public String run() throws IOException { return switchedTo(targetId, tab); }
+                });
+                rememberSwitch(tab);
+                return out;
+            }
+            CallScope previous = callScope.get();
+            callScope.set(new CallScope(tab, callHandle(), null, abortEpoch(tab.targetId)));
+            BrowserReliability.scopedPageVersion(cfg().scopedPageVersion);
+            try { return switchedTo(targetId, tab); }
+            finally {
+                BrowserReliability.scopedPageVersion(previous == null ? false : cfg().scopedPageVersion);
+                if (previous != null) callScope.set(previous); else callScope.remove();
+                rememberSwitch(tab);
+            }
+        }
         current = tab;
         agentActions.advanceEpoch("切换页签");   // 可视化光标：别的页签上的指针不该留在这一个上
         String url = currentUrl;   // 直连路径在 lookupTab 里已经切过去并记下了地址
@@ -2673,10 +3885,23 @@ public class BrowserSession {
         return "已切换标签页: "+targetId+"  "+url;
     }
 
+    /** 已经在目标页签的上下文里：把域启用、地址问清楚（switchTabTouchGlobalCurrent=false 的那一条路） */
+    private String switchedTo(String targetId, Tab tab) throws IOException {
+        enableDomains();
+        String url;
+        if (flatten) {
+            String probed = probePageUrl();   // 问不到是空串：这时别拿别的页签的地址当它的
+            url = probed.isEmpty() ? tab.url : probed;
+            if (!probed.isEmpty()) tab.url = probed;
+        } else { url = curUrl(); if (!url.isEmpty()) tab.url = url; }   // 直连路径在 lookupTab 里已经切过去并记下了地址
+        if (policy.restricted() && !url.isEmpty()) checkSitePolicy(url);
+        return "已切换标签页: " + targetId + "  " + url;
+    }
+
     /** 当前页签的地址（查不到时退回上次 open 的地址） */
     private String pageInfoUrl() {
         String url = probePageUrl();
-        return url.isEmpty() ? currentUrl : url;
+        return url.isEmpty() ? curUrl() : url;
     }
 
     /** 问一下当前页签的地址；问不到是空串 */
@@ -2685,21 +3910,27 @@ public class BrowserSession {
             JsonObject params = new JsonObject();
             params.addProperty("expression", "location.href");
             params.addProperty("returnByValue", true);
-            String url = value(client.command(current.sessionId, "Runtime.evaluate", params).getAsJsonObject("result"), "value");
+            String url = value(client.command(cur().sessionId, "Runtime.evaluate", params).getAsJsonObject("result"), "value");
             return url;
         } catch (RuntimeException | IOException ignored) { return ""; }
     }
 
-    public synchronized String closeTab(String targetId) throws IOException { return closeTab(targetId, null); }
+    public String closeTab(String targetId) throws IOException { return locked(() -> closeTabLocked(targetId)); }
+    private String closeTabLocked(String targetId) throws IOException { return closeTab(targetId, null); }
 
     /** 同上；{@code latchTab} 的意思见 {@link #createTab(String, String)} */
-    public synchronized String closeTab(String targetId, String latchTab) throws IOException {
+    public String closeTab(String targetId, String latchTab) throws IOException { return locked(() -> closeTabLocked(targetId, latchTab)); }
+    private String closeTabLocked(String targetId, String latchTab) throws IOException {
         assertAutomaticAllowedOn(latchTab);
+        refuseForeignLease(callerOwner(latchTab), targetId);   // browser.tabLeaseEnforced：别的对话的专属页签不关
         ensureConnected();JsonObject p=new JsonObject();p.addProperty("targetId",targetId);browserCommand("Target.closeTarget",p);
-        Tab closed = tabs.remove(targetId); tabsById.remove(targetId);
-        if (closed != null) tabBySession.remove(closed.sessionId);
-        if (ownedTargetId.equals(targetId)) ownedTargetId = "";
-        if (closed != null && closed == current) { current = null; agentActions.advanceEpoch("关闭页签"); }
+        synchronized (structureLock) {
+            Tab closed = tabs.remove(targetId); tabsById.remove(targetId);
+            if (closed != null) { closed.detached = true; tabBySession.remove(closed.sessionId); }   // 不等 Chrome 的分离事件：关了就是关了
+            if (ownedTargetId.equals(targetId)) ownedTargetId = "";
+            if (closed != null && closed == current) { current = null; agentActions.advanceEpoch("关闭页签"); }
+        }
+        leases.releaseTarget(targetId);   // 页签关了，它的租约作废
         // 这个页签的暂停 / 不确定还挂着就留着（同一个页签再打开，仍然要人工确认过才能继续）；空闲的删掉
         BrowserReliability state = reliabilityByTab.get(targetId);
         if (state != null && state.idle()) reliabilityByTab.remove(targetId);
@@ -2720,7 +3951,7 @@ public class BrowserSession {
 
     private List<JsonObject> eventData(String prefix) {
         List<JsonObject> out = new java.util.ArrayList<JsonObject>();
-        for (JsonObject e : client.events(prefix)) out.add(e.has("params") ? e.getAsJsonObject("params") : e);
+        for (JsonObject e : client.events(tabSession(), prefix)) out.add(e.has("params") ? e.getAsJsonObject("params") : e);
         return out;
     }
 
@@ -2851,22 +4082,25 @@ public class BrowserSession {
      * <p>子 frame 的内容不在主框架的 AX 树里（主树里只有一个 Iframe 节点），要逐帧取：进程内 frame 用 frameId
      * 在页签会话上取，跨进程 iframe 在它自己的会话上取。引用全页连续编号，子 frame 带 f 前缀（f1:e12）。</p>
      */
-    public synchronized JsonObject accessibilityFind(String query, int maxResults) throws IOException {
-        if (current == null || current.accessibilitySnapshot == null)
+    public JsonObject accessibilityFind(String query, int maxResults) throws IOException { return locked(() -> accessibilityFindLocked(query, maxResults)); }
+    private JsonObject accessibilityFindLocked(String query, int maxResults) throws IOException {
+        if (cur() == null || cur().accessibilitySnapshot == null)
             throw new IOException("先执行 ax_snapshot，再在当前快照里查找；未执行");
         if (query == null || query.trim().isEmpty()) throw new IOException("ax_find 需要 value（要找的文字）");
-        return current.accessibilitySnapshot.find(query, maxResults);
+        return cur().accessibilitySnapshot.find(query, maxResults);
     }
 
-    public synchronized JsonObject accessibilitySubtree(String ref) throws IOException {
-        if (current == null || current.accessibilitySnapshot == null)
+    public JsonObject accessibilitySubtree(String ref) throws IOException { return locked(() -> accessibilitySubtreeLocked(ref)); }
+    private JsonObject accessibilitySubtreeLocked(String ref) throws IOException {
+        if (cur() == null || cur().accessibilitySnapshot == null)
             throw new IOException("先执行 ax_snapshot，再读取局部子树；未执行");
-        JsonObject out = current.accessibilitySnapshot.subtree(ref);
+        JsonObject out = cur().accessibilitySnapshot.subtree(ref);
         if (out == null) throw new IOException("ref 不在当前快照里；请重新 ax_snapshot");
         return out;
     }
 
-    public synchronized JsonObject visiblePageText(int maxChars) throws IOException {
+    public JsonObject visiblePageText(int maxChars) throws IOException { return locked(() -> visiblePageTextLocked(maxChars)); }
+    private JsonObject visiblePageTextLocked(int maxChars) throws IOException {
         int limit = Math.max(1000, Math.min(maxChars, 50000));
         String expression = "(function(){" + BrowserDom.DEEP_JS
                 + "var d=document,root=deepQuery(d,'main')||deepQuery(d,'article')||deepQuery(d,'[role=main]')||d.body;"
@@ -2876,20 +4110,22 @@ public class BrowserSession {
         return BrowserReliability.object(inspect(expression));
     }
 
-    public synchronized JsonObject accessibilitySnapshot() throws IOException { return accessibilitySnapshot(false); }
+    public JsonObject accessibilitySnapshot() throws IOException { return locked(() -> accessibilitySnapshotLocked()); }
+    private JsonObject accessibilitySnapshotLocked() throws IOException { return accessibilitySnapshot(false); }
 
     /**
      * diff=true（2026-12-20 对标优化）：引用沿用这个页签上一份快照的，输出只给相对它的增量。
      * 没有上一份、页面跳转过、frame 结构变了，就还是给全量并说明原因（diffUnavailable）——节点都对不上，增量没有意义。
      */
-    public synchronized JsonObject accessibilitySnapshot(boolean diff) throws IOException {
+    public JsonObject accessibilitySnapshot(boolean diff) throws IOException { return locked(() -> accessibilitySnapshotLocked(diff)); }
+    private JsonObject accessibilitySnapshotLocked(boolean diff) throws IOException {
         // 页面停在弹窗上：先说弹窗（它正是不确定闩锁留着的原因），别只报一句「结果不确定」
         JsonObject stuck = pendingDialog();
         if (stuck != null) throw new DialogPending(stuck);
         assertAutomaticAllowed();
         ensureConnected();
         enableDomains();
-        Tab tab = current;
+        Tab tab = cur();
         cmd("Accessibility.enable", new JsonObject());
         cmd("DOM.enable", new JsonObject());
         FrameList frames = collectFrames(tab);
@@ -2992,8 +4228,8 @@ public class BrowserSession {
     /** 纯内存只读：只碰 volatile 字段和并发表，不同步、不连接、不启动、不探测（权限解释 / 界面线程也可安全调用） */
     public EnterContext enterContext(String targetId) {
         Tab tab;
-        if (targetId == null || targetId.isEmpty()) tab = current;
-        else if (current != null && targetId.equals(current.targetId)) tab = current;
+        if (targetId == null || targetId.isEmpty()) tab = cur();
+        else if (cur() != null && targetId.equals(cur().targetId)) tab = cur();
         else tab = tabsById.get(targetId);
         if (tab == null || tab.detached) return EnterContext.missing();
         AccessibilitySnapshot snap = tab.accessibilitySnapshot;
@@ -3003,8 +4239,9 @@ public class BrowserSession {
     }
 
     /** 可能移动焦点的动作做完后调用：这份快照上的焦点不再可信，无 ref 的回车退化为需要确认。 */
-    synchronized void markFocusStale() {
-        if (current != null) current.focusStale = true;
+    void markFocusStale() { locked(() -> { markFocusStaleLocked(); return null; }); }
+    private void markFocusStaleLocked() {
+        if (cur() != null) cur().focusStale = true;
     }
 
     /** 把主文档里能滚的地方（文档自己 + 会滚的容器）还剩多少标到快照上；探不到就不标，不影响快照 */
@@ -3187,7 +4424,8 @@ public class BrowserSession {
      * click/hover 走 CDP 鼠标事件、type 走 Input.insertText（isTrusted=true，老系统的 isTrusted 校验能过）；
      * 拿不到可见盒模型时才退回脚本 click()。目标在哪个 frame 就在哪条会话上解析。
      */
-    public synchronized JsonObject accessibilityAction(String action, JsonObject args) throws IOException {
+    public JsonObject accessibilityAction(String action, JsonObject args) throws IOException { return locked(() -> accessibilityActionLocked(action, args)); }
+    private JsonObject accessibilityActionLocked(String action, JsonObject args) throws IOException {
         if (FORM_ACTIONS.contains(action)) return accessibilityFormAction(action, args);   // 富表单动作（BR5）：自己的流程，前置检查相同
         boolean sideEffect = Arrays.asList("click", "type", "select", "upload").contains(action);
         // type 的 mode / submit（2026-12-20 对标优化）：写法不对就在动任何东西之前拒绝
@@ -3246,12 +4484,16 @@ public class BrowserSession {
             JsonObject state = callOn(objectGroup, frameSession, objectId, precheckFunction(), action, value);
             if (!"true".equals(value(state, "executed"))) {
                 definiteNoExecution = true;
+                // scopedPageVersion：页面级核对不再因为「同一个 frame 里别处变了」拦下，节点被换过的情况走到这里才认出来——
+                // 按绑定的是过期观察处理（没发出、可以受控重观察），和 2.4.40 在页面级核对上拦下是同一个结论
+                if (cfg().scopedPageVersion && "not_connected".equals(value(state, "reason")))
+                    throw new StaleObservation("stale_page: 引用指向的节点已经不在页面上了，请重新执行 ax_snapshot；未执行");
                 throw new IOException("AX 动作明确未执行: " + value(state, "reason"));
             }
             String recorded = snapshot.frameVersion(target.frameId);
             String currentVersion = value(state, "docVersion");
-            if (!recorded.isEmpty() && !currentVersion.isEmpty() && !recorded.equals(currentVersion))
-                throw new StaleObservation("stale_page: AX 快照生成后该 frame 的内容已变化，请重新执行 ax_snapshot；未执行");
+            if (!recorded.isEmpty() && !currentVersion.isEmpty() && !sameFrameTarget(recorded, currentVersion, frameSession, target, snapshot))
+                throw new StaleObservation("stale_page: AX 快照生成后目标所在的 frame 变了（换了文档，或目标节点自己变了），请重新执行 ax_snapshot；未执行");
             plan = planRef(tab, snapshot, target, objectGroup, frameSession, objectId, action, value, appending);
             if (sideEffect) {
                 reliability().beginUncertain("ax_" + action + ":" + target.ref);
@@ -3300,7 +4542,7 @@ public class BrowserSession {
             if (dialogs.size() > 0) receipt.add("dialogsHandled", dialogs);   // 策略是 accept / dismiss 时这次动作里替用户处理掉的弹窗
             if (popupWatch != null) notePopups(tab, popupWatch, receipt, plan != null && plan.nativeInput);   // 开没开新窗口、有没有 window.open 被拦
             reliability().addReceipt(receipt);
-            cursorAction.result(true, false, CURSOR_VERIFIED);
+            cursorAction.get().result(true, false, CURSOR_VERIFIED);
             return receipt;
         } catch (CdpClient.DialogInterrupted opened) {
             if (!uncertainStarted) {
@@ -3396,6 +4638,88 @@ public class BrowserSession {
         JsonObject beforePage;
     }
 
+    /**
+     * 快照时和现在是不是同一个页面（browser.scopedPageVersion）：开着时页面别处的无关变化——时钟、角标轮询、鼠标悬停改的 class——
+     * 不算过期，只看有没有换过文档（文档 id + 地址）；关着时和 2.4.40 一样整串 pageVersion 相等才算
+     */
+    private boolean samePageSinceSnapshot(String snapshotVersion, String now) {
+        return cfg().scopedPageVersion ? BrowserReliability.documentEpoch(snapshotVersion).equals(BrowserReliability.documentEpoch(now))
+                : snapshotVersion.equals(now);
+    }
+
+    /**
+     * 目标所在的 frame 从快照到现在变没变（写前预检，动作还没发出）。browser.scopedPageVersion=false：整串相等。
+     * 开着：frame 没换过文档（文档 id + 地址）、目标节点自己也没变（角色 + 名字，按 CDP 的无障碍节点比，和快照同一个来源）、
+     * 同角色同名的在它所在的 frame 里仍然只有一个，才算没变；同一个 frame 里别处的变化（时钟、角标、日志多了一行）不再让它误报过期。
+     * 节点信息读不出来时退回整串相等——读不出按不合格算
+     */
+    private boolean sameFrameTarget(String recorded, String current, String frameSession, AccessibilitySnapshot.Ref target,
+                                    AccessibilitySnapshot snapshot) throws IOException {
+        if (recorded.equals(current)) return true;
+        if (!cfg().scopedPageVersion) return false;
+        if (!BrowserReliability.documentEpoch(recorded).equals(BrowserReliability.documentEpoch(current))) return false;
+        return targetUnchanged(frameSession, target, snapshot);
+    }
+
+    /**
+     * 目标还是不是快照里那一个、在它所在的 frame 里是不是还唯一——按 CDP 的无障碍节点比（和快照同一个来源）：
+     * 目标节点还在、角色和名字没变，而且 frame 里同角色同名的语义节点仍然只有它一个。页面别处变了不算；
+     * 同名的控件多出来一个（模型当初认的就是「角色 + 名字」），旧引用就不能再用了。读不出来回 false
+     */
+    private boolean targetUnchanged(String frameSession, AccessibilitySnapshot.Ref target, AccessibilitySnapshot snapshot) throws IOException {
+        if (target == null || target.backendNodeId <= 0) return false;
+        try {
+            JsonObject p = new JsonObject();
+            p.addProperty("depth", -1);
+            p.addProperty("fetchRelatives", false);
+            List<AccessibilitySnapshot.Frame> frames = snapshot.frames();
+            AccessibilitySnapshot.Frame frame = snapshot.frame(target.frameId);
+            boolean main = frames.isEmpty() || target.frameId.equals(frames.get(0).frameId);
+            if (!main && frame != null && frame.sessionId == null) p.addProperty("frameId", target.frameId);   // 进程内的子 frame：要指明是哪个
+            JsonObject tree = cmdInFrame(frameSession, "Accessibility.getFullAXTree", p);
+            if (!tree.has("nodes") || !tree.get("nodes").isJsonArray()) return false;
+            boolean found = false;
+            int same = 0;
+            for (JsonElement raw : tree.getAsJsonArray("nodes")) {
+                if (raw == null || !raw.isJsonObject()) continue;
+                JsonObject node = raw.getAsJsonObject();
+                if (BrowserReliability.bool(node, "ignored") || axFlag(node, "hidden") || axFlag(node, "invisible")) continue;
+                if (!sameAxText(axValue(node, "role"), target.role, Integer.MAX_VALUE) || !sameAxText(axValue(node, "name"), target.name, 180)) continue;
+                int backend = integer(node, "backendDOMNodeId", 0);
+                if (target.interactive && backend <= 0) continue;
+                same++;
+                if (backend == target.backendNodeId) found = true;
+            }
+            return found && same == 1;
+        } catch (IOException | RuntimeException unreadable) { return false; }
+    }
+
+    /** 无障碍节点上某个属性的值（role / name 这种 {value: …} 的） */
+    private static String axValue(JsonObject node, String key) {
+        return node != null && node.has(key) && node.get(key).isJsonObject() ? value(node.getAsJsonObject(key), "value") : "";
+    }
+
+    /** 无障碍节点的布尔属性（hidden / invisible 这种放在 properties 数组里的） */
+    private static boolean axFlag(JsonObject node, String name) {
+        if (!node.has("properties") || !node.get("properties").isJsonArray()) return false;
+        for (JsonElement raw : node.getAsJsonArray("properties")) {
+            if (raw == null || !raw.isJsonObject()) continue;
+            JsonObject property = raw.getAsJsonObject();
+            if (!name.equals(value(property, "name")) || !property.has("value") || !property.get("value").isJsonObject()) continue;
+            JsonElement flag = property.getAsJsonObject("value").get("value");
+            if (flag != null && flag.isJsonPrimitive()) return flag.getAsBoolean();
+        }
+        return false;
+    }
+
+    /** 无障碍节点上的文字比不比得上：空白归一；名字在快照里截到 180 字（更长的带省略号），所以只比前 180 个字 */
+    private static boolean sameAxText(String now, String recorded, int limit) {
+        String a = now == null ? "" : now.replaceAll("\\s+", " ").trim(), b = recorded == null ? "" : recorded.replaceAll("\\s+", " ").trim();
+        int n = Math.min(limit, Math.min(a.length(), b.length()));
+        if (n == 0) return a.isEmpty() && b.isEmpty();
+        return a.substring(0, n).equals(b.substring(0, n));
+    }
+
     /** 任何一步不过都抛 IOException——动作还没发出去，就是明确未执行。有副作用的动作必须带快照版本 */
     private AxContext axContext(JsonObject args, boolean sideEffect) throws IOException {
         JsonObject stuck = pendingDialog();
@@ -3403,7 +4727,7 @@ public class BrowserSession {
         assertAutomaticAllowed();
         ensureConnected();
         enableDomains();
-        Tab tab = current;
+        Tab tab = cur();
         AccessibilitySnapshot snapshot = tab.accessibilitySnapshot;
         AccessibilitySnapshot.Ref target = snapshot == null ? null : snapshot.resolve(text(args, "ref"));
         if (snapshot == null || target == null)
@@ -3416,11 +4740,10 @@ public class BrowserSession {
             throw new StaleObservation("stale_ax_snapshot: 页面快照已改变，请重新执行 ax_snapshot；未执行");
         JsonObject beforePage = reliability().probe("", "", false);
         if (BrowserReliability.bool(beforePage, "authRequired")) {
-            reliability().pause("检测到可见登录/验证码控件，需要人工接管");
+            reliability().pause("检测到可见登录/验证码控件，需要人工接管", null, BrowserReliability.PAUSE_LOGIN);
             throw new NotDispatched(reliability().state().toString());
         }
-        if (!snapshot.pageVersion().isEmpty()
-                && !snapshot.pageVersion().equals(text(beforePage, "pageVersion")))
+        if (!snapshot.pageVersion().isEmpty() && !samePageSinceSnapshot(snapshot.pageVersion(), text(beforePage, "pageVersion")))
             throw new StaleObservation("stale_page: AX 快照生成后页面已变化，请重新执行 ax_snapshot；未执行");
         AxContext c = new AxContext();
         c.tab = tab; c.snapshot = snapshot; c.target = target; c.beforePage = beforePage;
@@ -3447,7 +4770,7 @@ public class BrowserSession {
 
     /** 引用路径点击之前：同上，在 ref 对应的节点上跑。ref 不对 / 快照没了回 null（交给后面的动作报它自己的错） */
     JsonObject dangerProbeRef(String ref) throws IOException {
-        Tab tab = current;
+        Tab tab = cur();
         AccessibilitySnapshot snapshot = tab == null ? null : tab.accessibilitySnapshot;
         AccessibilitySnapshot.Ref target = snapshot == null ? null : snapshot.resolve(ref);
         if (target == null) return null;
@@ -3513,8 +4836,8 @@ public class BrowserSession {
             JsonObject state = callOn(objectGroup, frameSession, objectId, precheckFunction(), action, "");
             if (!"true".equals(value(state, "executed"))) throw new NotExecuted(value(state, "reason"));
             String recorded = c.snapshot.frameVersion(c.target.frameId), currentVersion = value(state, "docVersion");
-            if (!recorded.isEmpty() && !currentVersion.isEmpty() && !recorded.equals(currentVersion))
-                throw new StaleObservation("stale_page: AX 快照生成后该 frame 的内容已变化，请重新执行 ax_snapshot；未执行");
+            if (!recorded.isEmpty() && !currentVersion.isEmpty() && !sameFrameTarget(recorded, currentVersion, frameSession, c.target, c.snapshot))
+                throw new StaleObservation("stale_page: AX 快照生成后目标所在的 frame 变了（换了文档，或目标节点自己变了），请重新执行 ax_snapshot；未执行");
 
             String value = text(args, "value");
             int index = integer(args, "index", 0);
@@ -3606,7 +4929,7 @@ public class BrowserSession {
             JsonArray dialogs = dialogsSince(dialogMark);
             if (dialogs.size() > 0) receipt.add("dialogsHandled", dialogs);   // 策略是 accept / dismiss 时这次动作里替用户处理掉的弹窗
             reliability().addReceipt(receipt);
-            cursorAction.result(true, false, CURSOR_VERIFIED);
+            cursorAction.get().result(true, false, CURSOR_VERIFIED);
             return receipt;
         } catch (CdpClient.DialogInterrupted opened) {
             if (!uncertainStarted) { cursorFail(CURSOR_BLOCKED_BY_DIALOG); throw new DialogPending(opened.dialog); }   // 还没发出动作就被弹窗挡住：明确未执行
@@ -3627,7 +4950,7 @@ public class BrowserSession {
             return waitingForDialog(pendingDialog.dialog, kind);
         } catch (FormFailure definite) {   // 含写前预检拒绝（NotDispatched）：结果是明确的，不留不确定闩锁
             if (uncertainStarted) reliability().finishUncertain();
-            cursorAction.result(false, true, "未达成");   // 含写前预检拒绝；原因里可能带着页面上的文字，不往外带
+            cursorAction.get().result(false, true, "未达成");   // 含写前预检拒绝；原因里可能带着页面上的文字，不往外带
             throw definite;
         } catch (IOException e) {
             if (uncertainStarted) {
@@ -3683,6 +5006,7 @@ public class BrowserSession {
         long end = BrowserReliability.deadline(wait);
         List<BrowserForm.Option> options;
         do {
+            checkWait(true);   // 展开那一下可能已经点出去了
             options = BrowserForm.options(form(objectGroup, frameSession, objectId, "options", "", nonce));
             if (!options.isEmpty()) break;
             ArtifactVerifier.pause(50);
@@ -3730,7 +5054,7 @@ public class BrowserSession {
         JsonObject insert = new JsonObject();
         insert.addProperty("text", "");
         cmdInFrame(null, "Input.insertText", insert);
-        cursorAction.status(BrowserAgentActionEvent.PHASE_TYPING, "清空");
+        cursorAction.get().status(BrowserAgentActionEvent.PHASE_TYPING, "清空");
         JsonObject after = callOn(objectGroup, frameSession, objectId, clearFinishFunction());
         if (!"true".equals(value(after, "executed")))
             throw new FormFailure("清空之后值还是「" + value(after, "value") + "」（页面可能不让清空）；只试了一次，没有重试");
@@ -3746,7 +5070,7 @@ public class BrowserSession {
         if (tab == null) throw new IOException("浏览器未连接,请先执行 Browser 工具");
         cmdInFrame(tab.sessionId, "Input.dispatchKeyEvent", press.down);
         cmdInFrame(tab.sessionId, "Input.dispatchKeyEvent", press.up);
-        cursorAction.status(BrowserAgentActionEvent.PHASE_TYPING, "按键");
+        cursorAction.get().status(BrowserAgentActionEvent.PHASE_TYPING, "按键");
     }
 
     /**
@@ -3757,12 +5081,12 @@ public class BrowserSession {
         BrowserKeys.Press enter = BrowserKeys.parse("Enter", "");
         cmdInFrame(sessionId, "Input.dispatchKeyEvent", enter.down);
         cmdInFrame(sessionId, "Input.dispatchKeyEvent", enter.up);
-        cursorAction.status(BrowserAgentActionEvent.PHASE_TYPING, "按回车");
+        cursorAction.get().status(BrowserAgentActionEvent.PHASE_TYPING, "按回车");
     }
 
     /** 会话当前页签上按回车（按选择器的 type 路径用） */
     void pressEnterOnCurrentTab() throws IOException {
-        Tab tab = current;
+        Tab tab = cur();
         if (tab == null) throw new IOException("浏览器未连接,请先执行 Browser 工具");
         pressEnterOn(tab.sessionId);
     }
@@ -3781,21 +5105,21 @@ public class BrowserSession {
 
     /** 在页签会话上按 CSS 像素坐标发一次原生点击（目标在主文档里；子 frame 的坐标要换算，选择器路径不发原生点击） */
     void clickAt(double x, double y) throws IOException {
-        Tab tab = current;
+        Tab tab = cur();
         if (tab == null) throw new IOException("浏览器未连接,请先执行 Browser 工具");
         dispatchMouse(tab.sessionId, x, y, true);
     }
 
     /** 按键发给当前聚焦的元素（不带 selector / ref 的 press_key） */
-    void dispatchKey(BrowserKeys.Press press) throws IOException { dispatchKey(current, press); }
+    void dispatchKey(BrowserKeys.Press press) throws IOException { dispatchKey(cur(), press); }
 
     /** 在页签会话上插一段文字（Input.insertText，isTrusted 的 input 事件） */
     void insertText(String text) throws IOException {
-        if (current == null) throw new IOException("浏览器未连接,请先执行 Browser 工具");
+        if (cur() == null) throw new IOException("浏览器未连接,请先执行 Browser 工具");
         JsonObject insert = new JsonObject();
         insert.addProperty("text", text);
         cmdInFrame(null, "Input.insertText", insert);
-        cursorAction.status(BrowserAgentActionEvent.PHASE_TYPING, "输入");
+        cursorAction.get().status(BrowserAgentActionEvent.PHASE_TYPING, "输入");
     }
 
     /** ref 路径的动作被弹窗打断时记下的那一份（两个 catch 共用） */
@@ -3813,6 +5137,7 @@ public class BrowserSession {
         long end = BrowserReliability.deadline(timeoutMs);
         JsonObject after = null;
         do {
+            checkWait(true);   // 点击已经发出去了
             after = receiptProbe(args, receiptSelector, false);
             if (BrowserReliability.bool(after, "authRequired"))
                 throw new IOException("动作后登录失效/验证码");
@@ -3982,6 +5307,7 @@ public class BrowserSession {
         }
         long deadline = System.currentTimeMillis() + ROUTING_TIMEOUT_MS;
         while (true) {
+            checkWait(false);   // 还在探路，点击没有发出
             mouseMove(tab.sessionId, x, y);
             if ("true".equals(value(callOn(objectGroup, frameSession, objectId, MOUSE_PROBE), "hit"))) return;
             if (System.currentTimeMillis() >= deadline)
@@ -4017,7 +5343,7 @@ public class BrowserSession {
             JsonObject insert = new JsonObject();
             insert.addProperty("text", value);
             cmdInFrame(tab.sessionId, "Input.insertText", insert);
-            cursorAction.status(BrowserAgentActionEvent.PHASE_TYPING, "输入");
+            cursorAction.get().status(BrowserAgentActionEvent.PHASE_TYPING, "输入");
             info = callOn(objectGroup, plan.frameSession, plan.objectId, typeFinishFunction(), append ? plan.before + value : value, plan.before);
             info.addProperty("input", "native");
             return info;
@@ -4032,27 +5358,27 @@ public class BrowserSession {
         }
         info = callOn(objectGroup, plan.frameSession, plan.objectId, accessibilityFunction(), action, value, append ? "append" : "replace");
         info.addProperty("input", "js");
-        if ("type".equals(action)) cursorAction.status(BrowserAgentActionEvent.PHASE_TYPING, "输入");
-        else if ("scroll_into_view".equals(action)) cursorAction.scroll(0, 0, BrowserAgentActionEvent.NONE, 0, 0);   // 滚动是脚本做的，没有滚轮点
+        if ("type".equals(action)) cursorAction.get().status(BrowserAgentActionEvent.PHASE_TYPING, "输入");
+        else if ("scroll_into_view".equals(action)) cursorAction.get().scroll(0, 0, BrowserAgentActionEvent.NONE, 0, 0);   // 滚动是脚本做的，没有滚轮点
         return info;
     }
 
     /** CDP 鼠标事件一律发在页签会话上：浏览器按坐标把事件路由到进程内或跨进程的 frame */
     private void dispatchMouse(String sessionId, double x, double y, boolean click) throws IOException {
         noteCursorCss(x, y);
-        cursorAction.aim(x, y, BrowserAgentActionEvent.PLAN_POINT);
+        cursorAction.get().aim(x, y, BrowserAgentActionEvent.PLAN_POINT);
         mouseMove(sessionId, x, y);
         if (!click) return;
         JsonObject press = new JsonObject();
         press.addProperty("type", "mousePressed"); press.addProperty("x", x); press.addProperty("y", y);
         press.addProperty("button", "left"); press.addProperty("clickCount", 1);
         cmdInFrame(sessionId, "Input.dispatchMouseEvent", press);
-        cursorAction.press(x, y);
+        cursorAction.get().press(x, y);
         JsonObject release = new JsonObject();
         release.addProperty("type", "mouseReleased"); release.addProperty("x", x); release.addProperty("y", y);
         release.addProperty("button", "left"); release.addProperty("clickCount", 1);
         cmdInFrame(sessionId, "Input.dispatchMouseEvent", release);
-        cursorAction.release(x, y);
+        cursorAction.get().release(x, y);
     }
 
     private void mouseMove(String sessionId, double x, double y) throws IOException {
@@ -4241,11 +5567,13 @@ public class BrowserSession {
                 + "return {executed:false,reason:'unsupported_action'};}";
     }
 
-    public synchronized long diagnosticCursor() throws IOException { ensureConnected(); enableDomains(); return client.eventCursor(); }
+    public long diagnosticCursor() throws IOException { return locked(() -> diagnosticCursorLocked()); }
+    private long diagnosticCursorLocked() throws IOException { ensureConnected(); enableDomains(); return client.eventCursor(); }
 
-    public synchronized JsonObject diagnosticsSince(long cursor) {
+    public JsonObject diagnosticsSince(long cursor) { return locked(() -> diagnosticsSinceLocked(cursor)); }
+    private JsonObject diagnosticsSinceLocked(long cursor) {
         JsonObject out = new JsonObject(); JsonArray console = new JsonArray(), failed = new JsonArray(), responses = new JsonArray();
-        for (JsonObject event : client.eventsSince("", cursor)) {
+        for (JsonObject event : client.eventsSince(tabSession(), "", cursor)) {
             String method = value(event,"method"); JsonObject p = event.has("params") ? event.getAsJsonObject("params") : event;
             if ("Runtime.consoleAPICalled".equals(method) && "error".equals(value(p,"type"))) console.add(p.deepCopy());
             if ("Runtime.exceptionThrown".equals(method)) console.add(p.deepCopy());
@@ -4262,20 +5590,24 @@ public class BrowserSession {
         out.addProperty("scope", "observed_events_only_not_future_errors"); return out;
     }
 
-    public synchronized JsonObject visibleElement(String selector, String frame, int timeoutMs) throws IOException {
+    public JsonObject visibleElement(String selector, String frame, int timeoutMs) throws IOException { return locked(() -> visibleElementLocked(selector, frame, timeoutMs)); }
+    private JsonObject visibleElementLocked(String selector, String frame, int timeoutMs) throws IOException {
         return reliability().waitFor(selector, frame == null ? "" : frame, false, timeoutMs);
     }
 
     /** 固定语义交互入口；供验证工具复用，仍执行版本/登录/回执闩锁。 */
-    public synchronized JsonObject verifiedClick(JsonObject args) throws IOException {
+    public JsonObject verifiedClick(JsonObject args) throws IOException { return locked(() -> verifiedClickLocked(args)); }
+    private JsonObject verifiedClickLocked(JsonObject args) throws IOException {
         return reliability().act("click",args);
     }
 
-    public synchronized JsonObject pageSnapshot(String selector, String frame) throws IOException {
+    public JsonObject pageSnapshot(String selector, String frame) throws IOException { return locked(() -> pageSnapshotLocked(selector, frame)); }
+    private JsonObject pageSnapshotLocked(String selector, String frame) throws IOException {
         return reliability().probe(selector,frame==null?"":frame,false);
     }
 
-    public synchronized JsonObject downloadStatus(String guid, Path file, int timeoutMs, java.util.function.Predicate<Path> allowed) throws Exception {
+    public JsonObject downloadStatus(String guid, Path file, int timeoutMs, java.util.function.Predicate<Path> allowed) throws Exception { return lockedCall(() -> downloadStatusLocked(guid, file, timeoutMs, allowed)); }
+    private JsonObject downloadStatusLocked(String guid, Path file, int timeoutMs, java.util.function.Predicate<Path> allowed) throws Exception {
         return downloadStatus(guid,file,timeoutMs,allowed,null);
     }
 
@@ -4284,8 +5616,9 @@ public class BrowserSession {
      * 到 completed 就走 {@link #downloadStatus} 的那套核验（文件稳定、大小和浏览器报的对得上、不是配置前就有的旧文件、SHA-256）；
      * canceled 回 failed；等到超时还没有终态（或者根本没看到下载开始）回 unknown——不猜它成没成。
      */
-    public synchronized JsonObject downloadWait(String guid, Path dir, int timeoutMs, java.util.function.Predicate<Path> allowed,
-                                                 com.minion.core.tools.BackgroundWorkLedger ledger) throws Exception {
+    public JsonObject downloadWait(String guid, Path dir, int timeoutMs, java.util.function.Predicate<Path> allowed, com.minion.core.tools.BackgroundWorkLedger ledger) throws Exception { return lockedCall(() -> downloadWaitLocked(guid, dir, timeoutMs, allowed, ledger)); }
+    private JsonObject downloadWaitLocked(String guid, Path dir, int timeoutMs, java.util.function.Predicate<Path> allowed, com.minion.core.tools.BackgroundWorkLedger ledger) throws Exception {
+        synchronized (downloadLock) {
         if (downloadDirectory == null) throw new IOException("请先配置受控下载目录（download_setup）");
         if (!downloadDirectory.equals(dir.toAbsolutePath().normalize()))
             throw new IOException("下载目录和 download_setup 配置的不一样（配置的是 " + downloadDirectory + "）");
@@ -4293,6 +5626,7 @@ public class BrowserSession {
         JsonObject seen;
         String state = "";
         do {
+            checkWait(true);
             seen = latestDownload(guid);
             state = seen.has("progress") ? value(seen.getAsJsonObject("progress"), "state") : "";
             if ("completed".equals(state) || "canceled".equals(state)) {
@@ -4312,6 +5646,7 @@ public class BrowserSession {
                 ? "浏览器报的状态还是 " + (state.isEmpty() ? "（报了开始，还没有进度）" : state)
                 : "还没有看到下载开始（配置下载目录之后浏览器没有报 downloadWillBegin）"));
         return seen;
+        }   // downloadLock
     }
 
     /** 某个下载（guid 为空：最近开始的那个）到现在的开始事件和最新进度；一个都没开始过就是空对象 */
@@ -4344,8 +5679,9 @@ public class BrowserSession {
      * 浏览器报什么就记什么：inProgress 记「等待外部」，completed 记「核验中」，canceled 记「已取消」；
      * guid 这一个的终态留给下面的核验结论，不替它收尾。账本只是登记，不改变核验口径。
      */
-    public synchronized JsonObject downloadStatus(String guid, Path file, int timeoutMs, java.util.function.Predicate<Path> allowed,
-                                                  com.minion.core.tools.BackgroundWorkLedger ledger) throws Exception {
+    public JsonObject downloadStatus(String guid, Path file, int timeoutMs, java.util.function.Predicate<Path> allowed, com.minion.core.tools.BackgroundWorkLedger ledger) throws Exception { return lockedCall(() -> downloadStatusLocked(guid, file, timeoutMs, allowed, ledger)); }
+    private JsonObject downloadStatusLocked(String guid, Path file, int timeoutMs, java.util.function.Predicate<Path> allowed, com.minion.core.tools.BackgroundWorkLedger ledger) throws Exception {
+        synchronized (downloadLock) {
         if (downloadDirectory == null) throw new IOException("请先配置受控下载目录");
         ArtifactVerifier.checkPath(file, allowed);
         if (!PathsGuard.inside(downloadDirectory.toString(), file)) throw new IOException("文件不在本次下载目录内");
@@ -4401,11 +5737,14 @@ public class BrowserSession {
         settleDownload(guid,com.minion.core.tools.BackgroundWorkLedger.COMPLETED,file.toString(),
                 "CDP 报告 completed 且文件稳定（大小 / 修改时间 / SHA-256 见回执）；不含内容校验");
         return out;
+        }   // downloadLock
     }
 
     /** 一件已登记的下载：票据可能为 null（账本不可用），done = 已经记过终态 */
     private static final class TrackedDownload { Object ticket; String state = ""; boolean done; }
     private final java.util.Map<String, TrackedDownload> trackedDownloads = new java.util.HashMap<String, TrackedDownload>();
+    /** 下载相关的会话级状态（目录、游标、已有文件、登记过的下载）的小锁：拿它的顺序永远在页签锁 / 结构锁之后 */
+    private final Object downloadLock = new Object();
     private com.minion.core.tools.BackgroundWorkLedger downloadLedger;
 
     /** 浏览器报过的每个下载：没登记的登记，状态变了的更新；except 这个的终态由核验结论给 */

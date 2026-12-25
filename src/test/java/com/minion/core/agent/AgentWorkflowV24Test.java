@@ -64,6 +64,12 @@ public class AgentWorkflowV24Test {
         } finally {pool.shutdownNow();}
     }
     @Test public void stalledBrowserDoesNotBlockOtherSessionsFileTools() throws Exception {
+        // 这一条说的是「全局锁」口径（browser.lockMode=globalLegacy、或直连模式）：另一个对话不带 targetId 的浏览器调用要等它。
+        // 默认的按页签分条带口径（2026-12-25 浏览器对标优化 P0-2）下不带 targetId 的调用按对话分条带、互不相等，见 ToolExecutionGuardBrowserLockTest；
+        // 这里把口径钉住，同一个 JVM 里前面哪个测试类连过浏览器都不影响
+        com.minion.core.tools.plugin.BrowserConfig legacy = new com.minion.core.tools.plugin.BrowserConfig();
+        legacy.lockMode = "globalLegacy";
+        com.minion.core.tools.browser.BrowserLockPolicy.attached(legacy, false);
         Workspace ws=new Workspace(tmp.getRoot().toString());
         CountDownLatch entered=new CountDownLatch(1),release=new CountDownLatch(1);
         Tool browser=new Tool(){public String name(){return "BrowserAction";}public String description(){return "test";}
@@ -82,7 +88,7 @@ public class AgentWorkflowV24Test {
             ToolResult busy=competingBrowser.get(4,TimeUnit.SECONDS);
             assertFalse(busy.ok);assertTrue(busy.noSideEffect);
             release.countDown();assertTrue(waiting.get(3,TimeUnit.SECONDS).ok);
-        } finally {release.countDown();pool.shutdownNow();}
+        } finally {release.countDown();pool.shutdownNow();com.minion.core.tools.browser.BrowserLockPolicy.attached(null,false);}
     }
     @Test public void readOnlyPolicyFailsClosedForShellPluginsAndKnowledgeWrites() {
         AgentToolPolicy p=new AgentToolPolicy(true,"");

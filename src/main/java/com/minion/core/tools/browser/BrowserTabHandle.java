@@ -11,7 +11,9 @@ import java.util.Locale;
  * 所以两个 Agent 各自 switch_tab 时互不抢页签：谁切的页签归谁，另一个仍停在原来的页签上。
  *
  * <p>没有显式切换过时，第一次调用会绑定当时的默认页签；绑定的页签被关掉后自动解绑，
- * 下一次调用回到默认页签。</p>
+ * 下一次调用回到默认页签。开着专属页签（tools.json 的 browser.tabLeaseAutoCreate）时第一次要改页面的调用拿到的是
+ * 这个对话自己的专属页签（登记在页签租约表里），解绑之后下一次调用也是另建专属页签，不回共用的默认页签
+ * （浏览器对标优化 P0-1，2026-12-25）。</p>
  *
  * <p>运行面板上的步骤标记（内网浏览器方案 BR14）：这个会话的 5 个浏览器工具每次调用都经 {@link #around} 进出——
  * 进来记一步、出去不管成败都结束它。主 Agent 和它派出的 browser 子 Agent 共用同一个句柄，所以两边做过的步骤面板上都看得到。
@@ -37,7 +39,35 @@ public final class BrowserTabHandle {
     public void reset() {
         targetId = "";
         bound = false;
+        provisional = false;
+        provisionalTarget = "";
     }
+
+    // ==================== 归属与临时绑定（浏览器对标优化 P0-1，2026-12-25） ====================
+
+    /** 这个句柄登记给了哪个 minion 会话（BrowserManager.bindTabHandle 写；没有会话号的是空串）：页签租约、用户接管的作用域都按它算 */
+    private volatile String ownerKey = "";
+    /** 现在的绑定只是临时落在共用的默认页签上（这个对话还没动过页面）：第一次要改页面时换成它自己的专属页签 */
+    private volatile boolean provisional;
+    private volatile String provisionalTarget = "";
+
+    /** 这个句柄属于哪个会话；没登记过是空串 */
+    public String ownerKey() { return ownerKey; }
+
+    /** 登记这个句柄属于哪个 minion 会话（BrowserManager 建工具时调） */
+    public void own(String sessionId) { ownerKey = sessionId == null ? "" : sessionId.trim(); }
+
+    /** 现在是不是临时绑在共用的默认页签上 */
+    public boolean provisional() { return provisional; }
+
+    /** 临时绑定时的那个页签 */
+    public String provisionalTarget() { return provisionalTarget; }
+
+    /** 临时绑在共用的默认页签上 */
+    void provisional(String targetId) { provisional = true; provisionalTarget = targetId == null ? "" : targetId; }
+
+    /** 取消临时绑定标记（换到专属页签、或者显式切到别的页签之后） */
+    void provisional(boolean value) { if (!value) { provisional = false; provisionalTarget = ""; } }
 
     // ==================== 步骤标记（内网浏览器方案 BR14） ====================
 
