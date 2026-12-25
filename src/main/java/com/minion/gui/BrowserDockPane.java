@@ -1908,11 +1908,12 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         runOnFx(() -> applyTabRows(tabCache.snapshot()));
     }
 
-    /** 界面线程：下拉框按快照更新。清单没变就不动它（免得把选中的那一项改掉）；变了就选中画面正在看的页签，不在列表里选第一个 */
+    /** 界面线程：下拉框按快照更新。清单不可用/尚未加载成功（reset 后首次加载未完成、IO 瞬时失败）时保留现有清单不闪空；
+     *  有效清单没变就不动它（免得把选中的那一项改掉）；变了就选中画面正在看的页签，不在列表里选第一个 */
     private void applyTabRows(TabSummaryCache.Snapshot snapshot) {
+        if (snapshot == null || !snapshot.available()) return;
         List<TabItem> items = new ArrayList<TabItem>();
-        if (snapshot != null && snapshot.available())
-            for (String[] row : snapshot.rows()) items.add(new TabItem(row[0], row[1], row[2]));
+        for (String[] row : snapshot.rows()) items.add(new TabItem(row[0], row[1], row[2]));
         if (sameItems(tabs.getItems(), items)) return;
         tabs.setItems(FXCollections.observableArrayList(items));
         if (items.isEmpty()) return;
