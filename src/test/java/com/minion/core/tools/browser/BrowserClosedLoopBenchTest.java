@@ -316,6 +316,10 @@ public class BrowserClosedLoopBenchTest {
     @Test public void bNavigationAndStaleObservation() throws Exception {
         ScenarioMetric m = new ScenarioMetric("b_navigation_stale_ref", "严格路径 NOT_SENT 零副作用；reobserve=true 路径唯一重观察后执行一次，无脏写/重复提交");
         BrowserManager manager = chrome.manager();
+        // 这一条的严格路径把「任何 DOM 版本变化」都当过期（奇数轮只给 body 加了个属性）——2.4.40 的口径（browser.scopedPageVersion=false）。
+        // 默认口径（2026-12-25 浏览器对标优化 P0-3）下，页面别处变了、目标没变且仍唯一，不再按过期拦（见 BrowserIframeAndCdpInputTest、
+        // BrowserScopedPageVersionTest）；这里守的是回退分支，所以钉住
+        manager.config().scopedPageVersion = false;
         try {
             BrowserTool browser = new BrowserTool(manager);
             BrowserActionTool tool = new BrowserActionTool(manager, new Workspace(workspaceDir.toString()));
@@ -603,6 +607,8 @@ public class BrowserClosedLoopBenchTest {
     @Test public void fDualTabIsolationAndCrossTabProtection() throws Exception {
         ScenarioMetric m = new ScenarioMetric("f_dual_tab_isolation", "绑定 tab A 的动作落在 A；切到 B 或绑定冲突时 fail-closed NOT_SENT，跨页签误写=0");
         BrowserManager manager = chrome.manager();
+        // 第 1 步的不带句柄 switchTab 不动所有对话共用的当前页签：同一条线程上不带句柄的调用跟着切过去的页签，
+        // 带句柄的仍只落在句柄绑的页签上（2026-12-25 浏览器对标优化 P0-1）
         try {
             BrowserTool browser = new BrowserTool(manager);
             Workspace ws = new Workspace(workspaceDir.toString());

@@ -326,6 +326,31 @@ public class CdpClient extends WebSocketListener {
         return out;
     }
 
+    /**
+     * 只取某一条页签会话上的事件（浏览器对标优化 P0-2，2026-12-25）：会话监视器收窄之后一次调用固定在自己的页签上，
+     * network / console 这些查询不能再跟着连接上「默认会话」走，否则一个对话会读到另一个对话页签上的记录。
+     * sessionId 为 null = 不带会话的那些事件（浏览器级、直连）
+     */
+    public List<JsonObject> events(String sessionId, String methodPrefix) {
+        List<JsonObject> out = new ArrayList<JsonObject>();
+        for (JsonObject e : events)
+            if (e.has("method") && e.get("method").getAsString().startsWith(methodPrefix) && belongsToSession(e, sessionId)) out.add(e);
+        return out;
+    }
+
+    /** 同 {@link #eventsSince}，只取某一条页签会话上的事件 */
+    public List<JsonObject> eventsSince(String sessionId, String prefix, long cursor) {
+        List<JsonObject> out = new ArrayList<JsonObject>();
+        for (JsonObject e : events(sessionId, prefix))
+            if (e.has("__minionSequence") && e.get("__minionSequence").getAsLong() > cursor) out.add(e.deepCopy());
+        return out;
+    }
+
+    private static boolean belongsToSession(JsonObject e, String sessionId) {
+        String sid = e.has("sessionId") && !e.get("sessionId").isJsonNull() ? e.get("sessionId").getAsString() : null;
+        return sessionId == null || sessionId.isEmpty() ? sid == null : sessionId.equals(sid);
+    }
+
     private boolean belongsToDefaultSession(JsonObject e) {
         String sid = e.has("sessionId") && !e.get("sessionId").isJsonNull() ? e.get("sessionId").getAsString() : null;
         return sid == null ? defaultSessionId == null : sid.equals(defaultSessionId);

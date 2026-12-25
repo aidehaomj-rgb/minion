@@ -9,10 +9,22 @@ import java.io.IOException;
 import java.util.*;
 import java.util.regex.Pattern;
 
-/** 会话内闩锁与语义定位；调用方在 BrowserSession monitor 内串行执行整次操作。 */
+/**
+ * 一个页签的闩锁与语义定位。整次操作在调用方拿到的页签临界区里跑
+ * （{@link BrowserSession#locked}：收窄时是这个页签的条带，旧路径是会话监视器）。
+ *
+ * <p>浏览器对标优化（2026-12-25）：等待类循环每一轮开头都问一句 {@link BrowserSession#checkWait}——运行中引导的协作中止、
+ * 用户在面板上点「接管」，正在等的循环立刻退出；选择器动作的「观察过期」按文档代次 + 目标元素指纹判（browser.scopedPageVersion）；
+ * 普通点击的回执超时可以软降级成「已执行、回执未核实」（browser.receiptTimeoutPause=false）。</p>
+ */
 final class BrowserReliability {
     private final BrowserSession session;
     private volatile String pauseReason = "", token = "", uncertain = "";
+    /** 这一次暂停是哪一类（面板的「继续」据此分流）：login = 登录 / 验证码；interrupted = 被弹窗打断的动作没核对；空串 = 按原因文字认 */
+    private volatile String pauseKind = "";
+    static final String PAUSE_LOGIN = "login", PAUSE_INTERRUPTED = "interrupted";
+    /** 上一次「已执行、回执未核实」的点击（软降级留下的）：同一个目标在一点没变的页面上不重放 */
+    private volatile String unverifiedSelector = "", unverifiedPageVersion = "";
     /** 这一次暂停是为了登录时记下的锚点（登录成功后才有的元素，ensure_login 给的）：resume 不带 selector 就用它（内网浏览器方案 BR9） */
     private String loginAnchor = "";
     private final JsonArray receipts = new JsonArray();
@@ -33,11 +45,37 @@ final class BrowserReliability {
     JsonObject pause(String reason) { return pause(reason, null); }
 
     /** 同上；{@code anchor} 不为 null 时记下这次的登录锚点（null = 保留原来记着的） */
-    JsonObject pause(String reason, String anchor) {
+    JsonObject pause(String reason, String anchor) { return pause(reason, anchor, ""); }
+
+    /** 同上；{@code kind} 是这一类暂停（{@link #PAUSE_LOGIN} / {@link #PAUSE_INTERRUPTED}），空串 = 按原因文字认 */
+    JsonObject pause(String reason, String anchor, String kind) {
         pauseReason = reason == null || reason.isEmpty() ? "需要人工完成登录/验证码/结果核对" : reason;
+        pauseKind = kind == null ? "" : kind;
         if (token.isEmpty()) token = UUID.randomUUID().toString();
         if (anchor != null) loginAnchor = anchor;
         JsonObject out = state(); out.addProperty("resumeToken", token); return out;
+    }
+
+    /** 现在的暂停原因；没暂停是空串 */
+    String pauseReasonText() { return pauseReason; }
+
+    /** 结果还没核对的那个动作；没有是空串 */
+    String uncertainAction() { return uncertain; }
+
+    /** 这一次暂停是不是「等登录 / 验证码」：记了类别的按类别，没记的按原因文字认 */
+    boolean loginPause() {
+        if (PAUSE_LOGIN.equals(pauseKind)) return true;
+        return pauseKind.isEmpty() && (pauseReason.contains("登录") || pauseReason.contains("验证码"));
+    }
+
+    /** 只读内存的摘要（不带回执清单、不拿任何锁）：面板状态行、点「接管」时的返回都用它 */
+    JsonObject briefState() {
+        JsonObject out = new JsonObject();
+        out.addProperty("status", pauseReason.isEmpty() && uncertain.isEmpty() ? "ready" : "waiting_user");
+        out.addProperty("reason", pauseReason); out.addProperty("uncertainAction", uncertain);
+        out.addProperty("pauseKind", pauseKind);
+        if (!token.isEmpty()) out.addProperty("resumeToken", token);
+        return out;
     }
 
     /** 这一次暂停记下的登录锚点；没有是空串 */
@@ -45,7 +83,7 @@ final class BrowserReliability {
 
     JsonObject state() {
         JsonObject out = new JsonObject(); out.addProperty("status", pauseReason.isEmpty() && uncertain.isEmpty() ? "ready" : "waiting_user");
-        out.addProperty("reason", pauseReason); out.addProperty("uncertainAction", uncertain);
+        out.addProperty("reason", pauseReason); out.addProperty("uncertainAction", uncertain); out.addProperty("pauseKind", pauseKind);
         out.add("interactionReceipts", receipts.deepCopy());
         if (!token.isEmpty()) out.addProperty("resumeToken", token);
         return out;
@@ -69,7 +107,7 @@ final class BrowserReliability {
         JsonObject receipt = new JsonObject(); receipt.addProperty("kind", "human_reconciliation");
         receipt.addProperty("uncertainAction", uncertain); receipt.addProperty("resolution", text(args, "resolution"));
         receipt.add("page", scene); addReceipt(receipt);
-        pauseReason = ""; uncertain = ""; token = ""; loginAnchor = "";
+        pauseReason = ""; uncertain = ""; token = ""; loginAnchor = ""; pauseKind = ""; unverifiedSelector = "";
         JsonObject out = state(); out.add("page", scene); return out;
     }
 
@@ -97,6 +135,40 @@ final class BrowserReliability {
         return scene;
     }
 
+    /**
+     * 面板「继续」的人工核对（浏览器对标优化 P0-6）：用户亲手点的就算用户确认，不让模型猜 token。
+     * 页面稳、不在登录页、没有可见的登录 / 验证码控件；这次暂停登记过锚点（ensure_login 给的）时锚点要可见。
+     * 不过抛 IOException 说清原因（接管 / 暂停保持不动），过了返回这一页的探测
+     */
+    JsonObject panelVerified() throws IOException {
+        JsonObject scene = stableScene();
+        String onLoginPage = BrowserLogin.loginPageReason(text(scene, "url"));
+        if (onLoginPage != null) throw new IOException("还在登录页上（" + onLoginPage + "）：登录完成后再点「继续」");
+        if (bool(scene, "authRequired")) throw new IOException("页面上还有可见的登录 / 验证码控件：处理完再点「继续」");
+        if (!loginAnchor.isEmpty() && !bool(probe(loginAnchor, "", false), "visible"))
+            throw new IOException("登录锚点「" + loginAnchor + "」还不可见：确认已经登录成功后再点「继续」");
+        return scene;
+    }
+
+    /** 这一页现在的样子，探不到回空对象（只给回执里记一笔用，不拿它下结论） */
+    JsonObject quietScene() {
+        try { return probe("", "", false); }
+        catch (IOException | RuntimeException unavailable) { return new JsonObject(); }
+    }
+
+    /**
+     * 人工核对之后解开这个页签的闩锁，记一条人工回执（kind=human_reconciliation、source=panel；模型下次 status / 动作结果里看得到）。
+     * 只有两个地方调：面板的「继续」（BrowserSession.resumeFromPanel），和模型那条 resume 的规矩走完之后
+     */
+    void clearAfterHuman(String note, JsonObject scene, String resolution) {
+        JsonObject receipt = new JsonObject(); receipt.addProperty("kind", "human_reconciliation"); receipt.addProperty("source", "panel");
+        receipt.addProperty("note", note);
+        if (resolution != null && !resolution.isEmpty()) receipt.addProperty("resolution", resolution);
+        receipt.addProperty("uncertainAction", uncertain); receipt.add("page", scene);
+        addReceipt(receipt);
+        pauseReason = ""; uncertain = ""; token = ""; loginAnchor = ""; pauseKind = ""; unverifiedSelector = "";
+    }
+
     /** 当前页的一次探测；正在跳转时（文档换了之类）有上限地再探，到上限还探不到就报「页面正在跳转」 */
     private JsonObject stableScene() throws IOException {
         JsonObject last = null; String failure = "";
@@ -117,6 +189,20 @@ final class BrowserReliability {
     }
 
     /**
+     * 这次调用要不要按「文档代次 + 目标指纹」判观察过没过期（tools.json 的 browser.scopedPageVersion）：
+     * {@link BrowserSession} 在调用进来时按会话的配置设上、出去时清掉。探针脚本据此决定带选择器的探测要不要把目标指纹接在
+     * pageVersion 后面——页面里和 Java 这边是同一个口径：谁拿探测到的 pageVersion 去页面上比（翻页点击之前那道核对）都对得上
+     */
+    private static final ThreadLocal<Boolean> SCOPED_VERSION = new ThreadLocal<Boolean>();
+
+    static void scopedPageVersion(boolean scoped) {
+        if (scoped) SCOPED_VERSION.set(Boolean.TRUE);
+        else SCOPED_VERSION.remove();
+    }
+
+    static boolean scopedPageVersion() { return Boolean.TRUE.equals(SCOPED_VERSION.get()); }
+
+    /**
      * 到指定的 frame 文档里探测（ref 动作的回执可能在它所在的 iframe 里）。
      * 跨进程 iframe 有自己的会话，直接在它里面求值；进程内 frame 借它的 iframe 元素对象
      * （this.contentDocument 就是 frame 当前的文档，frame 导航后也跟得上），跨域进不去就报错。
@@ -134,16 +220,17 @@ final class BrowserReliability {
         }
         String owner = session.frameOwnerObject(frame.sessionId, frame.frameId);
         JsonObject wrapped = session.callOn("minion-probe", frame.sessionId, owner,
-                "function(sel){" + ownerDocumentScript() + core(null, interactive, "") + "return {info:info};}", selector.isEmpty() ? "" : selector);
+                "function(sel){" + ownerDocumentScript() + core(null, interactive, "", scopedPageVersion()) + "return {info:info};}", selector.isEmpty() ? "" : selector);
         return wrapped.has("info") && wrapped.get("info").isJsonObject() ? wrapped.getAsJsonObject("info") : new JsonObject();
     }
 
     JsonObject waitFor(String selector, String frame, boolean interactive, int timeout) throws IOException {
         long end = deadline(timeout); JsonObject last = null;
         do {
+            session.checkWait(false);   // 还在等目标，动作没有发出
             last = probeAcrossNavigation(selector, frame, interactive);
             if (last != null) {
-                if (bool(last, "authRequired")) { pause("检测到可见登录/验证码控件，需要人工接管"); throw new IOException(state().toString()); }
+                if (bool(last, "authRequired")) { pause("检测到可见登录/验证码控件，需要人工接管", null, PAUSE_LOGIN); throw new IOException(state().toString()); }
                 if (bool(last, interactive ? "interactive" : "visible")) return last;
             }
             ArtifactVerifier.pause(100);
@@ -180,6 +267,7 @@ final class BrowserReliability {
         long start = System.nanoTime(), end = deadline(timeout);
         JsonObject last = null; String failure = "";
         do {
+            session.checkWait(false);   // 等待类动作是只读的：被中止、被接管就停，什么都没发出
             try {
                 last = scene.read(); failure = "";
                 if (until.met(last)) {
@@ -189,7 +277,7 @@ final class BrowserReliability {
                 }
                 // 暂停记在会话当前页签的那一份上：这个 this 可能是连接之前取到的空壳（还没有页签时的那一个）
                 if (stopOnLogin && bool(last, "authRequired")) {
-                    session.reliability().pause("检测到可见登录/验证码控件，需要人工接管");
+                    session.reliability().pause("检测到可见登录/验证码控件，需要人工接管", null, PAUSE_LOGIN);
                     throw new IOException(session.reliability().state().toString());
                 }
             } catch (IOException e) {
@@ -215,7 +303,7 @@ final class BrowserReliability {
     JsonObject waitAction(String action, JsonObject args) throws IOException {
         assertAutomaticAllowed();
         final String selector = text(args, "selector"), frame = text(args, "frameSelector"), value = text(args, "value");
-        final int timeout = Math.max(100, Math.min(integer(args, "timeoutMs", 10000), 60000));
+        final int timeout = Math.max(100, Math.min(integer(args, "timeoutMs", defaultTimeoutMs()), 60000));
         final boolean gone = bool(args, "gone");
         String state = BrowserWait.state(args);
         JsonObject out;
@@ -259,14 +347,16 @@ final class BrowserReliability {
     JsonObject act(String action, JsonObject args) throws IOException {
         assertAutomaticAllowed();
         String selector = text(args, "selector"), frame = text(args, "frameSelector");
-        int timeout = integer(args, "timeoutMs", 10000);
+        int timeout = integer(args, "timeoutMs", defaultTimeoutMs());
+        // 模型没给 timeoutMs：定位用快默认（找不到就快失败、换办法），发出去之后等回执仍给 10 秒——回执来得慢不等于点错了
+        int receiptWaitMs = args.has("timeoutMs") && args.get("timeoutMs").isJsonPrimitive() ? timeout : 10000;
         JsonObject before;
         try { before = waitFor(selector, frame, true, timeout); }
-        catch (IOException notReady) { throw new BrowserSession.NotDispatched(notReady.getMessage()); }   // 目标没等到 / 登录控件拦下：动作还没发出去
+        catch (IOException notReady) { throw new BrowserSession.NotDispatched(notReady.getMessage()); }   // 目标没等到 / 登录控件拦下 / 被中止：动作还没发出去
         // 这一段（到下面「发送前上锁」之前）都是写前预检：拒绝一律带 NotDispatched
         String expected = text(args, "expectedVersion");
         if ("click".equals(action) && expected.isEmpty()) throw new BrowserSession.NotDispatched("click 需要 status/wait 返回的 expectedVersion 和 receiptSelector；未执行");
-        if (!expected.isEmpty() && !expected.equals(text(before, "pageVersion"))) throw new BrowserSession.StaleObservation("stale_page: 页面版本改变，请重新观察；未执行");
+        if (!expected.isEmpty() && !sameObservation(expected, before)) throw new BrowserSession.StaleObservation("stale_page: 页面版本改变，请重新观察；未执行");
         if (BrowserSession.FORM_ACTIONS.contains(action)) return formAction(action, args, before, timeout);
         // type 的 mode / submit（2026-12-20 对标优化）：写法不对在动任何东西之前拒绝；日期 / 时间框只能整段替换
         boolean appending = false, submitting = false;
@@ -292,9 +382,14 @@ final class BrowserReliability {
             if (receiptSelector.isEmpty()) throw new BrowserSession.NotDispatched("click 必须指定动作后 receiptSelector，禁止无回执提交");
             JsonObject prior = probe(receiptSelector, frame, false);
             if (matches(prior, text(args, "receiptText"))) {
+                unverifiedSelector = "";
                 JsonObject out = new JsonObject(); out.addProperty("status", "already_satisfied");
                 out.addProperty("actionExecuted", false); out.add("receipt", prior); return out;
             }
+            // 上一次点击已经执行、回执还没核实，而页面和目标一点没变：同一下不重放（回执出来过、页面变过就不算重放）
+            if (selector.equals(unverifiedSelector) && text(before, "pageVersion").equals(unverifiedPageVersion))
+                throw new BrowserSession.NotDispatched("上一次对 " + selector + " 的点击已经执行、回执还没有核实（executed_receipt_unverified）；"
+                        + "这次没有再点。先观察核对（BrowserAction status / ax_snapshot），不要重放");
         }
         String operation;
         if ("click".equals(action)) operation = "e.click();";
@@ -319,8 +414,13 @@ final class BrowserReliability {
         try {
             JsonObject result = object(session.inspect(script(frame, selector, true,
                     "if(!info.interactive||info.authRequired)throw Error('元素不可交互或登录失效');"
-                    + "if(info.pageVersion!==" + js(text(before,"pageVersion")) + ")throw Error('stale_page');"
+                    + dispatchGuard(before)
                     + operation + "return {executed:true,before:info};")));
+            if (result.has("refused")) {
+                // 页面里的最后一道核对没过、脚本在发动作之前就返回了（browser.scopedPageVersion）：动作没有发出。
+                // 按「绑定的是过期观察」处理——没执行、不挂闩锁、可以受控重观察
+                throw new BrowserSession.StaleObservation(text(result, "refused") + ": 发动作之前文档 / 目标变了（或者目标不再唯一），请重新观察；未执行");
+            }
             if (!bool(result, "executed")) throw new IOException("动作未收到明确执行回执");
             JsonObject finished = null;
             if ("type".equals(action) && !bool(result, "contentEditable"))
@@ -338,7 +438,7 @@ final class BrowserReliability {
             // submit=true：输完按一次回车。回车可能提交表单，所以 BrowserActionTool.isHighRisk 对它和 press_key Enter 一样要确认
             if (submitting) session.pressEnterOnCurrentTab();
             JsonObject after;
-            if ("click".equals(action)) after = waitReceipt(receiptSelector, frame, text(args, "receiptText"), timeout);
+            if ("click".equals(action)) after = waitReceipt(receiptSelector, frame, text(args, "receiptText"), receiptWaitMs);
             else after = probe(selector, frame, false);
             JsonObject receipt = new JsonObject(); receipt.addProperty("status", "passed"); receipt.addProperty("action", action);
             receipt.addProperty("selector", selector);
@@ -354,8 +454,31 @@ final class BrowserReliability {
             if (dialogs.size() > 0) receipt.add("dialogsHandled", dialogs);   // 策略是 accept / dismiss 时这次动作里替用户处理掉的弹窗
             session.markFocusStale();
             session.broadcastActivity(BrowserActivity.fromSelectorProbe(action, before, selector, session.currentTabId()));
-            addReceipt(receipt); uncertain = "";
+            addReceipt(receipt); uncertain = ""; unverifiedSelector = "";
             session.cursor().result(true, false, BrowserSession.CURSOR_VERIFIED);
+            return receipt;
+        } catch (ReceiptTimeout receiptTimeout) {
+            // 回执在限时内没等到。browser.receiptTimeoutPause=false（默认）：普通点击按「已执行、回执未核实」返回，不挂暂停；
+            // 危险点击（命中危险字样 / 选择器、清单写错）和开着旧口径的照旧暂停、等人工核对——不替用户猜
+            BrowserPolicy danger = session.dangerPolicy();
+            boolean soft = !session.cfg().receiptTimeoutPause && "click".equals(action)
+                    && danger.dangerProblem().isEmpty() && danger.dangerousSelectors().isEmpty() && !danger.textMatches(text(before, "text"));
+            if (!soft) {
+                pause("动作后回执等待超时，结果不确定，禁止重试；请人工核对页面/服务端回执: " + receiptTimeout.getMessage());
+                session.cursor().result(false, false, BrowserSession.CURSOR_UNCERTAIN);
+                throw new IOException(state().toString(), receiptTimeout);
+            }
+            uncertain = "";
+            unverifiedSelector = selector; unverifiedPageVersion = text(before, "pageVersion");
+            JsonObject receipt = new JsonObject(); receipt.addProperty("status", "executed_receipt_unverified");
+            receipt.addProperty("action", action); receipt.addProperty("selector", selector); receipt.addProperty("actionExecuted", true);
+            receipt.add("before", before);
+            if (receiptTimeout.last != null) receipt.add("receiptSeen", receiptTimeout.last);
+            receipt.addProperty("observedAt", System.currentTimeMillis());
+            receipt.addProperty("hint", "点击已经发出（页面给了执行回执），但回执没有在限时内出现：先重新观察（BrowserAction status / ax_snapshot）核对结果，不要直接重放");
+            addReceipt(receipt);
+            session.markFocusStale();
+            session.cursor().result(false, false, BrowserSession.CURSOR_UNVERIFIED);
             return receipt;
         } catch (CdpClient.DialogInterrupted opened) {
             // 动作已经发出去了（上面那句 evaluate 里的 e.click()）：页面停在它自己弹出的对话框上。不算「结果不确定」，
@@ -607,6 +730,7 @@ final class BrowserReliability {
     private JsonObject waitReceipt(String receiptSelector, String frame, String receiptText, int timeout) throws IOException {
         long end = deadline(timeout); JsonObject after = null;
         do {
+            session.checkWait(true);   // 点击已经发出去了
             after = probeAcrossNavigation(receiptSelector, frame, false);
             if (after != null) {
                 if (bool(after, "authRequired")) throw new IOException("动作后登录失效/验证码");
@@ -616,7 +740,14 @@ final class BrowserReliability {
             }
             ArtifactVerifier.pause(100);
         } while (System.nanoTime() < end);
-        throw new IOException("动作后回执等待超时: " + after);
+        throw new ReceiptTimeout(after);
+    }
+
+    /** 动作发出去了、回执在限时内没等到。和别的失败分开：普通点击可以按「已执行、回执未核实」返回（browser.receiptTimeoutPause=false） */
+    static final class ReceiptTimeout extends IOException {
+        private static final long serialVersionUID = 1L;
+        final JsonObject last;
+        ReceiptTimeout(JsonObject last) { super("动作后回执等待超时: " + last); this.last = last; }
     }
 
     void beginUncertain(String action) throws IOException { assertAutomaticAllowed(); uncertain = action + ":" + UUID.randomUUID(); }
@@ -653,14 +784,34 @@ final class BrowserReliability {
     }
 
     static String script(String frame, String selector, boolean interactive, String body) {
-        return "(function(){" + documentScript(frame) + core(selector, interactive, body) + "})()";
+        return "(function(){" + documentScript(frame) + core(selector, interactive, body, scopedPageVersion()) + "})()";
     }
 
-    /** 探测脚本主体（文档定位之后）：版本、可见性、命中、登录控件、info 对象，最后拼接调用方给的 body。selector 为 null 时由参数 sel 传入 */
-    static String core(String selector, boolean interactive, String body) {
+    /** 同下，不带目标指纹（pageVersion 和 2.4.40 一模一样） */
+    static String core(String selector, boolean interactive, String body) { return core(selector, interactive, body, false); }
+
+    /**
+     * 探测脚本主体（文档定位之后）：版本、可见性、命中、登录控件、info 对象，最后拼接调用方给的 body。selector 为 null 时由参数 sel 传入。
+     * {@code scoped}（browser.scopedPageVersion）：带选择器、且唯一命中一个元素时，把目标元素的指纹接在 pageVersion 后面
+     * （{@code 页面版本#选择器的指纹.目标的指纹}）——模型把它原样当 expectedVersion 传回来，动作前就知道「还是这个页面、还是这个目标」，
+     * 页面别处无关的变化（修订号）不再让它对不上；不带选择器的（整页快照）和不唯一的照旧没有指纹
+     */
+    static String core(String selector, boolean interactive, String body, boolean scoped) {
+        String hasSelector = selector == null ? "!!sel" : selector.isEmpty() ? "false" : "true";
+        String selectorSource = selector == null ? "sel" : js(selector);
+        String versionSuffix = scoped ? "+((e&&" + hasSelector + ")?'#'+stamp(e," + selectorSource + "):'')" : "";
         return "function version(x){if(!x.__minionVersion){x.__minionVersion={id:Date.now()+'-'+Math.random(),rev:0};"
             + "var ob=new x.defaultView.MutationObserver(function(){x.__minionVersion.rev++});ob.observe(x,{subtree:true,childList:true,attributes:true,characterData:true});x.__minionVersion.ob=ob;}"
             + "return x.__minionVersion.id+'|'+x.location.href+'|'+x.__minionVersion.rev;}"
+            // 文档代次（文档 id + 地址，不含修订号）和目标元素指纹：页面别处的无关变化不改变它们
+            + "function epoch(x){version(x);return x.__minionVersion.id+'|'+x.location.href;}"
+            // 目标指纹 = 选择器的指纹 + 目标元素的指纹（标记 / id / name / type / role / aria-label / href / value / title / 文字）：
+            // 页面别处的变化不改变它们；同一个选择器下目标自己变了、或者换了元素，指纹就变
+            + "function hash(s){var h1=5381,h2=52711;for(var i=0;i<s.length;i++){var c=s.charCodeAt(i);h1=(h1*33+c)>>>0;h2=(h2*31+c)>>>0;}return h1.toString(36)+'_'+h2.toString(36);}"
+            + "function stamp(el,sel){if(!el)return '';function at(n){try{return String(el.getAttribute(n)||'');}catch(e){return '';}}var t='';"
+            + "try{t=String(el.innerText||el.textContent||'');}catch(e){}t=t.replace(/\\s+/g,' ').trim().slice(0,200);"
+            + "var s=String(el.tagName||'')+'|'+at('id')+'|'+at('name')+'|'+at('type')+'|'+at('role')+'|'+at('aria-label')+'|'+at('href')+'|'+at('value')+'|'+at('title')+'|'+t;"
+            + "return hash(sel)+'.'+hash(s);}"
             + "function visible(x){if(!x||!x.isConnected||!x.getClientRects().length)return false;var w=x.ownerDocument.defaultView;for(var n=x;n&&n.nodeType===1;n=deepParent(n)){var s=w.getComputedStyle(n);if(s.display==='none'||s.visibility==='hidden'||s.visibility==='collapse'||Number(s.opacity)===0)return false;}var r=x.getBoundingClientRect();return r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<w.innerWidth&&r.top<w.innerHeight;}"
             + "var nodes=" + (selector == null ? "sel?deepQueryAll(d,sel):[d.documentElement]" : selector.isEmpty() ? "[d.documentElement]" : "deepQueryAll(d,"+js(selector)+")") + ";var e=nodes.length===1?nodes[0]:null;"
             + (interactive ? "if(e&&e.isConnected&&e.getClientRects().length)e.scrollIntoView({block:'center',inline:'nearest'});" : "")
@@ -668,9 +819,10 @@ final class BrowserReliability {
             + "if(frameEl&&v){var fr=frameEl.getBoundingClientRect(),fh=deepHit(topDoc,fr.left+r.left+r.width/2,fr.top+r.top+r.height/2);if(fh!==frameEl)hit=null;}"
             + "var disabled=!!(e&&(e.disabled||e.matches(':disabled')||e.closest('[inert],[aria-disabled=true]')||e.getAttribute('aria-disabled')==='true'));"
             + "var auth=Array.prototype.some.call(deepQueryAll(d,'input[type=password],iframe[src*=recaptcha],iframe[src*=hcaptcha],[data-sitekey],input[autocomplete=one-time-code]'),visible);"
-            + "var info={pageVersion:version(topDoc)+'::'+version(d),url:d.location.href,title:d.title,matches:nodes.length,visible:v,interactive:v&&!disabled&&!!hit&&(e===hit||deepContains(e,hit)),disabled:disabled,authRequired:auth,text:e?String(e.innerText||e.textContent||'').slice(0,8000):''};"
+            + "var info={pageVersion:version(topDoc)+'::'+version(d)" + versionSuffix + ",url:d.location.href,title:d.title,matches:nodes.length,visible:v,interactive:v&&!disabled&&!!hit&&(e===hit||deepContains(e,hit)),disabled:disabled,authRequired:auth,text:e?String(e.innerText||e.textContent||'').slice(0,8000):''};"
             + "info.scrollX=Number(topDoc.defaultView.scrollX||0);info.scrollY=Number(topDoc.defaultView.scrollY||0);"
             + "info.viewportWidth=Number(topDoc.defaultView.innerWidth||0);info.viewportHeight=Number(topDoc.defaultView.innerHeight||0);"
+            + "info.docEpoch=epoch(topDoc)+'::'+epoch(d);info.targetStamp=(e&&" + hasSelector + ")?stamp(e," + selectorSource + "):'';"
             // 富表单动作要用的几样（内网浏览器方案 BR5）：是什么控件、值是多少（密码框只回 ***，contenteditable 回文字）、勾没勾、位置
             + "var it=e&&e.tagName==='INPUT'?String(e.type||'').toLowerCase():'';"
             + "info.tag=e?String(e.tagName||''):'';info.role=e?String(e.getAttribute('role')||''):'';info.inputType=it;"
@@ -679,6 +831,79 @@ final class BrowserReliability {
             + "info.contentEditable=!!(e&&(e.isContentEditable||e.getAttribute('contenteditable')!==null));"
             + "info.rect={x:r.left,y:r.top,width:r.width,height:r.height};"
             + body;
+    }
+
+    /** 没带 timeoutMs 时定位的默认等待时长（browser.reliabilityFastTimeout=true（默认）3000 毫秒，定位不到快失败、模型换办法；false 回 10000）；
+     *  只管定位——动作发出去之后等回执的缺省时长一直是 10000 */
+    private int defaultTimeoutMs() { return session.cfg().reliabilityFastTimeout ? 3000 : 10000; }
+
+    /**
+     * 模型给的 expectedVersion 和刚探到的还是不是同一份观察。scopedPageVersion=false：整串相等。
+     * 开着：换过文档（文档 id + 地址变了——导航、重载）才算过期；对方传回来过目标指纹（{@code 页面版本#指纹}）时指纹也要一样
+     */
+    boolean sameObservation(String expected, JsonObject now) {
+        String version = text(now, "pageVersion");
+        if (!session.cfg().scopedPageVersion) return expected.equals(version);
+        if (expected.equals(version)) return true;
+        String nowEpoch = text(now, "docEpoch").isEmpty() ? documentEpoch(stripStamp(version)) : text(now, "docEpoch");
+        String expectedEpoch = documentEpoch(stripStamp(expected));
+        if (expectedEpoch.isEmpty() || !expectedEpoch.equals(nowEpoch)) return false;
+        String expectedStamp = stampOf(expected), nowStamp = text(now, "targetStamp");
+        if (expectedStamp.isEmpty() || nowStamp.isEmpty() || expectedStamp.equals(nowStamp)) return true;
+        // 指纹是「选择器的指纹.目标的指纹」：观察的是同一个选择器、目标却变了，才算过期；观察的是别的目标（拿选择器 A 的版本去动 B）
+        // 只按页面判——文档代次上面已经核过，和 2.4.40 里换一个选择器还能用同一个版本一样
+        return !splitStamp(expectedStamp)[0].equals(splitStamp(nowStamp)[0]);
+    }
+
+    /**
+     * 发动作之前的最后一道核对（在页面脚本里、动作的紧前面）。scopedPageVersion=false：整串 pageVersion 相等，不过就抛 stale_page（2.4.40 原样）。
+     * 开着：文档代次、目标元素指纹、命中唯一——页面别处的变化不让它误报，换了文档 / 换了目标 / 不再唯一才拦；
+     * 拦下时脚本带着 {@code {refused: 原因}} 返回（动作还没发出，调用方按过期观察处理）
+     */
+    String dispatchGuard(JsonObject before) {
+        String legacy = "if(info.pageVersion!==" + js(text(before, "pageVersion")) + ")throw Error('stale_page');";
+        if (!session.cfg().scopedPageVersion) return legacy;
+        String epoch = text(before, "docEpoch"), stamp = text(before, "targetStamp");
+        if (epoch.isEmpty()) return legacy;   // 探针没给文档代次（测试替身之类）：退回整串相等
+        return "if(info.docEpoch!==" + js(epoch) + ")return {refused:'stale_page'};"
+                + (stamp.isEmpty() ? "" : "if(info.targetStamp!==" + js(stamp) + ")return {refused:'stale_target'};")
+                + "if(info.matches!==1)return {refused:'stale_target'};";
+    }
+
+    /**
+     * 从 pageVersion / frameVersion 里取「文档代次」：每一段去掉最后的 |修订号（MutationObserver 的计数），只剩文档 id + 地址。
+     * 认不出格式的（测试替身给的任意字符串）原样返回
+     */
+    static String documentEpoch(String version) {
+        if (version == null) return "";
+        String[] parts = version.split("::", -1);
+        StringBuilder out = new StringBuilder();
+        for (String part : parts) {
+            int revision = part.lastIndexOf('|');
+            boolean counted = revision > 0 && revision + 1 < part.length();
+            if (counted) for (int i = revision + 1; i < part.length(); i++) if (!Character.isDigit(part.charAt(i))) { counted = false; break; }
+            if (out.length() > 0) out.append("::");
+            out.append(counted ? part.substring(0, revision) : part);
+        }
+        return out.toString();
+    }
+
+    /** 指纹的两段：选择器的指纹、目标元素的指纹（认不出的格式两段都按原样算） */
+    static String[] splitStamp(String stamp) {
+        int dot = stamp.indexOf('.');
+        return dot > 0 && dot < stamp.length() - 1 ? new String[]{stamp.substring(0, dot), stamp.substring(dot + 1)} : new String[]{"", stamp};
+    }
+
+    /** pageVersion 末尾的目标元素指纹（{@code 页面版本#选择器的指纹.目标的指纹}）；没有是空串 */
+    static String stampOf(String version) {
+        if (version == null) return "";
+        int hash = version.lastIndexOf('#');
+        return hash > 0 && version.substring(0, hash).matches("(?s).*\\|\\d+") ? version.substring(hash + 1) : "";
+    }
+
+    private static String stripStamp(String version) {
+        String stamp = stampOf(version);
+        return stamp.isEmpty() ? version : version.substring(0, version.length() - stamp.length() - 1);
     }
 
     static JsonObject object(String raw) throws IOException {

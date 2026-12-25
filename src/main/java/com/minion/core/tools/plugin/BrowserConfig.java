@@ -78,6 +78,47 @@ public class BrowserConfig {
      */
     public volatile boolean agentCursorEnabled = true;
 
+    // ==================== 浏览器对标优化 A 组（2026-12-25）：内核 / 租约 / 锁 / 接管 / steer ====================
+    // 默认值就是新行为；显式置成括号里写的回退值，就完整走回 2.4.40 的旧分支。
+    /**
+     * 页签租约（浏览器对标优化 P0-1）：true = 登记过会话号的句柄第一次要改页面时拿到这个对话自己的专属页签（登记在租约表里，
+     * 别的对话切不过去、关不掉），不再和别的对话共用一个页签；只读调用、以及临时绑着的页签上已经打开过页面时沿用 / 认领原来那个。
+     * false = 和 2.4.40 一样，直接绑当时的默认页签。直连模式、不带会话号的句柄（无界面模式）一律按 false 的行为
+     */
+    public boolean tabLeaseAutoCreate = true;
+    /** 工具注册表重建、句柄换成新的之后：true = 这个对话原来登记的租约页签还认，新句柄接着用（false = 不保留，重新建） */
+    public boolean preserveLeaseOnRebind = true;
+    /** true = switch_tab / close_tab / 显式 targetId 不许动别的对话登记了租约的页签，拒绝时说明归属（false = 不检查） */
+    public boolean tabLeaseEnforced = true;
+    /** 专属页签的上限（防 Win7 上 renderer 撑爆；1–32）：到了上限的新对话沿用共用的默认页签（旧行为），不去抢别人的租约页 */
+    public int maxTabLeases = 6;
+    /** 浏览器调用在执行守卫里的锁：tabStripe = 读动作不占全局锁、写动作按页签分 16 条带；globalLegacy = 回到全局 BROWSER_LOCK（直连模式一律按它） */
+    public String lockMode = "tabStripe";
+    /** BrowserSession 内部的会话监视器收窄：true = 每次调用只锁自己页签的那一条带，不同页签并行（false = 保留整段串行；直连模式自动串行） */
+    public boolean sessionMonitorNarrowing = true;
+    /** false = switch_tab 只改本对话句柄的绑定，不动所有对话共用的 current、不推进全局光标代次（true = 回 2.4.40 改全局 current） */
+    public boolean switchTabTouchGlobalCurrent = false;
+    /** true = 选择器动作的「观察过期」按文档代次 + 目标元素指纹判，页面别处的无关变化不再算 stale（false = 整串 pageVersion / frameVersion 相等才放行） */
+    public boolean scopedPageVersion = true;
+    /** true = open 之后探一次落地页（真实地址 / 标题 / readyState / 节点数 / 正文字数），没加载完、疑似空白都如实带回（false = 只查 readyState，超时抛原来的错） */
+    public boolean openVerifyContent = true;
+    /** Browser 工具的审计记动作页签的真实地址（在调用里面取；false = 调用结束后取共用 current 的地址，旧行为） */
+    public boolean auditActualTargetUrl = true;
+    /** 面板「继续」走统一恢复 resumeFromPanel：没接管不报错、登录暂停由人核对后解开、不确定动作选已生效 / 未生效（false = 回旧严格逻辑） */
+    public boolean takeoverUnifiedResume = true;
+    /** true = 接管超过 15 分钟后拒绝「继续」，要重新点「接管」（2.4.40 的限制）；false = 只在状态里标过期，不拦 */
+    public boolean takeoverTtlEnforced = false;
+    /** 用户接管的作用域：sessionTabs = 只停被接管那个对话的页签，别的对话照常；browser = 整个浏览器一起停（旧行为） */
+    public String userTakeoverScope = "sessionTabs";
+    /** 运行中引导打断时对浏览器调用先协作中止（置中止代次、停页面加载），给一段软退出窗口再硬中断（false = 直接 f.cancel(true)） */
+    public boolean steerGracefulAbort = true;
+    /** 软退出窗口（毫秒，0–5000）；0 = 等价立即硬中断 */
+    public int steerAbortGraceMs = 800;
+    /** 选择器 click 的回执超时：false = 普通非危险点击按「已执行、回执未核实」返回，不挂暂停；true = 回 2.4.40，超时就暂停等人工 */
+    public boolean receiptTimeoutPause = false;
+    /** BrowserReliability 内部定位目标元素的默认等待时长：true = 3000 毫秒（定位不到快失败、模型换办法）；false = 10000 毫秒。只管定位——动作发出去之后等回执的缺省时长一直是 10000 */
+    public boolean reliabilityFastTimeout = true;
+
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
     public BrowserConfig copy() {
         BrowserConfig c = new BrowserConfig();
@@ -103,6 +144,23 @@ public class BrowserConfig {
         c.postActionReadback = postActionReadback;
         c.closedLoopDiagnostics = closedLoopDiagnostics;
         c.agentCursorEnabled = agentCursorEnabled;
+        c.tabLeaseAutoCreate = tabLeaseAutoCreate;
+        c.preserveLeaseOnRebind = preserveLeaseOnRebind;
+        c.tabLeaseEnforced = tabLeaseEnforced;
+        c.maxTabLeases = maxTabLeases;
+        c.lockMode = lockMode;
+        c.sessionMonitorNarrowing = sessionMonitorNarrowing;
+        c.switchTabTouchGlobalCurrent = switchTabTouchGlobalCurrent;
+        c.scopedPageVersion = scopedPageVersion;
+        c.openVerifyContent = openVerifyContent;
+        c.auditActualTargetUrl = auditActualTargetUrl;
+        c.takeoverUnifiedResume = takeoverUnifiedResume;
+        c.takeoverTtlEnforced = takeoverTtlEnforced;
+        c.userTakeoverScope = userTakeoverScope;
+        c.steerGracefulAbort = steerGracefulAbort;
+        c.steerAbortGraceMs = steerAbortGraceMs;
+        c.receiptTimeoutPause = receiptTimeoutPause;
+        c.reliabilityFastTimeout = reliabilityFastTimeout;
         return c;
     }
 
@@ -131,5 +189,31 @@ public class BrowserConfig {
         this.postActionReadback = other.postActionReadback;
         this.closedLoopDiagnostics = other.closedLoopDiagnostics;
         this.agentCursorEnabled = other.agentCursorEnabled;
+        this.tabLeaseAutoCreate = other.tabLeaseAutoCreate;
+        this.preserveLeaseOnRebind = other.preserveLeaseOnRebind;
+        this.tabLeaseEnforced = other.tabLeaseEnforced;
+        this.maxTabLeases = other.maxTabLeases;
+        this.lockMode = other.lockMode;
+        this.sessionMonitorNarrowing = other.sessionMonitorNarrowing;
+        this.switchTabTouchGlobalCurrent = other.switchTabTouchGlobalCurrent;
+        this.scopedPageVersion = other.scopedPageVersion;
+        this.openVerifyContent = other.openVerifyContent;
+        this.auditActualTargetUrl = other.auditActualTargetUrl;
+        this.takeoverUnifiedResume = other.takeoverUnifiedResume;
+        this.takeoverTtlEnforced = other.takeoverTtlEnforced;
+        this.userTakeoverScope = other.userTakeoverScope;
+        this.steerGracefulAbort = other.steerGracefulAbort;
+        this.steerAbortGraceMs = other.steerAbortGraceMs;
+        this.receiptTimeoutPause = other.receiptTimeoutPause;
+        this.reliabilityFastTimeout = other.reliabilityFastTimeout;
     }
+
+    /** 浏览器调用在执行守卫里怎么上锁：只有显式写 globalLegacy 才回全局锁，别的值（含手改写错的）都按页签分条带 */
+    public boolean tabStripeLock() { return !"globalLegacy".equals(lockMode == null ? "" : lockMode.trim()); }
+    /** 用户接管的作用域：只有显式写 browser 才停整个浏览器，别的值都只停被接管那个对话的页签 */
+    public boolean takeoverStopsWholeBrowser() { return "browser".equals(userTakeoverScope == null ? "" : userTakeoverScope.trim()); }
+    /** 专属页签上限，收进 1–32；手改写成 0 或负数按默认 6 */
+    public int maxTabLeasesClamped() { return maxTabLeases <= 0 ? 6 : Math.max(1, Math.min(32, maxTabLeases)); }
+    /** 软退出窗口（毫秒），收进 0–5000 */
+    public int steerAbortGraceClamped() { return Math.max(0, Math.min(5000, steerAbortGraceMs)); }
 }

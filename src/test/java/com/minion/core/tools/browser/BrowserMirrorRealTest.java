@@ -183,6 +183,13 @@ public class BrowserMirrorRealTest {
 
     /** 插件建工具时按会话 id 登记页签句柄；镜像跟着这个句柄走（这个会话切过页签之后，镜像看的是它自己绑的那个） */
     @Test public void theMirrorFollowsTheTabHandleAPluginBindsForTheSession() throws Exception {
+        // 这一条收尾时用不带句柄的 switchTab 切回句柄那个页签——默认口径（2026-12-25 浏览器对标优化 P0-1）下那是「别的对话的专属页签」，
+        // 会被租约保护拦下（不带句柄的调用跟着同一条线程上一次的页签走、镜像跟句柄，见 BrowserTabLeaseTest）。这里守的是回退分支：
+        // switchTab 改共用的当前页签、页签不分归属（browser.switchTabTouchGlobalCurrent / tabLeaseAutoCreate / tabLeaseEnforced）。
+        // 直接改管理器那份配置：会话每次取用都按它算
+        manager.config().switchTabTouchGlobalCurrent = true;
+        manager.config().tabLeaseAutoCreate = false;
+        manager.config().tabLeaseEnforced = false;
         BrowserPlugin plugin = new BrowserPlugin(chrome.config(), manager, null);
         List<Tool> tools = plugin.createTools(new ToolContext(workspace, null, null, null, null, "sess-1"));
         auditBackToTmp();   // 建工具会把审计重新绑到程序目录下（<程序目录>/.minion/browser/audit.jsonl）：测试里指回临时目录，不往仓库里写

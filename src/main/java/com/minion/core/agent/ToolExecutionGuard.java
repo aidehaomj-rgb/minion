@@ -19,6 +19,15 @@ public final class ToolExecutionGuard {
     private static final ReentrantReadWriteLock[] FILE_LOCKS = new ReentrantReadWriteLock[FILE_LOCK_STRIPES];
     static { for (int i = 0; i < FILE_LOCK_STRIPES; i++) FILE_LOCKS[i] = new ReentrantReadWriteLock(true); }
     private static final ReentrantLock BROWSER_LOCK=new ReentrantLock(true);
+    /**
+     * 浏览器写调用的页签条带（browser.lockMode=tabStripe，浏览器对标优化 P0-2，2026-12-25）：固定 16 条，按目标页签取模，
+     * 内存里预先建好，不随页签数增长。只有连的是浏览器级端点（扁平模式）才用——见 BrowserLockPolicy；直连模式一律回到上面那把全局锁
+     */
+    private static final int BROWSER_LOCK_STRIPES=16;
+    private static final ReentrantLock[] BROWSER_STRIPES=new ReentrantLock[BROWSER_LOCK_STRIPES];
+    static{for(int i=0;i<BROWSER_LOCK_STRIPES;i++)BROWSER_STRIPES[i]=new ReentrantLock(true);}
+    /** 浏览器调用在守卫里最多等多久 */
+    static final long BROWSER_LOCK_WAIT_MS=2000;
     private static ReentrantReadWriteLock fileLock(Path root){
         Path base=root==null?Paths.get("."):root.toAbsolutePath().normalize();
         try{base=PathIdentity.canonical(base);}catch(java.io.IOException ignored){/* lexical fallback */}
@@ -123,6 +132,32 @@ public final class ToolExecutionGuard {
         if("ArtifactVerification".equals(name)&&args.has("action")&&"webpage".equals(args.get("action").getAsString()))return true;
         return Arrays.asList("Browser","BrowserAction","BrowserEval","BrowserDebug","BrowserScreenshot")
                 .contains(name);
+    }
+    /**
+     * 按页签分条带时这个写调用算在哪一条上：带了 targetId 按那个页签；没带按发起调用的这个对话
+     * （守卫一个对话一份；开了专属页签时各对话各有自己的页签，等价于按页签）
+     */
+    private String browserStripeKey(JsonObject args){
+        String target=primitiveText(args,"targetId");
+        return target!=null&&!target.trim().isEmpty()?"tab:"+target.trim():"session:"+System.identityHashCode(this);
+    }
+    /** 只读清单里其实会动页面的三个 BrowserAction：scroll（滚视口）、paginate（点下一页）、manual_takeover（写暂停闩锁）——按写调用上条带 */
+    private static boolean browserWriteDespiteReadOnly(String name,JsonObject args){
+        if(!"BrowserAction".equals(name))return false;
+        String action=primitiveText(args,"action");
+        if(action==null)return false;
+        String a=action.trim().toLowerCase(Locale.ROOT);
+        return "scroll".equals(a)||"paginate".equals(a)||"manual_takeover".equals(a);
+    }
+    /** 同一个页签上的另一个动作还没做完：结构化的「没执行」（code=TAB_BUSY）。不说「去停掉别的对话」——多个对话各自用各自的页签，等一下就好 */
+    static String tabBusy(String targetId){
+        JsonObject out=new JsonObject();
+        out.addProperty("ok",false);out.addProperty("code","TAB_BUSY");
+        out.addProperty("message","该标签页正忙（同一个页签上的另一个动作还没做完），本次未执行；稍后重试");
+        out.addProperty("targetId",targetId==null?"":targetId);
+        out.addProperty("elapsedMs",BROWSER_LOCK_WAIT_MS);out.addProperty("retryAfterMs",800);
+        out.addProperty("noSideEffect",true);
+        return out.toString();
     }
     /** 字符串参数只认 JsonPrimitive（数组/对象/JsonNull 都不算），与 BrowserActionTool.isReadOnly 同一 fail-closed 口径。 */
     private static String primitiveText(JsonObject args,String key){
@@ -324,10 +359,22 @@ public final class ToolExecutionGuard {
         Lock held=browserCall||networkOnly||processObservation?null:(resources.known||readOnly(tool,args)?fileLock.readLock():fileLock.writeLock());
         List<ReentrantLock> acquired=new ArrayList<ReentrantLock>();
         boolean browserAcquired=false,gateAcquired=false;
+        ReentrantLock browserStripe=null;boolean browserStripeAcquired=false;
+        Boolean browserReadOnlyMark=null;
+        String browserTarget=primitiveText(args,"targetId");
+        // 读动作（scroll / paginate / manual_takeover 这三个会动页面的除外）在按页签分条带时不占任何锁
+        boolean browserReadOnlyCall=browserCall&&readOnly(tool,args)&&!browserWriteDespiteReadOnly(tool.name(),args);
         try {
             long waitStarted=System.nanoTime();
             try {
-                if(browserCall){
+                if(browserCall&&com.minion.core.tools.browser.BrowserLockPolicy.striped()){
+                    // 按页签分条带：不同页签上的写调用并行，同一个页签上的有界等待；读调用不占锁
+                    if(!browserReadOnlyCall){
+                        browserStripe=BROWSER_STRIPES[(browserStripeKey(args).hashCode()&0x7fffffff)%BROWSER_LOCK_STRIPES];
+                        browserStripeAcquired=browserStripe.tryLock(BROWSER_LOCK_WAIT_MS,TimeUnit.MILLISECONDS);
+                        if(!browserStripeAcquired)return ToolResult.errorWithoutSideEffects(tabBusy(browserTarget));
+                    }
+                }else if(browserCall){
                     browserAcquired=BROWSER_LOCK.tryLock(2,TimeUnit.SECONDS);
                     if(!browserAcquired)return ToolResult.errorWithoutSideEffects("浏览器正在被另一会话使用；本次未执行，请稍后重试或先停止占用浏览器的会话");
                 }
@@ -379,6 +426,8 @@ public final class ToolExecutionGuard {
             ToolResult result;
             com.minion.core.checkpoint.CheckpointStore.beginGroup(step==null?UUID.randomUUID().toString():step.id);
             boolean succeeded=false;
+            // 浏览器调用是不是只读，告诉会话（句柄第一次绑页签时：只读调用不专门去建专属页签）；跑完还原，嵌套的（流程里的每一步）各记各的
+            if(browserCall)browserReadOnlyMark=com.minion.core.tools.browser.BrowserCallContext.readOnly(Boolean.valueOf(browserReadOnlyCall));
             try {result=tool.execute(args);succeeded=result.ok;}
             catch(Throwable failure) {
                 // finish 必须兜底：工具异常时步骤按“结果不确定”收账（mutation 步骤进 uncertain），
@@ -387,7 +436,10 @@ public final class ToolExecutionGuard {
                 catch(java.io.IOException journalFailure){/* 账本写失败不能掩盖原始异常 */}
                 throw failure;
             }
-            finally {com.minion.core.checkpoint.CheckpointStore.endGroup(succeeded);}
+            finally {
+                com.minion.core.checkpoint.CheckpointStore.endGroup(succeeded);
+                if(browserCall)com.minion.core.tools.browser.BrowserCallContext.readOnly(browserReadOnlyMark);
+            }
             if(step!=null)reliability.finish(step,result);
             if(result.ok)for(Path guarded:guardedPaths)synchronized(observed) {
                 String key=guarded.toString().toLowerCase(Locale.ROOT);
@@ -398,6 +450,7 @@ public final class ToolExecutionGuard {
         } finally {
             for(int i=acquired.size()-1;i>=0;i--)acquired.get(i).unlock();
             if(gateAcquired)held.unlock();
+            if(browserStripeAcquired)browserStripe.unlock();
             if(browserAcquired)BROWSER_LOCK.unlock();
         }
     }

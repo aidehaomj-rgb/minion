@@ -152,6 +152,20 @@ public class BrowserPolicyFlowTest {
 
     private void policy(String allowed) { session.setPolicy(BrowserPolicy.parse(allowed, "", "")); }
 
+    /**
+     * open 的回执（浏览器对标优化 P0-4，2026-12-25）：第一行还是原来那句「已打开: 地址」——地址是真正落地的那个；
+     * 第二行是结构化的落地信息（status / url / targetId / readyState …）。站点策略那几条断言原样不动
+     */
+    private static void assertOpened(String landed, String opened) {
+        String[] lines = opened.split("\n");
+        assertEquals("已打开: " + landed, lines[0]);
+        JsonObject receipt = JsonParser.parseString(lines[lines.length - 1]).getAsJsonObject();
+        assertEquals("opened", receipt.get("status").getAsString());
+        assertEquals(landed, receipt.get("url").getAsString());
+        assertEquals("动作落在哪个页签上要写明", "P1", receipt.get("targetId").getAsString());
+        assertTrue(receipt.toString(), receipt.get("complete").getAsBoolean());
+    }
+
     private static void assertRefused(IOException e, String... words) {
         for (String word : words) assertTrue(e.getMessage(), e.getMessage().contains(word));
     }
@@ -197,7 +211,7 @@ public class BrowserPolicyFlowTest {
         catch (IOException refused) { assertRefused(refused, "站点策略拒绝", "http://evil.corp"); }
         // 离开的路一直在：open 到清单里的站点照常，之后的动作也照常
         browser.location = GOOD + "home";
-        assertEquals("已打开: " + GOOD + "away", session.open(GOOD + "away"));
+        assertOpened(GOOD + "home", session.open(GOOD + "away"));
         assertEquals("1", session.evaluate("1"));
     }
 
@@ -239,7 +253,7 @@ public class BrowserPolicyFlowTest {
         catch (IOException frozen) { assertRefused(frozen, "站点策略拒绝"); }
         // 从被拒的页面上 open 离开照常；清单之内的重定向、不重定向的 open 都照常
         browser.navigateLandsOn = GOOD + "home";
-        assertEquals("已打开: " + GOOD + "away", session.open(GOOD + "away"));
+        assertOpened(GOOD + "home", session.open(GOOD + "away"));
         assertEquals("1", session.evaluate("1"));
     }
 
@@ -273,7 +287,7 @@ public class BrowserPolicyFlowTest {
         emit("S-P1", "Page.frameNavigated", "{'frame':{'id':'F1','url':'" + EVIL + "'}}");
         assertEquals("1", session.evaluate("1"));
         browser.navigateLandsOn = EVIL;
-        assertEquals("已打开: " + GOOD + "x", session.open(GOOD + "x"));
+        assertOpened(GOOD + "x", session.open(GOOD + "x"));
         assertEquals("1", session.evaluate("1"));
         assertFalse(session.pageInfo().contains("站点策略"));
         assertNull(session.policyRefusal());
