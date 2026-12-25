@@ -12,7 +12,14 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 
-/** 网页调试：网络、响应正文、控制台、页面与审计。 */
+/**
+ * 网页调试：网络、响应正文、控制台、页面与审计。
+ *
+ * <p>地址脱敏（浏览器对标 P1-4，2026-12-25）：network / console / page 的输出里带着页面请求过、打开过的地址，查询串里可能有令牌、会话、票据。
+ * tools.json 的 {@code browser.auditUrlRedact=true}（默认）时，这些地址先过一遍 {@link BrowserUrlRedactor} 再回给模型（敏感参数的值换成
+ * [REDACTED]，主机、路径和普通参数照旧）；和审计文件一个口径。{@code urlContains} 的过滤仍在脱敏之前按真实地址比。
+ * {@code audit} 输出的是审计文件里的行，写入时就已经脱敏。</p>
+ */
 public class BrowserDebugTool implements Tool {
     private final BrowserManager browser;
     private final BrowserTabHandle handle;
@@ -69,7 +76,16 @@ public class BrowserDebugTool implements Tool {
                 }
             }));
         }catch(IOException e){out=ToolResult.error(e.getMessage());}catch(RuntimeException e){throw e;}catch(Exception e){out=ToolResult.error(e.toString());}
+        out=redactedOutput(out,action);
         BrowserAudit.note(browser,confirmGate,session.currentPageUrl(),name(),args,out.ok);return out;
+    }
+    /** network / console / page 的输出里的地址：browser.auditUrlRedact 开着时查询串里敏感参数的值不回给模型；没有要换的原样返回 */
+    private ToolResult redactedOutput(ToolResult out,String action){
+        if(out==null||!out.ok||out.output==null||out.output.isEmpty())return out;
+        if(!"network".equals(action)&&!"console".equals(action)&&!"page".equals(action))return out;
+        if(!BrowserAudit.redactUrls(browser))return out;
+        String redacted=BrowserUrlRedactor.redactInText(out.output);
+        return redacted==out.output?out:ToolResult.success(redacted);
     }
     private ToolResult audit(int limit){
         BrowserAudit audit=browser.boundAudit();if(audit==null)return ToolResult.error("没有审计可看：这个会话的浏览器工具不是由插件建出来的，这次运行没有挂审计");

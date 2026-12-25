@@ -99,24 +99,32 @@ public class BrowserDockPaneCursorFxTest {
         @Override public String browserEndpointIfRunning() { return null; }
         @Override public BrowserTabHandle tabHandle(String sessionId) { return handle; }
         @Override public JsonObject latchState(String sessionId) { return new JsonObject(); }
-        @Override public JsonObject pauseForUserTakeover(String sessionId) {
+        @Override public JsonObject pauseForUserTakeover(String sessionId) throws java.io.IOException {
+            // 真管理器的这个入口最后也是落到会话上置位：这里照原样转过去，数得清一次点击置位了几次
             calls.add("managerTakeover@" + Thread.currentThread().getName());
-            JsonObject r = new JsonObject(); r.addProperty("status", "waiting_user"); r.addProperty("userTakeover", true);
-            return r;
+            return fakeSession.pauseForUserTakeover();
         }
     }
 
     private static BrowserSession bareSessionOverridePause(AtomicInteger sessionPauseCalls, List<String> threads) {
         String noChrome = Paths.get(System.getProperty("java.io.tmpdir"), "minion-no-such-chrome.exe").toString();
         return new BrowserSession(new ChromeLauncher(noChrome, 1, Paths.get("."), false, 1000), new CdpClient(1000, 1000)) {
+            /** 接管的状态记在会话上（基线内核的样子）：面板点完「接管」会回来问它 */
+            volatile boolean takenOver;
             @Override public List<String[]> tabSummaries() { return java.util.Collections.singletonList(new String[]{"T-1", "测试页", "http://127.0.0.1/"}); }
             @Override public synchronized String currentTabId() { return "T-1"; }
             @Override public synchronized JsonObject pauseForUserTakeover() {
                 sessionPauseCalls.incrementAndGet();
                 threads.add(Thread.currentThread().getName() + ":" + Thread.currentThread().isDaemon());
-                JsonObject r = new JsonObject(); r.addProperty("status", "waiting_user"); r.addProperty("userTakeover", true);
+                takenOver = true;
+                return latchState();
+            }
+            @Override public synchronized JsonObject latchState() {
+                JsonObject r = new JsonObject();
+                if (takenOver) { r.addProperty("status", "waiting_user"); r.addProperty("userTakeover", true); r.addProperty("reason", "用户正在接管浏览器"); }
                 return r;
             }
+            @Override public String needsYouLabel(String targetId) { return takenOver ? "浏览器由你接管中" : null; }
         };
     }
 
@@ -288,7 +296,11 @@ public class BrowserDockPaneCursorFxTest {
         assertFalse(pane.shown());
     }
 
-    @Test public void existingTakeoverButtonClearsCursorAndRunsHubTakeoverOnDaemonThreadWhileKeepingManagerPath() throws Exception {
+    /**
+     * 点「接管」（面板默认，浏览器对标 P0-6）：点击瞬间光标桥上闩锁、清屏；内核的置位在面板接管的守护线程上做、一次点击只做一次
+     * （2.4.40 是光标桥和管理器各置位一次）；绝不在界面线程上调会话的接管；状态行还是「你正在接管」。
+     */
+    @Test public void theTakeoverButtonClearsTheCursorAndPausesTheSessionOnceOnADaemonThread() throws Exception {
         AtomicInteger sessionPauseCalls = new AtomicInteger();
         final List<String> threads = java.util.Collections.synchronizedList(new ArrayList<String>());
         BrowserSession fake = bareSessionOverridePause(sessionPauseCalls, threads);
@@ -303,7 +315,7 @@ public class BrowserDockPaneCursorFxTest {
         });
         pane.panelShown();
         mirrors.lastListener.frame(jpeg(800, 600), 0, 0, 800, 600);
-        eventually("接管前订阅就绪且镜像帧已贴上", () -> pane.cursorBridge().isSubscribed() && fx(() -> pane.view().getImage() != null));
+        eventually("接管前订阅就绪且镜像帧已贴上", () -> pane.cursorBridge().isSubscribed() && fx(() -> pane.view().getImage()) != null);
 
         fx(() -> {
             pane.applyCss();
@@ -317,27 +329,58 @@ public class BrowserDockPaneCursorFxTest {
         });
         eventually("接管前光标已画到画布上", () -> fx(() -> canvasHasVisiblePixel(pane)));
 
-        Boolean clicked = fx(() -> {
-            for (Node n : ((Parent) pane.getTop()).getChildrenUnmodifiable()) {
-                if (findAndFire(n)) return true;
-            }
-            return false;
-        });
-        assertTrue(clicked);
+        assertTrue(fireTakeover(pane));
 
-        eventually("会话级 requestTakeover 在后台守护线程执行并置上接管闩锁", () ->
-                sessionPauseCalls.get() >= 1 && !threads.isEmpty());
-        assertTrue("走的是 requestTakeover 会话入口", threads.get(0).startsWith("minion-browser-cursor-takeover:true"));
+        eventually("会话的接管在面板接管的守护线程上做了一次", () -> sessionPauseCalls.get() == 1 && !threads.isEmpty());
+        assertTrue("走的是面板接管那条线程：" + threads, threads.get(0).startsWith("minion-browser-takeover:true"));
         assertFalse("绝不在 FX 线程调会话同步接管", threads.get(0).contains("JavaFX"));
-
-        eventually("现有 manager.pauseForUserTakeover(sessionId) 路径也照常走原面板后台线程", () -> {
-            synchronized (manager.calls) {
-                for (String c : manager.calls) if (c.startsWith("managerTakeover@minion-browser-panel")) return true;
-            }
-            return false;
-        });
+        Thread.sleep(300);
+        assertEquals("一次点击只置位一次", 1, sessionPauseCalls.get());
+        eventually("管理器的会话入口走过一次（和会话那一次是同一条链）", () -> managerCalled(manager, "managerTakeover@minion-browser-takeover"));
+        assertEquals("没有第二条链再置位一次", 1, countCalls(manager, "managerTakeover@"));
+        assertTrue("点击瞬间光标桥就闩上了", pane.cursorBridge().isTakeoverLatched());
         eventually("接管后视觉层立即清屏（画布全透明）", () -> fx(() -> !canvasHasVisiblePixel(pane)));
         eventually("原「你正在接管」状态提示不被覆盖", () -> fx(() -> pane.statusLabel().getText().contains("你正在接管")));
+    }
+
+    /** 回退开关（browser.takeoverPanelUnifiedResume=false）：2.4.40 的面板逻辑——光标桥的守护线程和管理器入口各置位一次 */
+    @Test public void withTheSwitchOffTheTakeoverButtonRunsTheOldTwoChains() throws Exception {
+        AtomicInteger sessionPauseCalls = new AtomicInteger();
+        final List<String> threads = java.util.Collections.synchronizedList(new ArrayList<String>());
+        BrowserSession fake = bareSessionOverridePause(sessionPauseCalls, threads);
+        FakeManager manager = new FakeManager(fake);
+        manager.config().takeoverPanelUnifiedResume = false;
+        RecordingMirrors mirrors = new RecordingMirrors();
+        BrowserDockPane pane = fx(() -> {
+            BrowserDockPane p = new BrowserDockPane(() -> manager, () -> null, () -> 2, mirrors);
+            new Scene(p, 600, 400);
+            p.setSession("s1");
+            panes.add(p);
+            return p;
+        });
+        pane.panelShown();
+        assertTrue(fireTakeover(pane));
+        eventually("会话级 requestTakeover 在光标桥自己的守护线程执行（两条链谁先到看时序）",
+                () -> threads.contains("minion-browser-cursor-takeover:true") && threads.contains("minion-browser-panel:true"));
+        eventually("管理器入口在面板的后台线程上也走了一次", () -> managerCalled(manager, "managerTakeover@minion-browser-panel"));
+        eventually("旧行为：同一次点击置位两次", () -> sessionPauseCalls.get() >= 2);
+    }
+
+    private static boolean fireTakeover(BrowserDockPane pane) throws Exception {
+        return fx(() -> {
+            for (Node n : ((Parent) pane.getTop()).getChildrenUnmodifiable()) if (findAndFire(n)) return true;
+            return false;
+        });
+    }
+
+    private static boolean managerCalled(FakeManager manager, String call) { return countCalls(manager, call) >= 1; }
+
+    private static int countCalls(FakeManager manager, String prefix) {
+        synchronized (manager.calls) {
+            int n = 0;
+            for (String call : manager.calls) if (call.startsWith(prefix)) n++;
+            return n;
+        }
     }
 
     private static boolean findAndFire(Node n) {

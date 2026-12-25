@@ -51,7 +51,8 @@ import static org.junit.Assert.*;
  * 镜像问「看哪个页签」时按当前会话回答、换会话跟着换；镜像交来的帧进到画面里、状态进到状态行（连上时带 Chrome 版本）；
  * 会话在等人（登录 / 接管）时状态行说出来，按钮的结果不会被轮询顶掉；「接管」「继续」走管理器而且在后台线程上调；
  * 打开 / 后退 / 前进 / 刷新 / 截图是用户亲手点的（经 asUser），没有打开着的页面时只说一声；底部显示审计里最后几条操作记录；
- * 页签下拉里用户挑一个就把这个会话的句柄绑过去，程序自己改选中项不算。
+ * 页签下拉里用户挑一个只改画面看哪一页（默认不动模型的句柄，进入手动查看；browser.mirrorFollowModel=false 才回到旧的改绑），
+ * 程序自己改选中项不算；「接管」「继续」按内核真实的状态分流，在后台线程上调。
  */
 public class BrowserDockPaneFxTest {
     @Rule public TemporaryFolder tmp = new TemporaryFolder();
@@ -97,7 +98,10 @@ public class BrowserDockPaneFxTest {
         return o;
     }
 
-    /** 记录型的管理器：接管 / 继续 / 目标页签 / 闩锁状态都记一笔，不碰任何浏览器；session() 给一个只会报页签清单、记住按钮动作的假会话 */
+    /**
+     * 记录型的管理器：接管 / 继续 / 目标页签 / 闩锁状态都记一笔，不碰任何浏览器；session() 给一个只会报页签清单、记住按钮动作的假会话。
+     * 接管 / 恢复的状态记在那个假会话上（面板的新逻辑直接问会话；管理器的两个入口最后也是落到会话上，和真管理器一样）。
+     */
     private static final class RecordingManager extends BrowserManager {
         final List<String> calls = Collections.synchronizedList(new ArrayList<String>());
         final BrowserTabHandle handle = new BrowserTabHandle();
@@ -113,6 +117,8 @@ public class BrowserDockPaneFxTest {
         /** minion 有没有把这个 Chrome 的窗口放到自己后面；面板说「被挡住就不出画面」时会要管理器把它放回前面 */
         volatile boolean placedBehindWindow;
         final java.util.concurrent.atomic.AtomicInteger reveals = new java.util.concurrent.atomic.AtomicInteger();
+        /** 会话上被置位「用户接管」几次（同一次点击该是 1 次） */
+        final java.util.concurrent.atomic.AtomicInteger sessionPauses = new java.util.concurrent.atomic.AtomicInteger();
 
         RecordingManager(String[][] tabRows) {
             super(new BrowserConfig());
@@ -121,10 +127,11 @@ public class BrowserDockPaneFxTest {
             // 启动器再指到一个不存在的路径上兜底：就算哪条路漏了，也起不来真进程、不会往任何地方写 profile
             String noChrome = Paths.get(System.getProperty("java.io.tmpdir"), "minion-no-such-chrome.exe").toString();
             fake = new BrowserSession(new ChromeLauncher(noChrome, 1, Paths.get("."), false, 1000), new CdpClient(1000, 1000)) {
+                /** 内核在「用户接管」里（基线内核的样子：状态只在会话上） */
+                volatile boolean takenOver;
                 @Override public List<String[]> tabSummaries() { return Arrays.asList(tabRows); }
                 @Override public synchronized String currentTabId() { return pageOpen ? "T-1" : ""; }
                 @Override public synchronized <T> T withHandle(BrowserTabHandle handle, TabCall<T> call) throws IOException { return call.run(); }
-                @Override public synchronized <T> T withHandle(BrowserTabHandle handle, String targetId, TabCall<T> call) throws IOException { return call.run(); }
                 @Override public synchronized String screenshot(String path, boolean fullPage) { calls.add("截图"); return "已截图: " + path; }
                 @Override public synchronized <T> T asUser(java.util.concurrent.Callable<T> action) throws IOException {
                     calls.add("用户亲手@");
@@ -135,9 +142,27 @@ public class BrowserDockPaneFxTest {
                 @Override public synchronized String forward() { calls.add("前进"); return "已前进"; }
                 @Override public synchronized String refresh() { calls.add("刷新"); return "已刷新"; }
                 @Override public synchronized String open(String url) { calls.add("打开"); return "已打开: " + url; }
+                @Override public synchronized JsonObject pauseForUserTakeover() {
+                    sessionPauses.incrementAndGet();
+                    takenOver = true;
+                    return latchState();
+                }
+                @Override public synchronized JsonObject resumeFromUserTakeover() throws IOException {
+                    calls.add("继续@" + Thread.currentThread().getName());
+                    if (continueFails) throw new IOException("还在登录页上（路径里有一段是 sso）：登录完成后再点「继续」");
+                    takenOver = false;
+                    return json("status", "ready", "userTakeoverDone", "true");
+                }
+                @Override public synchronized JsonObject latchState() {
+                    return takenOver ? json("status", "waiting_user", "reason", "用户正在接管浏览器", "userTakeover", "true") : json("status", "ready");
+                }
+                @Override public String needsYouLabel(String targetId) { return takenOver ? "浏览器由你接管中" : null; }
             };
             bindTabHandle("s1", handle);
         }
+
+        /** 让内核进入「用户接管」（等价于有人在会话上点过接管） */
+        void takeOverOnSession() throws IOException { fake.pauseForUserTakeover(); }
 
         @Override public BrowserSession session() { return fake; }
         @Override public BrowserSession existingSession() { return fake; }
@@ -150,14 +175,13 @@ public class BrowserDockPaneFxTest {
             calls.add("闩锁");
             return latch == null ? json("status", "ready") : latch.deepCopy();
         }
-        @Override public JsonObject pauseForUserTakeover(String sessionId) {
+        @Override public JsonObject pauseForUserTakeover(String sessionId) throws IOException {
             calls.add("接管@" + sessionId + "@" + Thread.currentThread().getName());
-            return json("status", "waiting_user", "userTakeover", "true");
+            return fake.pauseForUserTakeover();   // 真管理器最后也是落到会话上置位
         }
         @Override public JsonObject resumeFromUserTakeover(String sessionId) throws IOException {
             calls.add("继续@" + Thread.currentThread().getName());
-            if (continueFails) throw new IOException("还在登录页上（路径里有一段是 sso）：登录完成后再点「继续」");
-            return json("status", "ready");
+            return fake.resumeFromUserTakeover();
         }
     }
 
@@ -202,8 +226,17 @@ public class BrowserDockPaneFxTest {
 
     /** 有没有一笔这样的调用，是在面板的后台线程（minion-browser-panel）上调的 */
     private static boolean calledOnPanelThread(RecordingManager manager, String prefix) {
+        return calledOnThread(manager, prefix, "minion-browser-panel");
+    }
+
+    /** 面板默认把「接管 / 继续」的内核调用放在这一条线程上：不排在会等会话锁的状态轮询后面 */
+    private static boolean calledOnTakeoverThread(RecordingManager manager, String prefix) {
+        return calledOnThread(manager, prefix, "minion-browser-takeover");
+    }
+
+    private static boolean calledOnThread(RecordingManager manager, String prefix, String thread) {
         synchronized (manager.calls) {
-            for (String call : manager.calls) if (call.startsWith(prefix) && call.endsWith("@minion-browser-panel")) return true;
+            for (String call : manager.calls) if (call.startsWith(prefix) && call.endsWith("@" + thread)) return true;
         }
         return false;
     }
@@ -354,6 +387,7 @@ public class BrowserDockPaneFxTest {
         pane.setSession("s1");
         pane.panelShown();
         manager.continueFails = true;
+        manager.takeOverOnSession();   // 内核在「用户接管」里、页面还停在登录页上
         manager.latch = json("status", "waiting_user", "reason", "需要登录");
         click(pane, "继续");
         eventually("报错进了状态行", () -> status(pane).contains("继续没有做成") && status(pane).contains("还在登录页上"));
@@ -370,8 +404,12 @@ public class BrowserDockPaneFxTest {
         assertTrue(shown, shown.contains("继续没有做成") && shown.contains("还在登录页上"));
     }
 
-    /** 用户在下拉框里挑了一个页签：这个会话的句柄绑过去（镜像和工具都跟着句柄走） */
-    @Test public void choosingATabBindsTheSessionsHandle() throws Exception {
+    /**
+     * 用户在下拉框里挑了一个页签。默认（browser.mirrorFollowModel=true，浏览器对标 P0-5）：只改画面看哪一页、进入手动查看，
+     * 模型的工具句柄一下都不碰——2.4.40 是有句柄就把它改绑到选中的页签上（用户只想看一眼别的页，模型的下一条动作却落到那一页上）。
+     * 回退开关关掉才回到旧的改绑（旧行为已知的风险，只留作回退）。
+     */
+    @Test public void choosingATabOnlyChangesThePictureByDefaultAndBindsTheSessionsHandleOnlyWithTheFollowSwitchOff() throws Exception {
         RecordingManager manager = new RecordingManager(new String[][]{
                 {"T-A", "A", "http://a/"}, {"T-B", "B", "http://b/"}});
         RecordingMirrors mirrors = new RecordingMirrors();
@@ -381,16 +419,57 @@ public class BrowserDockPaneFxTest {
         eventually("页签清单进了下拉框", () -> fx(() -> pane.tabBox().getItems().size()) == 2);
         // 用户在下拉框里挑一个：选中项变了、下拉框发出动作事件（只靠程序改选中项不算用户挑的）
         fx(() -> { pane.tabBox().getSelectionModel().select(1); pane.tabBox().fireEvent(new ActionEvent(pane.tabBox(), pane.tabBox())); return null; });
-        assertEquals("T-B", manager.handle.targetId());
+        assertEquals("默认：模型的工具句柄没被改（本来就没绑过页签，现在也没绑）", "", manager.handle.targetId());
+        assertEquals("只改了画面看哪一页", "T-B", pane.displayTargetId());
+        assertEquals(BrowserDockPane.DisplayMode.MANUAL_LOCKED, fx(() -> pane.displayMode()));
+
+        manager.config().mirrorFollowModel = false;   // 回退开关：2.4.40 的旧下拉逻辑
+        fx(() -> { pane.tabBox().getSelectionModel().select(0); pane.tabBox().fireEvent(new ActionEvent(pane.tabBox(), pane.tabBox())); return null; });
+        assertEquals("旧行为：这个会话的句柄被绑到选中的页签", "T-A", manager.handle.targetId());
     }
 
-    /** 「接管」「继续」：按当前会话走管理器的两个入口，在后台线程上调（不占界面线程），结果或报错进状态行 */
-    @Test public void takeOverAndContinueGoThroughTheManagerOffTheFxThread() throws Exception {
+    /**
+     * 「接管」「继续」（默认，浏览器对标 P0-6）：按当前会话走管理器的接管入口，只置位一次；继续按内核真实的状态来——
+     * 都在后台线程上调（不占界面线程），结果或报错进状态行。
+     */
+    @Test public void takeOverAndContinueGoThroughTheKernelOffTheFxThread() throws Exception {
         RecordingManager manager = new RecordingManager(new String[0][0]);
         RecordingMirrors mirrors = new RecordingMirrors();
         BrowserDockPane pane = pane(manager, mirrors);
         pane.setSession("s1");
         pane.panelShown();
+
+        click(pane, "接管");
+        eventually("接管到了管理器的会话入口（按会话、在接管的守护线程上）", () -> calledOnTakeoverThread(manager, "接管@s1@"));
+        eventually("状态行说了正在接管", () -> status(pane).contains("你正在接管"));
+        Thread.sleep(300);
+        assertEquals("同一次点击只置位一次（2.4.40 是光标桥和管理器各一次）", 1, manager.sessionPauses.get());
+
+        click(pane, "继续");
+        eventually("继续到了会话，而且在后台线程上", () -> calledOnTakeoverThread(manager, "继续@"));
+        eventually("状态行说了已继续", () -> status(pane).contains("已继续"));
+        assertFalse(status(pane), status(pane).contains("你正在接管"));
+
+        click(pane, "继续");   // 已经没在接管 / 暂停里了
+        eventually("没在等谁的时候点「继续」不是错误", () -> status(pane).contains(BrowserDockPane.IDLE_RESUME_TEXT));
+        assertFalse(status(pane), status(pane).contains("继续没有做成"));
+
+        manager.continueFails = true;
+        click(pane, "接管");   // 内核又进入「用户接管」，页面还停在登录页上
+        eventually("内核又进入了「用户接管」", () -> manager.sessionPauses.get() == 2);
+        click(pane, "继续");
+        eventually("内核拒绝的原因进了状态行", () -> status(pane).contains("继续没有做成") && status(pane).contains("还在登录页上"));
+    }
+
+    /** 回退开关（browser.takeoverPanelUnifiedResume=false）：2.4.40 的面板按钮逻辑原样走——两个入口都在面板的后台线程上 */
+    @Test public void withTheSwitchOffTakeOverAndContinueUseTheOldPanelLogic() throws Exception {
+        RecordingManager manager = new RecordingManager(new String[0][0]);
+        manager.config().takeoverPanelUnifiedResume = false;
+        RecordingMirrors mirrors = new RecordingMirrors();
+        BrowserDockPane pane = pane(manager, mirrors);
+        pane.setSession("s1");
+        pane.panelShown();
+
         click(pane, "接管");
         eventually("接管到了管理器（按会话、在面板的后台线程上）", () -> manager.calls.contains("接管@s1@minion-browser-panel"));
         eventually("状态行说了正在接管", () -> status(pane).contains("你正在接管"));
@@ -398,10 +477,6 @@ public class BrowserDockPaneFxTest {
         click(pane, "继续");
         eventually("继续到了管理器，而且在面板的后台线程上", () -> calledOnPanelThread(manager, "继续@"));
         eventually("状态行说了已继续", () -> status(pane).contains("已继续"));
-
-        manager.continueFails = true;
-        click(pane, "继续");
-        eventually("报错进了状态行", () -> status(pane).contains("继续没有做成") && status(pane).contains("还在登录页上"));
     }
 
     /** 打开 / 前进 / 后退 / 刷新 是用户亲手点的：经 asUser 调会话（用户接管期间也照做），结果进状态行；地址栏里的地址原样交给 open */
@@ -875,6 +950,10 @@ public class BrowserDockPaneFxTest {
         });
     }
 
+    /**
+     * 主会话自己没有模型工具句柄（子 Agent 正在驱动浏览器）时：下拉选页签只看画面、不改任何句柄；主窗口自动展开给的页签只是画面的线索，
+     * 用户正手动看着别的页签时不拽走；线索 / 句柄指着的那一页被关掉了，不拿列表第一个页签顶上（回退开关才恢复 2.4.40 的兜底）。
+     */
     @Test public void manualDropdownWithoutModelHandleAttachesDisplayTargetAndLeavesBindingsAlone() throws Exception {
         FamilyBrowserManager manager = new FamilyBrowserManager(new String[][]{
                 {"T-YQ", "云擎", "http://yq.bigdata.h/"}, {"T-other", "其它页", "http://other/"}});
@@ -888,16 +967,34 @@ public class BrowserDockPaneFxTest {
         assertEquals("T-YQ", mirrors.lastSource().targetId());
         assertEquals("显示目标变了模型句柄不用来凑：子句柄原绑定不动", "T-child-bound", manager.childHandle.targetId());
         assertEquals("主会话仍无句柄", null, manager.tabHandle("s-main"));
-        eventually("状态行给出仅查看画面的友好提示，同时保留画面连接状态", () ->
-                status(pane).contains("已切到页签：云擎") && status(pane).contains("仅查看画面；模型工具绑定不变")
+        assertEquals("进入手动查看", BrowserDockPane.DisplayMode.MANUAL_LOCKED, fx(() -> pane.displayMode()));
+        eventually("状态行写明在手动查看、模型还在原来的页签上，同时保留画面连接状态", () ->
+                status(pane).contains("正在手动查看：云擎") && status(pane).contains("模型仍在原标签操作")
                         && status(pane).contains("｜ 画面："));
         assertTrue(pane.mirroring());
 
-        // 显示覆盖指向的页签被关掉后，解析自动兜底到当前列表第一个有效 targetId
-        fx(() -> { pane.setSessionForDisplay("s-main", "T-GONE"); return null; });
-        assertEquals("T-YQ", pane.resolveMirrorTarget());
+        // 主窗口自动展开要给的是别的页签：用户正手动看着云擎，不拽走画面
+        fx(() -> { pane.setSessionForDisplay("s-main", "T-other"); return null; });
+        assertEquals("T-YQ", pane.displayTargetId());
+        assertEquals(BrowserDockPane.DisplayMode.MANUAL_LOCKED, fx(() -> pane.displayMode()));
 
-        // setSession 切到别的会话清理显示覆盖；切回再设显示覆盖后切会话也清理
+        // 点「恢复跟随」回到跟随。要跟的那一页（线索指向的 T-GONE、句柄指着的 T-child-bound）都不在 Chrome 页签列表里：
+        // 2.4.39 / 2.4.40 拿列表第一个页签顶上，现在说明那一页已关闭、不冒充
+        fx(() -> { pane.setSessionForDisplay("s-main", "T-GONE"); return null; });
+        click(pane, "恢复跟随");
+        assertEquals(BrowserDockPane.DisplayMode.FOLLOW_MODEL, fx(() -> pane.displayMode()));
+        eventually("核对过清单之后解析不出目标，状态行说明那一页已关闭", () -> pane.resolveMirrorTarget() == null
+                && status(pane).contains(BrowserDockPane.GONE_FOLLOWING_TEXT));
+        assertFalse("不拿 T-YQ 顶上", "T-YQ".equals(pane.displayTargetId()));
+        assertEquals("子 Agent 句柄绑定从头到尾没变", "T-child-bound", manager.childHandle.targetId());
+
+        // 回退开关（browser.mirrorFallbackFirstTab=true）：找不到就拿列表第一个有效页签（旧的兜底）
+        manager.config().mirrorFallbackFirstTab = true;
+        assertEquals("T-YQ", pane.resolveMirrorTarget());
+        manager.config().mirrorFallbackFirstTab = false;
+        assertNull(pane.resolveMirrorTarget());
+
+        // setSession 切到别的会话清理显示目标；切回再设显示线索后切会话也清理
         fx(() -> { pane.setSessionForDisplay("s-main", "T-other"); return null; });
         assertEquals("T-other", pane.displayTargetId());
         fx(() -> { pane.setSession("s-other"); return null; });
@@ -906,36 +1003,47 @@ public class BrowserDockPaneFxTest {
         assertNull("会话真正变化后旧手动覆盖已清掉", pane.displayTargetId());
         assertEquals("子 Agent 句柄绑定从头到尾没变", "T-child-bound", manager.childHandle.targetId());
 
-        // 有句柄时手动选页签保留原绑定行为，同时显示目标一致
+        // 有句柄时手动选页签：默认只改画面（2.4.40 是把模型的句柄改绑过去）
         fx(() -> { pane.setSession("s-with-model"); return null; });
         pickDropdown(pane, 1);
-        assertEquals("T-other", manager.modelHandle.targetId());
+        assertEquals("模型句柄原绑定不动", "T-model-orig", manager.modelHandle.targetId());
         assertEquals("T-other", pane.displayTargetId());
+        assertEquals(BrowserDockPane.DisplayMode.MANUAL_LOCKED, fx(() -> pane.displayMode()));
+        manager.config().mirrorFollowModel = false;
+        pickDropdown(pane, 0);
+        assertEquals("回退开关：2.4.40 的旧逻辑把模型的句柄改绑到选中的页签", "T-YQ", manager.modelHandle.targetId());
     }
 
-    @Test public void mirrorTargetFallsBackWhenNullOrGoneAndEmptyListIsSafe() throws Exception {
+    /**
+     * 页签清单是异步刷新的快照：没指定目标时，清单进来之前不连、进来之后取第一个有效页签（和 2.4.40 一样）。
+     * 2.4.40 还有「指定了目标、但那一页不在列表里也兜底到第一个」——那是把被关掉的页签拿无关页冒充，现在（浏览器对标 P0-5）
+     * 改成解析不出目标、状态行说明原因；只有 browser.mirrorFallbackFirstTab=true 才回到旧的兜底。
+     */
+    @Test public void withNoTargetTheFirstValidTabIsUsedOnceTheListArrivesAndAGoneTargetIsNotReplaced() throws Exception {
         FamilyBrowserManager manager = new FamilyBrowserManager(new String[][]{
                 {"T-YQ", "云擎", "http://yq.bigdata.h/"}, {"T-2", "第二", "http://2/"}});
         manager.mirrorTargetValue = "";   // 句柄与 currentTabId 都解析不出有效目标
         RecordingMirrors mirrors = new RecordingMirrors();
         BrowserDockPane pane = pane(manager, mirrors);
-        fx(() -> { pane.setSession("s-main"); pane.panelShown(); return null; });
+        fx(() -> { pane.setSession("s-lonely"); pane.panelShown(); return null; });   // 这个会话家族里没有任何页签句柄：没指定目标
         BrowserMirror.Source source = mirrors.lastSource();
-        assertEquals("解析为空时兜底到 tabSummaries 第一个有效 targetId", "T-YQ", source.targetId());
+        eventually("清单进来之后取第一个有效页签", () -> "T-YQ".equals(source.targetId()));
+        assertEquals("T-YQ", pane.displayTargetId());
 
-        manager.mirrorTargetValue = "T-NOT-IN-LIST";
-        assertEquals("解析出的目标已不在 Chrome 页签列表里时同样兜底", "T-YQ", source.targetId());
-
-        assertNull(BrowserDockPane.pickMirrorTarget(null, Collections.<String[]>emptyList()));
-        assertNull(BrowserDockPane.pickMirrorTarget("GONE", Collections.<String[]>emptyList()));
-        assertNull(BrowserDockPane.pickMirrorTarget(null, null));
+        // 指定了目标（这个会话的页签句柄指着 T-model-orig）、但那一页不在 Chrome 页签列表里（被关掉了）
+        fx(() -> { pane.setSession("s-with-model"); return null; });
+        eventually("清单核对过之后解析不出目标", () -> pane.resolveMirrorTarget() == null);
+        assertEquals("", source.targetId());
+        assertTrue("T-model-orig", "T-model-orig".equals(pane.displayTargetId()));
+        manager.config().mirrorFallbackFirstTab = true;
+        assertEquals("回退开关：拿列表第一个顶上（2.4.40 的旧行为）", "T-YQ", pane.resolveMirrorTarget());
 
         FamilyBrowserManager emptyManager = new FamilyBrowserManager(new String[0][0]);
         emptyManager.mirrorTargetValue = "";
         RecordingMirrors emptyMirrors = new RecordingMirrors();
         BrowserDockPane emptyPane = pane(emptyManager, emptyMirrors);
-        fx(() -> { emptyPane.setSession("s-main"); emptyPane.panelShown(); return null; });
-        assertNull(emptyPane.resolveMirrorTarget());
+        fx(() -> { emptyPane.setSession("s-lonely"); emptyPane.panelShown(); return null; });
+        eventually("空列表解析不出目标", () -> emptyPane.resolveMirrorTarget() == null);
         assertEquals("空列表时 source.targetId 返回空串不抛异常", "", emptyMirrors.lastSource().targetId());
     }
 
@@ -949,7 +1057,13 @@ public class BrowserDockPaneFxTest {
         pickDropdown(pane, 0);
         assertEquals("T-YQ", pane.displayTargetId());
 
-        // 用户点「继续」失败：状态行同时看到「继续没有做成」与画面连接状态，不再互相盖掉
+        // 没在接管 / 暂停里点「继续」（浏览器对标 P0-6）：直接说明，不当成错误；画面状态照样同显
+        click(pane, "继续");
+        eventually("没在等谁时直接说明，与画面状态同显", () ->
+                status(pane).contains(BrowserDockPane.IDLE_RESUME_TEXT) && status(pane).contains("画面："));
+        assertFalse(status(pane), status(pane).contains("继续没有做成"));
+
+        manager.config().takeoverPanelUnifiedResume = false;   // 回退开关：2.4.40 的面板逻辑，内核报「当前没有用户接管」
         click(pane, "继续");
         eventually("继续失败原因与镜像画面状态同显", () ->
                 status(pane).contains("继续没有做成") && status(pane).contains("当前没有「用户接管」") && status(pane).contains("画面："));
