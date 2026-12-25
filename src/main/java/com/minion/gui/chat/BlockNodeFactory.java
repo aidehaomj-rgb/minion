@@ -15,6 +15,7 @@ import javafx.scene.control.Label;
 import javafx.scene.control.Tooltip;
 import javafx.scene.input.Clipboard;
 import javafx.scene.input.ClipboardContent;
+import javafx.scene.layout.ColumnConstraints;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
@@ -118,12 +119,23 @@ public class BlockNodeFactory {
             case TABLE: {
                 GridPane grid = new GridPane();
                 grid.getStyleClass().add("md-table");
+                int columns = 1;
+                for (TableRowData r : b.rows) columns = Math.max(columns, r.cells.size());
+                double minColumn = columns <= 3 ? 100 : (columns <= 5 ? 84 : 60);
+                for (int c = 0; c < columns; c++) {
+                    ColumnConstraints cc = new ColumnConstraints();
+                    cc.setMinWidth(minColumn);
+                    cc.setPercentWidth(100.0 / columns);
+                    grid.getColumnConstraints().add(cc);
+                }
+                grid.setMinWidth(0);
+                grid.setMaxWidth(Double.MAX_VALUE);
                 int rowIdx = 0;
                 for (TableRowData r : b.rows) {
                     String rowClass = r.header ? "md-table-head"
                             : (rowIdx % 2 == 0 ? "md-table-even" : "md-table-odd");
                     for (int c = 0; c < r.cells.size(); c++) {
-                        javafx.scene.Node cellNode;
+                        TextFlow cellNode;
                         if (c < r.cellSpans.size() && hasLinks(r.cellSpans.get(c))) {
                             cellNode = flow(r.cellSpans.get(c), r.cells.get(c), onLink, linkMenu,
                                     "md-table-text", bodySize, r.header, family);
@@ -135,7 +147,10 @@ public class BlockNodeFactory {
                             cellNode = new TextFlow(t);
                         }
                         cellNode.getStyleClass().addAll("md-table-cell", rowClass);
+                        cellNode.setMinWidth(0);
+                        cellNode.setMaxWidth(Double.MAX_VALUE);
                         GridPane.setHgrow(cellNode, Priority.ALWAYS);
+                        GridPane.setFillWidth(cellNode, true);
                         grid.add(cellNode, c, rowIdx);
                     }
                     rowIdx++;
