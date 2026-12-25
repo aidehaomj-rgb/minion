@@ -15,9 +15,14 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 流程的执行（内网浏览器方案 BR16，2026-12-16）：代入参数 → 一步一动，**每一步调的就是原来那几个浏览器工具**——回执、闩锁、站点策略、
@@ -43,6 +48,92 @@ final class BrowserFlowRunner {
     private volatile String ledgerSessionId;
     private volatile long ledgerTaskRevision = -1L;
     private volatile java.util.function.Supplier<Boolean> extendedSchemaSupplier;
+
+    /**
+     * 发第一条命令之前先把每一步静态预检一遍（2026-12-25 对标优化 P2-1）。缺省不开：直接建这个执行器的调用方（批量作业、测试）行为不变，
+     * 由 batch / flow_run 两个入口按 browser.macroPrecheckV2 和 precheckAll 参数打开
+     */
+    private boolean precheck;
+    BrowserFlowRunner precheck(boolean on) { this.precheck = on; return this; }
+
+    /** 不该写进批里的动作：存档案 / 存流程要用户在确认卡上同意（quickNote 的免确认也只给对话里用），接管和恢复是停下来等人的事，批里再套一层批也不行 */
+    private static final Set<String> NOT_IN_A_BATCH = new HashSet<String>(Arrays.asList(
+            "site_save", "site_list", "site_get", "flow_save", "flow_list", "flow_get", "flow_run", "manual_takeover", "resume", "batch"));
+    /** BrowserAction 这一步能写的动作（富表单动作另见 {@link BrowserSession#FORM_ACTIONS}）；不在这张表里的一律当写错了 */
+    static final Set<String> KNOWN_ACTIONS = new HashSet<String>(Arrays.asList(
+            "status", "ensure_login", "download_status", "download_wait", "tabs", "new_tab", "switch_tab", "close_tab",
+            "dialog_accept", "dialog_dismiss", "network_idle", "xy_click", "xy_doubleclick", "xy_rightclick", "xy_drag", "xy_scroll",
+            "download_setup", "upload", "paginate", "snapshot", "ax_snapshot", "ax_find", "ax_subtree", "page_text", "extract_content", "read_all",
+            "wait_text", "wait_url", "scroll", "links", "click", "type", "select", "hover", "scroll_into_view",
+            "wait", "wait_selector", "wait_gone", "text", "table", "table_export"));
+    private static final Set<String> NAVIGATION = new HashSet<String>(Arrays.asList("open", "refresh", "back"));
+    /** 必须指到具体元素的动作：selector 和 ref 至少要有一个（press_key 不带 selector 是发给当前焦点，不算） */
+    private static final Set<String> NEEDS_TARGET = new HashSet<String>(Arrays.asList(
+            "click", "type", "select", "hover", "scroll_into_view", "upload", "wait", "wait_selector", "wait_gone", "text", "table", "table_export",
+            "select_option", "check", "uncheck", "clear"));
+
+    /**
+     * 静态预检：每一步的动作存不存在、是不是批里不该有的动作、该带 selector / ref 的带没带、写死的 selector 明显合不合法。
+     * 只看参数，不碰浏览器；带 {@code ${}} 的值要跑的时候才代入，这里不判。返回「第几步（1 起）」「问题」的清单，空 = 都合规
+     */
+    static List<String[]> precheckProblems(BrowserFlow flow) {
+        List<String[]> out = new ArrayList<String[]>();
+        for (int i = 0; i < flow.steps.size(); i++) {
+            JsonElement e = flow.steps.get(i);
+            if (!e.isJsonObject()) continue;   // 形状不对的，BrowserFlow.problems 已经报过
+            JsonObject step = e.getAsJsonObject();
+            String tool = literal(step, "tool"), action = literal(step, "action");
+            // Browser（导航）/ 截图 / 调试这几类由 BrowserFlow.problems 把关；不带 tool 的 open / refresh / back 也是 Browser 的
+            if ((!tool.isEmpty() && !"BrowserAction".equals(tool)) || NAVIGATION.contains(action)) continue;
+            if (action.isEmpty()) continue;
+            String where = "第 " + (i + 1) + " 步";
+            if (NOT_IN_A_BATCH.contains(action))
+                out.add(new String[]{String.valueOf(i + 1), where + "的 action「" + action + "」不能写进批：存档案 / 存流程要用户在确认卡上同意，接管和恢复是停下来等人的事；留给对话里做"});
+            else if (!KNOWN_ACTIONS.contains(action) && !BrowserSession.FORM_ACTIONS.contains(action))
+                out.add(new String[]{String.valueOf(i + 1), where + "的 action「" + action + "」不存在（能写的动作见 BrowserAction(action=\"help\")）"});
+            else {
+                String selector = literal(step, "selector");
+                if (NEEDS_TARGET.contains(action) && selector.isEmpty() && literal(step, "ref").isEmpty())
+                    out.add(new String[]{String.valueOf(i + 1), where + "的 " + action + " 缺 selector（或者快照给的 ref）：没有目标，发出去也只会报错"});
+                else if (obviouslyInvalidSelector(selector))
+                    out.add(new String[]{String.valueOf(i + 1), where + "的 selector「" + clip(selector) + "」不是合法的 CSS 选择器（括号 / 引号没闭合，或者组合符两边是空的）"});
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 写死的 selector 一眼就不是合法 CSS 的样子：XPath、括号 / 中括号 / 引号没闭上、以组合符或逗号开头结尾、组合符 / 逗号两边有空的。
+     * 只拦这些一眼错的，不做完整的 CSS 解析；带 {@code ${}} 的等代入后再说
+     */
+    static boolean obviouslyInvalidSelector(String selector) {
+        String s = selector == null ? "" : selector.trim();
+        if (s.isEmpty() || s.contains("${")) return false;
+        if (s.startsWith("/") || s.startsWith("xpath:") || s.startsWith("xpath=")) return true;
+        int round = 0, square = 0, curly = 0;
+        char quote = 0;
+        StringBuilder segment = new StringBuilder();
+        List<String> parts = new ArrayList<String>();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (quote != 0) {
+                if (c == quote) quote = 0;
+                segment.append(c);
+                continue;
+            }
+            if (c == '"' || c == '\'') { quote = c; segment.append(c); continue; }
+            if (c == '(') round++; else if (c == ')') { if (--round < 0) return true; }
+            else if (c == '[') square++; else if (c == ']') { if (--square < 0) return true; }
+            else if (c == '{') curly++; else if (c == '}') { if (--curly < 0) return true; }
+            if (round == 0 && square == 0 && curly == 0 && (c == ',' || c == '>' || c == '+' || c == '~')) {
+                parts.add(segment.toString()); segment.setLength(0);
+            } else segment.append(c);
+        }
+        if (round != 0 || square != 0 || curly != 0 || quote != 0) return true;
+        parts.add(segment.toString());
+        for (String part : parts) if (part.trim().isEmpty()) return true;
+        return false;
+    }
 
     /** P2 扩展字段开关（测试或批量运行注入；缺省读 BrowserActionTool 绑定或系统属性） */
     BrowserFlowRunner extendedSchema(java.util.function.Supplier<Boolean> supplier) {
@@ -138,6 +229,10 @@ final class BrowserFlowRunner {
                 report.addProperty("noSideEffect", true); report.addProperty("error", ioBad.getMessage()); report.addProperty("step", 0);
                 return report;
             }
+        }
+        if (precheck) {
+            List<String[]> refused = precheckProblems(flow);
+            if (!refused.isEmpty()) return precheckRefused(report, flow, refused);
         }
         Map<String, JsonElement> roots = new LinkedHashMap<String, JsonElement>();
         try {
@@ -274,7 +369,48 @@ final class BrowserFlowRunner {
             return failed(report, flow, -1, problem.getMessage() == null ? problem.toString() : problem.getMessage(), started);
         }
         report.addProperty("elapsedMs", System.currentTimeMillis() - started);
+        report.addProperty("completedSteps", completedSteps(report));
         return report;
+    }
+
+    /** 预检没过：一条命令都没发。报告里写清是哪几步、为什么，completedSteps=0，后面的步骤全部记成没发出 */
+    private JsonObject precheckRefused(JsonObject report, BrowserFlow flow, List<String[]> refused) {
+        JsonArray bad = new JsonArray();
+        List<String> lines = new ArrayList<String>();
+        for (String[] one : refused) {
+            bad.add(new JsonPrimitive(Integer.parseInt(one[0])));
+            lines.add(one[1]);
+        }
+        report.addProperty("status", "failed");
+        report.addProperty("failureClass", "PRECHECK_REFUSED");
+        report.addProperty("noSideEffect", true);
+        report.addProperty("precheck", true);
+        report.add("precheckFailedSteps", bad);
+        report.addProperty("error", "预检没有通过，一步都没有发出：\n- " + String.join("\n- ", lines));
+        int first = Integer.parseInt(refused.get(0)[0]);
+        report.addProperty("step", first);
+        if (flow.steps.get(first - 1).isJsonObject()) report.add("failedStep", flow.steps.get(first - 1));
+        report.addProperty("completedSteps", 0);
+        JsonArray notExecuted = new JsonArray();
+        for (int i = 0; i < flow.steps.size(); i++) {
+            JsonObject skipped = new JsonObject();
+            skipped.addProperty("index", i + 1);
+            skipped.addProperty("status", "not_executed");
+            skipped.addProperty("reason", "预检没有通过，本步骤未发出");
+            skipped.addProperty("ok", false);
+            notExecuted.add(skipped);
+        }
+        report.add("notExecuted", notExecuted);
+        return report;
+    }
+
+    /** 真正做完且成功的步数（报告的 steps 里 ok=true 的那些；没发出的、跳过的都不算） */
+    private static int completedSteps(JsonObject report) {
+        int n = 0;
+        for (JsonElement e : report.getAsJsonArray("steps"))
+            if (e.isJsonObject() && e.getAsJsonObject().has("ok") && !e.getAsJsonObject().get("ok").isJsonNull()
+                    && e.getAsJsonObject().get("ok").getAsBoolean()) n++;
+        return n;
     }
 
     /**
@@ -347,6 +483,7 @@ final class BrowserFlowRunner {
         report.addProperty("status", "failed"); report.addProperty("failureClass", failureClass);
         report.addProperty("error", clip(error)); report.addProperty("elapsedMs", System.currentTimeMillis() - started);
         report.addProperty("step", index + 1);
+        report.addProperty("completedSteps", completedSteps(report));
         if (index >= 0 && flow.steps.get(index).isJsonObject()) report.add("failedStep", flow.steps.get(index));
         JsonArray notExecuted = new JsonArray();
         for (int i = Math.max(0, index + 1); i < flow.steps.size(); i++) {
@@ -441,6 +578,7 @@ final class BrowserFlowRunner {
         report.addProperty("error", clip(error));
         report.addProperty("elapsedMs", System.currentTimeMillis() - started);
         report.addProperty("step", index + 1);
+        report.addProperty("completedSteps", completedSteps(report));
         JsonArray notExecuted = new JsonArray();
         for (int i = Math.max(0, index + 1); i < flow.steps.size(); i++) {
             JsonObject skipped = new JsonObject(); skipped.addProperty("index", i + 1);

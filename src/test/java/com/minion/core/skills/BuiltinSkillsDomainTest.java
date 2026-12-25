@@ -130,6 +130,19 @@ public class BuiltinSkillsDomainTest {
     @Test public void browserAutomationSkillKnowsAboutTheSiteLock() {
         String body = find("browser-automation").instructions;
         assertTrue(body, body.contains("siteLockTimeoutMs") && body.contains("写动作会排队") && body.contains("不要换别的办法绕"));
-        assertTrue(body, body.contains("读动作不排队"));
+        // 2026-12-25 对标优化（B 组）：开关 browser.disciplinePromptV2 出厂 true（BuiltinSkills.all() 默认走这一支），
+        // 并发那句不再写绝对化的「读动作不排队」；2.4.40 的原文只在开关关着的那一支里原样保留
+        assertFalse("默认（disciplinePromptV2=true）不再承诺「读动作不排队」: " + body, body.contains("读动作不排队"));
+        assertTrue(body, body.contains("只读快照 / 状态默认不占用全局写锁") && body.contains("不要停止其他会话"));
+        String legacy = legacyBrowserSkill();
+        assertTrue("开关关着时是 2.4.40 的原文", legacy.contains("siteLockTimeoutMs") && legacy.contains("写动作会排队")
+                && legacy.contains("不要换别的办法绕") && legacy.contains("读动作不排队"));
+    }
+
+    /** browser.disciplinePromptV2=false 那一支的 browser-automation 正文 */
+    private static String legacyBrowserSkill() {
+        for (Skill s : BuiltinSkills.all(false)) if ("browser-automation".equals(s.name)) return s.instructions;
+        fail("缺少内置技能: browser-automation");
+        return null;
     }
 }

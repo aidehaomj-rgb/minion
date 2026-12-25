@@ -55,15 +55,25 @@ public class BrowserActionTool implements Tool {
     public BrowserActionTool(BrowserManager manager,Workspace workspace) { this(manager,workspace,null,null); }
     public BrowserActionTool(BrowserManager manager,Workspace workspace,BrowserTabHandle handle) { this(manager,workspace,handle,null); }
     /** 带上本会话的确认门：危险点击（browser.dangerousPatterns）靠它问用户（内网浏览器方案 BR8） */
-    public BrowserActionTool(BrowserManager manager,Workspace workspace,BrowserTabHandle handle,ConfirmGate confirmGate) { this.fixed=null;this.manager=manager;this.workspace=workspace;this.handle=handle;this.confirmGate=confirmGate; }
+    public BrowserActionTool(BrowserManager manager,Workspace workspace,BrowserTabHandle handle,ConfirmGate confirmGate) {
+        this.fixed=null;this.manager=manager;this.workspace=workspace;this.handle=handle;this.confirmGate=confirmGate;
+        // 内置技能 browser-automation、browser 子 Agent 的提示词、SkillAdmin 拿不到配置实例，读的是各自类里的静态副本：建工具的时候同步一次
+        BrowserConfig live=manager==null?null:manager.config();
+        if(live!=null)live.publishGlobals();
+    }
+    /** 这一次调用用的配置（tools.json 的 browser 段；固定 session 的用法和没接管理器的时候是出厂值） */
+    private BrowserConfig cfg(){return closedLoopConfig();}
     @Override public String name() { return "BrowserAction"; }
     @Override public String description() {
+        // 常驻描述 ≤350 字符（M1SchemaSlimmingTest 守着），R2 的 Schema 预算也只够这么多：这里只留动作分类、安全和「去哪儿看详细的」，
+        // ax_find / ax_subtree / xy_* / paginate / help 的完整清单在 HELP_OVERVIEW 和操作纪律里
         return "浏览器语义动作（只读/写按风险确认）。"
-                + "看/读：status/snapshot/ax_snapshot/extract_content/read_all/table/links/wait*；"
-                + "动：click/type(submit)/upload/paginate/xy_*；"
-                + "管：tabs/flow_*/site_*/ensure_login/help。"
-                + "安全：站点清单外不操作，危险动作需 userConfirmed=true 且确认卡同意，登录/验证码由人处理，上传/回车按确认规则，不绕过确认或接管。"
-                + "详细见技能 browser-automation 或 BrowserAction(action=\"help\", topic=\"form|wait|export|site|flow|visual\")。";
+                + "读：status/ax_snapshot/extract_content/read_all/wait*；"
+                + "动：click/type/upload；"
+                + "管：tabs/flow_*/site_*/ensure_login。"
+                + "安全：站点清单外不操作，危险动作需 userConfirmed=true 且确认卡同意，登录/验证码由人处理，上传/回车按确认规则，不绕过确认或接管；"
+                + "子 Agent 无确认通道，upload、需确认的 site_save 不可用。"
+                + "详见 browser-automation、BrowserAction(action=\"help\", topic=\"discipline|form|wait|export|site|flow|visual\")";
     }
     /** 表单动作（内网浏览器方案 BR5）：说明单独放着，改的时候不至于动到上面那一大段 */
     static final String FORM_HELP = "表单：select_option 选下拉（原生 select 按 value=选项的值或文字，或 index=第几个；带 aria-haspopup / role=combobox 这类下拉语义的自定义下拉会自动点开、等选项（role=option，或展开后才出现的 li/dd）、点中、回读显示文字；一点语义都没有的自定义下拉要带 custom=true；都不是就明确拒绝、不点）；"
@@ -74,7 +84,7 @@ public class BrowserActionTool implements Tool {
             + "type 对 contenteditable 是整段替换，日期框只认 yyyy-mm-dd（datetime-local 是 yyyy-mm-ddThh:mm），别的写法会被拒绝；"
             + "mode=append 接在已有内容后面（光标放到末尾，日期框不支持）；submit=true 始终算高危（输完按一次回车，可能提交表单或发送内容，必须确认）。"
             + "这些动作都回读 value / checked / 显示文字，和预期对不上就明确报错，不会报成成功。级联、树选择、多选标签这类复合控件不在这里硬编码：click 展开 → ax_snapshot 取选项 → click 目标。"
-            + "可选闭环参数（不改 schema 键集）：reobserve=true 时旧 ref/观察过期会先做一次受控重观察、同 frame 唯一候选才换绑执行，歧义拒写不盲点；expectTargetId 绑定目标页签防跨页签误写；回执 closedLoop 块给出 verified/uncertain/not_sent（tools.json browser.postActionReadback / closedLoopDiagnostics 默认开，关掉恢复基线路径）。";
+            + "可选闭环参数：reobserve=true 时旧 ref/观察过期会先做一次受控重观察、同 frame 唯一候选才换绑执行，歧义拒写不盲点；expectTargetId 绑定目标页签、expectedObservationEpoch 绑定观察代数（探测 / 回执里给的 observationEpoch），对不上就不发；回执 closedLoop 块给出 verified/uncertain/not_sent（tools.json browser.postActionReadback / closedLoopDiagnostics 默认开，关掉恢复基线路径）。";
     /** 快照（2026-12-20 对标优化）：说明单独放着 */
     static final String SNAPSHOT_HELP = "快照：ax_snapshot 的每一行带 focused（页面焦点在它上）、in-viewport，能滚的节点带 scrollable up/down（还能滚多少 CSS 像素），树后面列出文档和没有引用的滚动容器；"
             + "页面没跳转时带 diff=true 只取相对上一份的增量（+ 新增、~ 变化、- 消失，没变的 @no_change 只报个数），引用和上一份一样、照常可用，省上下文；"
@@ -109,17 +119,30 @@ public class BrowserActionTool implements Tool {
             + "登录后带 userConfirmed=true、resumeToken（selector 可以不带，用 ensure_login 给过的锚点）调 resume 继续。"
             + "地址看着像登录页时（路径里有 login / sso / cas 这类一段，或主机名以 sso / cas / passport / idp 开头），所有页面动作都会这样停下来；"
             + "status 里的 loginRequired / loginProblem 说明原因。不要替用户填账号密码、不要处理验证码、不要在登录页上想办法绕。";
-    /** 站点并发锁（内网浏览器方案 BR10）：同上 */
-    static final String LOCK_HELP = "并发：开了站点锁（browser.siteLockTimeoutMs > 0）时，同一个站点上另一个会话正在操作，写动作（click / type / select / upload / paginate / 富表单动作）会排队等它做完；"
-            + "等到上限还没轮到就报错（说清哪个站点、等了多久、没有执行），status 的 siteLock 里看得到。报错就稍后重试或先看 status，不要换别的办法绕过去；"
-            + "读动作（status / ax_snapshot / table / links / 截图 / 等待）不排队。";
+    /**
+     * 并发（内网浏览器方案 BR10；2026-12-25 对标优化 P0-2 改成和实际一致的说法）：browser.tabMonitorNarrowing 开着时用的是这一份。
+     * 不写「读动作不排队」这种绝对化的话——工具外面还有执行守卫那一层，读动作等不等是它决定的
+     */
+    static final String LOCK_HELP = "并发：读动作（只读快照 / 状态：status / ax_snapshot / ax_find / table / links / 截图 / 等待）默认不占用全局写锁，别的对话在动页面时也照常能看；"
+            + "写动作按目标页互斥，同一个页签上一次只跑一个。开了站点锁（browser.siteLockTimeoutMs > 0）时，同一个站点上另一个会话正在操作，"
+            + "写动作（click / type / select / upload / paginate / 富表单动作）还会排队等它做完；等到上限还没轮到就报错（说清哪个站点、等了多久、没有执行），"
+            + "status 的 siteLock 里看得到。遇到目标页忙就稍后重试或先看 status，不要停止其他会话，也不要换别的办法绕过去。";
+    /** browser.tabMonitorNarrowing 关着（tools.json 里写 false，或者浏览器连的是直连页面端点）时的实际行为：整次调用占着会话锁，读动作也要排队 */
+    static final String LOCK_HELP_LEGACY = "并发：这个浏览器会话的每次调用排成一队执行，读动作（status / ax_snapshot / table / links / 截图 / 等待）也要等前面的调用做完才轮到；"
+            + "写动作（click / type / select / upload / paginate / 富表单动作）之间同样排队。开了站点锁（browser.siteLockTimeoutMs > 0）时，同一个站点上另一个会话正在操作，"
+            + "写动作还会排队等它做完；等到上限还没轮到就报错（说清哪个站点、等了多久、没有执行），status 的 siteLock 里看得到。"
+            + "报错就稍后重试或先看 status，不要停止其他会话，也不要换别的办法绕过去。";
     /** 站点档案（内网浏览器方案 BR15）：同上 */
-    static final String SITE_HELP = "站点档案：每个内网站点可以存一份「怎么走」的说明（源、入口、常用路径 / 选择器、哪些字样不要点、登录方式、备注），"
+    static final String SITE_HELP = "站点档案：每个内网站点可以存一份「怎么走」的说明（源、入口、常用路径 / 选择器、哪些字样不要点、登录方式、备注、默认超时），"
             + "全局共用、跨项目，存在 <程序目录>/.minion/browser/sites/<id>.json。当前页面有档案时 status / ax_snapshot 里带 site（id / name / notes / denyClickText），"
-            + "页面信息里也会说一句——动手之前先读它的备注和路径，按档案里记的路走。site_list 列出全部；site_get（siteId）看完整的一份（paths / selectors 都在里面）；"
+            + "页面信息里也会说一句——动手之前先读它的备注和路径，按档案里记的路走。site_list 列出全部；site_get（siteId）看完整的一份（paths / selectors / timeouts 都在里面）；"
             + "site_save（site=一份档案，可以只带要改的字段 + siteId）新建 / 修改：新站点不带 id / name / origins 时按当前页面取（主机名 / 页面标题 / 当前源）。"
-            + "site_save 一律要用户在确认卡上同意（先带 userConfirmed=true）——档案里的 denyClickText 会改变以后在这个站点上哪些点击要确认。"
-            + "没带的字段保持原值，带了的整项替换（denyClickText 给空数组 = 清空）。";
+            + "新建档案，或者不带 quickNote 的任何修改（改 name / origins / entryUrl / denyClickText / paths / selectors / login / timeouts / notes），一律要用户在确认卡上同意（先带 userConfirmed=true）——档案里的 denyClickText 会改变以后在这个站点上哪些点击要确认。"
+            + "没带的字段保持原值：paths / selectors 按 key 合并（同名的新值覆盖，没提的旧 key 留着；mode=replace 才是整项替换），denyClickText 带了就是整项替换（给空数组 = 清空）。"
+            + "备注是追加的：appendNote=\"一句话\"（或者 site.notes）会在 notes 末尾加一行带日期的备注，不覆盖旧的。"
+            + "免确认的窄口子 quickNote=true（browser.siteQuickNoteEnabled）：只给已有档案（带 siteId）追加备注，而且当前页面就在这个档案的站点上，才不弹确认卡直接存——后台子 Agent 摸清了走法用它当场记下来；"
+            + "请求里夹带别的字段（denyClickText / origins / 路径 / 选择器……）直接拒绝、不写盘；当前页面不在那个站点上时照旧要走确认。"
+            + "timeouts 是这个站点的默认超时（毫秒，1000–120000；键是动作名，或者 defaultLocatorMs 给所有定位 / 等待类动作兜底），动作没带 timeoutMs 时优先用它。";
     /** 可复用流程（内网浏览器方案 BR16）：同上 */
     static final String FLOW_HELP = "流程：在一个站点上反复要做的同一串步骤，可以存成流程再跑。flow_list 列出；flow_get（flowId）看完整的一份；"
             + "flow_save（flow=一份流程：id / name / site / inputs / steps / outputs / notes，可以只带要改的字段 + flowId）新建 / 修改，一律要用户在确认卡上同意（先带 userConfirmed=true）。"
@@ -133,14 +156,44 @@ public class BrowserActionTool implements Tool {
             + "点击可带 receiptSelector/receiptText；没有回执只说明事件已发送，不代表业务完成。页面变化、旧观察、越界坐标均拒绝，危险字样和原生表单提交照常确认。";
     /** action=help 的主题目录（省略/空白=all；overview 是目录总览） */
     static final List<String> HELP_TOPICS = Collections.unmodifiableList(Arrays.asList(
-            "overview", "all", "form", "wait", "export", "site", "flow", "visual",
+            "overview", "all", "discipline", "form", "wait", "export", "site", "flow", "visual",
             "snapshot", "content", "policy", "login", "lock"));
     private static final String HELP_TOPIC_LIST = String.join(" / ", HELP_TOPICS);
     /** M1：常驻 Schema 只留精简说明，详细参数规范按需通过 action=help 分主题披露 */
-    static final String HELP_OVERVIEW = "BrowserAction 帮助主题：overview（总览）、all（全部）、form（表单）、wait（等待）、export（下载与导出）、site（站点档案）、flow（流程）、visual（视觉坐标）、snapshot（快照）、content（正文与列表）、policy（站点策略与危险动作）、login（登录与接管）、lock（站点并发锁）。"
+    static final String HELP_OVERVIEW = "BrowserAction 帮助主题：overview（总览）、all（全部）、discipline（操作纪律）、form（表单）、wait（等待）、export（下载与导出）、site（站点档案）、flow（流程）、visual（视觉坐标）、snapshot（快照）、content（正文与列表）、policy（站点策略与危险动作）、login（登录与接管）、lock（并发与锁）。"
             + "topic 省略或 all 返回全部说明；详细参数也见技能 browser-automation。\n"
-            + "动作分类：看/读（status/snapshot/ax_snapshot/extract_content/read_all/table/links/wait*/download_*）；写/交互（click/ax_click/type/select_option/check/press_key/upload/paginate/dialog_*/xy_*）；管理（tabs/new_tab/switch_tab/batch/flow_*/site_*/ensure_login/manual_takeover/resume/help）。\n"
+            + "动作分类：看/读（status/snapshot/ax_snapshot/ax_find/ax_subtree/extract_content/read_all/table/links/wait*/download_*）；写/交互（click/type/select/select_option/check/press_key/upload/paginate/dialog_*/xy_*）；管理（tabs/new_tab/switch_tab/batch/flow_*/site_*/ensure_login/manual_takeover/resume/help）。\n"
             + "安全：站点清单外不操作；危险动作需 userConfirmed=true 且在确认卡同意；登录/验证码由人处理；上传、type(submit=true)、press_key 回车等按确认规则执行；不绕过确认、站点锁或人工接管。";
+    /**
+     * 操作纪律（2026-12-25 对标优化 P1-1）：action=help topic=discipline、内置技能 browser-automation、browser 子 Agent 的提示词共用这一份。
+     * 短超时那句跟着 fastLocatorTimeout 说实话：关掉之后默认值是 10000 毫秒
+     */
+    public static String disciplineHelp(boolean fastLocator) {
+        return "【浏览器操作纪律（H2025 / 云擎 / 云享通用）】\n"
+                + "1. 专属标签：每个对话只操作本会话绑定的页签。第一次进入任务或者需要隔离时先 new_tab(value=入口URL)（默认 switch=true，新页签归本会话用），"
+                + "之后不要 switch_tab 到别的对话正在用的页签，也不要改别的对话的标签地址；多对话共用同一个站点时各开各的标签，登录态共享同一个浏览器 profile，通常不用重登。\n"
+                + "2. 快照是唯一事实源：定位元素只看最近一次 ax_snapshot（或者 ax_find / ax_subtree）里的角色、名称、ref 和 in-viewport；"
+                + "truncated=true 时用 ax_find(value=关键词) 或者 ax_subtree(ref=容器的 ref) 缩小范围，不要反复全量拉快照；"
+                + "更不要用 BrowserEval 去枚举 input、遍历 DOM 或者猜 selector 试探（BrowserEval 是高危动作，只留给语义动作做不到的事）。\n"
+                + "3. 定位必须唯一：selector 命中不唯一（matches>1，或者报错说候选不唯一）时，改用快照里的 ref 加对应的 expectedVersion，或者用更完整的 CSS 选择器 / frameSelector 收紧范围；"
+                + "绝不默认点第一个，绝不用 nth-child / first / last 这类位置下标掩盖歧义（页面动态排序之后位置一定错）。\n"
+                + "4. 短超时预算：普通的定位、输入、等待不带 timeoutMs，用工具的默认值（" + (fastLocator ? "3000 毫秒，找不到很快就报超时" : "10000 毫秒")
+                + "）；找不到就停，先看报错里的当前地址再重取快照。"
+                + "只有明确的业务异步结果（云擎 SQL 执行完成、慢查询出数、导出文件就绪）才显式传 timeoutMs=15000~45000，并用具体的业务结果文字做 wait_text / wait_selector(state=visible) 的条件，不用 network_idle 冒充查询完成；"
+                + "站点档案的 timeouts 里记了这个站点的默认值时，不带 timeoutMs 就按它等。\n"
+                + "5. 超时 / 过期不原样重放：遇到 stale_page、stale_ax_snapshot 或者定位超时之后，禁止把刚才的 selector / ref 原封不动再发一遍；"
+                + "先重新 ax_snapshot（或者用 status 核对）确认页面没跳走、目标还是同一个，再发。写动作的报错里没有写明「未执行 / 没有执行」的，可能已经发出去了："
+                + "绝不盲目重发，先看页面回执或者核对服务端结果；带了 reobserve=true 时，工具只会在写之前已经证明没发出、而且候选唯一的时候自动重试一次。\n"
+                + "6. 一个观察周期一个状态变更：每次写动作之后先看回执里的 value / checked / status / 回执，再决定下一步；"
+                + "展开下拉、点树节点、切 Tab 这类会改变后续快照结构的操作一步一步做，不要没看回执就连着猜一串 selector。只有同一个页面上已经逐个验证过的字段录入才考虑 batch。\n"
+                + "7. canvas / 自绘画布才用视觉坐标：云擎 SQL 画布的连线区、算子卡片如果在 ax_snapshot 里只有外层容器的 ref、内部节点看不到，不要反复猜 DOM selector，也不要用 eval 去点 canvas 内部；"
+                + "改用 BrowserScreenshot（可以带 x/y/w/h 局部放大）拿 observationId 和 pageVersion，再用 xy_click / xy_drag / xy_scroll，并带上 observationId 和 expectedVersion；"
+                + "坐标动作照常过危险动作确认，别的地方不要拿坐标代替语义动作。\n"
+                + "8. 登录与人工接管：遇到登录页 / UKey / 验证码先 ensure_login（或者等页面自动暂停），请用户手工登录，不碰密码框和验证码；"
+                + "用户说「我登录了 / 我点了」的时候先用 status 核对锚点和当前地址，再恢复，不凭猜测接着写。";
+    }
+    /** 操作纪律的默认那一份（fastLocatorTimeout 开着） */
+    public static final String DISCIPLINE_HELP = disciplineHelp(true);
     /**
      * 上传会把本机文件发送给站点（always high risk）；type 带 submit=true 会在输完之后按回车（提交/发送语义，always high risk）。
      * press_key 的回车（Enter / Return / NumpadEnter / \r / \n 等所有别名，见 BrowserKeys.isEnterKey）默认高危：
@@ -165,7 +218,9 @@ public class BrowserActionTool implements Tool {
     /** 判定 / 执行统一要求是标量的关键参数（存在且非 null 时必须是 JsonPrimitive） */
     private static final List<String> SCALAR_ARGS = Collections.unmodifiableList(Arrays.asList(
             "action", "key", "submit", "modifiers", "selector", "ref", "expectedVersion", "targetId",
-            "within", "maxChars", "limit", "topic"));
+            "within", "maxChars", "limit", "topic", "reobserve", "expectTargetId", "expectedObservationEpoch",
+            "appendNote", "quickNote", "precheckAll"));
+    private static final String SCALAR_MESSAGE = "BrowserAction 参数类型错误：" + String.join(" / ", SCALAR_ARGS) + " 必须是标量（字符串 / 数字 / 布尔），不能是数组或对象";
 
     private static boolean hasNonScalarArgs(JsonObject args) {
         if (args == null) return false;
@@ -194,9 +249,10 @@ public class BrowserActionTool implements Tool {
         return false;
     }
 
-    /** 只读动作清单：计划回合 / 意图守卫 / StopGate 用它判断没有副作用（help 是纯静态说明，不碰浏览器） */
+    /** 只读动作清单：计划回合 / 意图守卫 / StopGate 用它判断没有副作用（help 是纯静态说明，不碰浏览器）。
+     *  2026-12-25：ax_subtree 和 ax_find 一样只读上一份快照（accessibilitySubtree），以前漏了，总览里把它列进「看 / 读」之后要名副其实 */
     static final List<String> READ_ONLY_ACTIONS = Collections.unmodifiableList(Arrays.asList(
-            "status", "snapshot", "ax_snapshot", "ax_find", "text", "table", "links", "extract_content", "read_all",
+            "status", "snapshot", "ax_snapshot", "ax_find", "ax_subtree", "text", "table", "links", "extract_content", "read_all",
             "scroll", "scroll_into_view", "wait", "wait_selector", "wait_text", "wait_url", "wait_gone",
             "network_idle", "paginate", "tabs", "site_list", "site_get", "flow_list", "flow_get", "download_status",
             "manual_takeover", "help"));
@@ -219,13 +275,18 @@ public class BrowserActionTool implements Tool {
         return "未知 help topic「" + shown + "」；可选值：" + HELP_TOPIC_LIST + "（省略或 all 返回全部说明）";
     }
 
-    /** 纯静态帮助正文（不碰会话、不探测 Chrome、不查页面、不写文件） */
-    static String helpText(String topic) {
+    /** 纯静态帮助正文（不碰会话、不探测 Chrome、不查页面、不写文件）；并发那一段按出厂的开关说（tabMonitorNarrowing 开着） */
+    static String helpText(String topic) { return helpText(topic, true); }
+    /** 同上；{@code narrowing} = browser.tabMonitorNarrowing 现在开没开，决定并发那一段用哪种说法 */
+    static String helpText(String topic, boolean narrowing) {
+        String lock = narrowing ? LOCK_HELP : LOCK_HELP_LEGACY;
         if ("overview".equals(topic)) return HELP_OVERVIEW;
         if ("all".equals(topic)) return HELP_OVERVIEW + "\n\n"
+                + DISCIPLINE_HELP + "\n\n"
                 + CONTENT_HELP + "\n\n" + SNAPSHOT_HELP + "\n\n" + FORM_HELP + "\n\n" + WAIT_HELP + "\n\n"
                 + EXPORT_HELP + "\n\n" + SITE_HELP + "\n\n" + FLOW_HELP + "\n\n" + VISUAL_HELP + "\n\n"
-                + POLICY_HELP + "\n\n" + LOGIN_HELP + "\n\n" + LOCK_HELP;
+                + POLICY_HELP + "\n\n" + LOGIN_HELP + "\n\n" + lock;
+        if ("discipline".equals(topic)) return DISCIPLINE_HELP;
         if ("form".equals(topic)) return FORM_HELP;
         if ("wait".equals(topic)) return WAIT_HELP;
         if ("export".equals(topic)) return EXPORT_HELP;
@@ -236,30 +297,33 @@ public class BrowserActionTool implements Tool {
         if ("content".equals(topic)) return CONTENT_HELP;
         if ("policy".equals(topic)) return POLICY_HELP;
         if ("login".equals(topic)) return LOGIN_HELP;
-        if ("lock".equals(topic)) return LOCK_HELP;
+        if ("lock".equals(topic)) return lock;
         return "";
     }
 
     /** action=help 的纯静态返回：只读、不创建 BrowserSession、不触发 ChromeLauncher.detect / CDP / 确认卡 */
-    private static ToolResult helpResult(JsonObject args) {
+    private ToolResult helpResult(JsonObject args) {
         String raw = riskText(args, "topic").trim();
         String topic = raw.isEmpty() ? "all" : raw.toLowerCase(Locale.ROOT);
         if (!knownHelpTopic(topic))
             return ToolResult.errorWithoutSideEffects(helpTopicError(raw.isEmpty() ? "" : raw.toLowerCase(Locale.ROOT)));
+        BrowserConfig config = closedLoopConfig();
+        String help = "discipline".equals(topic) ? disciplineHelp(config.fastLocatorTimeout)
+                : helpText(topic, config.tabMonitorNarrowing);
         JsonObject out = new JsonObject();
         out.addProperty("action", "help");
         out.addProperty("topic", topic);
         JsonArray topics = new JsonArray();
         for (String t : HELP_TOPICS) topics.add(t);
         out.add("topics", topics);
-        out.addProperty("help", helpText(topic));
+        out.addProperty("help", help);
         return ToolResult.success(out.toString());
     }
 
     /** 输入校验：关键参数不是标量（数组 / 对象）直接拒绝，任何权限判定之前就拦下。 */
     @Override public ValidationResult validateInput(JsonObject args) {
         if (hasNonScalarArgs(args))
-            return ValidationResult.invalid("BrowserAction 参数类型错误：action / key / submit / modifiers / selector / ref / expectedVersion / targetId / within / maxChars / limit / topic 必须是标量（字符串 / 数字 / 布尔），不能是数组或对象");
+            return ValidationResult.invalid(SCALAR_MESSAGE);
         String action = riskText(args, "action").trim().toLowerCase(Locale.ROOT);
         if ("help".equals(action)) {
             String raw = riskText(args, "topic").trim();
@@ -391,32 +455,36 @@ public class BrowserActionTool implements Tool {
         catch (RuntimeException invalid) { return ""; }
     }
 
+    /**
+     * 参数名、类型、默认值见各主题的 help；这里的说明只留一句话（R2 的 Schema 预算很紧，加参数要在同一份里省出来）。
+     * 2026-12-25：补上代码一直在读、Schema 里却没声明的 reobserve / expectTargetId / expectedObservationEpoch，和新增的 appendNote / quickNote / precheckAll
+     */
     @Override public JsonObject schema() {
-        JsonObject s=SchemaGenerator.objectSchema("浏览器语义动作",new String[]{"action","selector","within","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format","siteId","flowId","observationId","x","y","x2","y2","deltaX","deltaY","diff","mode","submit"},new String[]{"action"});
+        JsonObject s=SchemaGenerator.objectSchema("浏览器语义动作",new String[]{"action","selector","within","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format","siteId","flowId","observationId","x","y","x2","y2","deltaX","deltaY","diff","mode","submit","expectTargetId","appendNote"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties");
-        p.getAsJsonObject("action").addProperty("description","动作名；完整动作分类与参数见 action=help（只读静态说明）");
+        p.getAsJsonObject("action").addProperty("description","动作名；见 help");
         JsonObject helpTopic=new JsonObject();helpTopic.addProperty("type","string");
         JsonArray helpTopicEnum=new JsonArray();for(String t:HELP_TOPICS)helpTopicEnum.add(t);helpTopic.add("enum",helpTopicEnum);
-        helpTopic.addProperty("description","help 主题；省略/all 返回全部");
+        helpTopic.addProperty("description","help 主题");
         p.add("topic",helpTopic);
-        for(String k:Arrays.asList("timeoutMs","pages","expectedPages","expectedRecords","firstPage","index","maxResults","maxChars","limit","x","y","x2","y2","deltaX","deltaY")){JsonObject x=new JsonObject();x.addProperty("type","integer");p.add(k,x);}
-        for(String k:Arrays.asList("interactive","userConfirmed","switch","follow","custom","regex","gone","diff","submit")){JsonObject x=new JsonObject();x.addProperty("type","boolean");p.add(k,x);}
-        p.getAsJsonObject("diff").addProperty("description","ax_snapshot 增量；无基线/导航后回全量并注明");
-        p.getAsJsonObject("mode").addProperty("description","type 用：replace（默认，整段换掉）| append（接在已有内容后面）");
-        p.getAsJsonObject("submit").addProperty("description","type 用：true = 输完按一次回车（可能提交表单，要确认）");
-        p.getAsJsonObject("within").addProperty("description","extract_content 的快照 ref 或唯一 CSS 范围");
-        p.getAsJsonObject("maxChars").addProperty("description","extract_content 截断上限，默认 12000");
-        p.getAsJsonObject("limit").addProperty("description","read_all 用：最多返回多少条记录（1–200，默认 50）");
-        JsonObject fields=new JsonObject();fields.addProperty("type","object");fields.addProperty("description","read_all：字段名→{selector,attr=text|href|value}");p.add("fields",fields);
-        JsonObject site=new JsonObject();site.addProperty("type","object");site.addProperty("description","site_save 的站点档案字段，可局部提供");p.add("site",site);
-        JsonObject flow=new JsonObject();flow.addProperty("type","object");flow.addProperty("description","flow_save 的流程定义，可局部提供");p.add("flow",flow);
-        JsonObject flowInputs=new JsonObject();flowInputs.addProperty("type","object");flowInputs.addProperty("description","flow_run 的参数：参数名 → 值（都是字符串）");p.add("inputs",flowInputs);
-        JsonObject steps=new JsonObject();steps.addProperty("type","array");steps.addProperty("description","batch 的 1–20 个顺序步骤；失败即停");
+        for(String k:Arrays.asList("timeoutMs","pages","expectedPages","expectedRecords","firstPage","index","maxResults","maxChars","limit","x","y","x2","y2","deltaX","deltaY","expectedObservationEpoch")){JsonObject x=new JsonObject();x.addProperty("type","integer");p.add(k,x);}
+        for(String k:Arrays.asList("interactive","userConfirmed","switch","follow","custom","regex","gone","diff","submit","reobserve","quickNote","precheckAll")){JsonObject x=new JsonObject();x.addProperty("type","boolean");p.add(k,x);}
+        p.getAsJsonObject("diff").addProperty("description","ax_snapshot 增量");
+        p.getAsJsonObject("mode").addProperty("description","replace 换掉 | append 追加");
+        p.getAsJsonObject("submit").addProperty("description","type：输完按回车");
+        p.getAsJsonObject("within").addProperty("description","extract_content：ref / CSS");
+        p.getAsJsonObject("reobserve").addProperty("description","过期未发出时重观察一次");
+        p.getAsJsonObject("quickNote").addProperty("description","只追加备注时免确认");
+        JsonObject fields=new JsonObject();fields.addProperty("type","object");fields.addProperty("description","read_all：名→{selector,attr=text|href|value}");p.add("fields",fields);
+        JsonObject site=new JsonObject();site.addProperty("type","object");site.addProperty("description","site_save 档案字段");p.add("site",site);
+        JsonObject flow=new JsonObject();flow.addProperty("type","object");flow.addProperty("description","flow_save 流程定义");p.add("flow",flow);
+        JsonObject flowInputs=new JsonObject();flowInputs.addProperty("type","object");flowInputs.addProperty("description","flow_run：参数→值");p.add("inputs",flowInputs);
+        JsonObject steps=new JsonObject();steps.addProperty("type","array");steps.addProperty("description","batch 步骤");
         JsonObject step=new JsonObject();step.addProperty("type","object");steps.add("items",step);p.add("steps",steps); return s;
     }
     @Override public ToolResult execute(JsonObject args) {
         if (hasNonScalarArgs(args))
-            return ToolResult.errorWithoutSideEffects("BrowserAction 参数类型错误：action / key / submit / modifiers / selector / ref / expectedVersion / targetId / within / maxChars / limit / topic 必须是标量（字符串 / 数字 / 布尔），不能是数组或对象；未执行");
+            return ToolResult.errorWithoutSideEffects(SCALAR_MESSAGE + "；未执行");
         String earlyAction = riskText(args, "action").trim().toLowerCase(Locale.ROOT);
         if ("extract_content".equals(earlyAction) || "read_all".equals(earlyAction)) {
             try {
@@ -440,27 +508,81 @@ public class BrowserActionTool implements Tool {
             if ("help".equals(earlyAction)) return helpResult(args);
             BrowserSession session=manager==null?fixed:manager.session();
             if(session==null)return ToolResult.error(BrowserManager.NOT_READY);
-            ToolResult out;
-            synchronized(session){
-                String actionTabId=text(args,"targetId").trim();
-                if(actionTabId.isEmpty()&&handle!=null&&handle.bound())actionTabId=handle.targetId();
-                if(actionTabId.isEmpty())actionTabId=session.currentTabId();
-                // 实际拿去执行的那一份参数：模型给的这一份；reobserve 换绑之后换成重绑的那一份（带新 ref / expectedVersion 和重观察标记）
-                final JsonObject[] executed={args};
-                try{out=BrowserTabHandle.around(handle,BrowserTabHandle.safeLabel(text(args,"action")),()->run(session,args));}
-                catch(Exception e){out=errorResult(e);}
-                if(BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction))
-                    out=closedLoopAfterRun(session,args,earlyAction,out,actionTabId,executed);
-                // 审计（内网浏览器方案 BR8）：一次调用一行摘要；被站点策略 / 危险动作挡下的也记（ok=false）。记的是实际执行的那一份参数
-                BrowserAudit.note(manager,confirmGate,auditedUrl(session,args),name(),executed[0],out.ok);
-            }
-            return out;
+            // tabMonitorNarrowing（2026-12-25 对标优化 P0-2）：开着、而且是扁平连接时，这次调用不再整段占着会话的监视器——
+            // 会话里每一步自己上是短锁，等的那些轮询（定位、等页面、等回执）之间监视器是空着的：只读的 status / 快照、面板上的接管和继续不用排在长动作后面。
+            // 关着、或者浏览器连的是直连页面端点（切页签要断开重连，不能并发）时，照旧整次调用占着会话锁
+            if (narrowedMonitor(session)) return onSession(session, args, earlyAction);
+            synchronized (session) { return onSession(session, args, earlyAction); }
         } finally {
             if (outerStale != null) STALE_OBSERVATION.set(outerStale);
             else STALE_OBSERVATION.remove();
             if (previous != null) ACTIVE_ENTER.set(previous);
             else ACTIVE_ENTER.remove();
         }
+    }
+
+    /** 这次调用要不要放开外层的会话监视器：开关开着，而且浏览器连的是扁平的浏览器级端点 */
+    private boolean narrowedMonitor(BrowserSession session) {
+        if (!cfg().tabMonitorNarrowing) return false;
+        try { return session.isFlatten(); }
+        catch (RuntimeException unknown) { return false; }
+    }
+
+    /**
+     * 一次调用在会话上的全部：执行 → 闭环收尾 → 回执补页签 → 审计。外层占不占会话的监视器由 {@link #execute} 决定
+     */
+    private ToolResult onSession(BrowserSession session, JsonObject args, String earlyAction) {
+        String actionTabId=text(args,"targetId").trim();
+        if(actionTabId.isEmpty()&&handle!=null&&handle.bound())actionTabId=handle.targetId();
+        if(actionTabId.isEmpty())actionTabId=session.currentTabId();
+        // 实际拿去执行的那一份参数：模型给的这一份；reobserve 换绑之后换成重绑的那一份（带新 ref / expectedVersion 和重观察标记）
+        final JsonObject[] executed={args};
+        // 动作真正落在哪个页签上、那时那个页签的地址：在页签上下文里记下来（会话切回原来的页签之前）
+        final String[] actual={"",""};
+        ToolResult out;
+        try{out=BrowserTabHandle.around(handle,BrowserTabHandle.safeLabel(text(args,"action")),()->run(session,args,actual));}
+        catch(Exception e){out=errorResult(e);}
+        if(BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction))
+            out=closedLoopAfterRun(session,args,earlyAction,out,actionTabId,executed);
+        boolean actualTarget=cfg().actionAuditActualTargetUrl;
+        if(actualTarget&&!"new_tab".equals(earlyAction))out=withTarget(out,actual[0]);
+        // 审计（内网浏览器方案 BR8）：一次调用一行摘要；被站点策略 / 危险动作挡下的也记（ok=false）。记的是实际执行的那一份参数
+        BrowserAudit.note(manager,confirmGate,actualTarget?auditUrl(args,actual,session):auditedUrl(session,args),name(),executed[0],out.ok);
+        return out;
+    }
+
+    /** 回执是 JSON 对象时补上这次动作真正落在的页签（已经有 targetId 的不动；不是 JSON 对象的文字回执原样） */
+    static ToolResult withTarget(ToolResult out, String targetId) {
+        if (out == null || out.output == null || targetId == null || targetId.isEmpty()) return out;
+        try {
+            JsonElement parsed = new JsonParser().parseString(out.output);
+            if (!parsed.isJsonObject()) return out;
+            JsonObject obj = parsed.getAsJsonObject();
+            if (obj.has("targetId")) return out;
+            obj.addProperty("targetId", targetId);
+            ToolResult tagged = out.ok ? ToolResult.success(obj.toString())
+                    : out.noSideEffect ? ToolResult.errorWithoutSideEffects(obj.toString()) : ToolResult.error(obj.toString());
+            tagged.images = out.images;
+            tagged.artifacts = out.artifacts;
+            return tagged;
+        } catch (RuntimeException notJson) { return out; }
+    }
+
+    /** 动作真正落在的页签和那时它的地址：在页签上下文里读（onTab 把会话切回原来的页签之前） */
+    private static void remember(BrowserSession s, String[] actual) {
+        try { actual[0] = s.currentTabId(); actual[1] = s.currentPageUrl(); }
+        catch (RuntimeException unknown) { /* 记不到就留着空：审计退回 2.4.40 的取法 */ }
+    }
+
+    /** 审计里记哪个地址（actionAuditActualTargetUrl 开着）：动作真正执行的那个页签当时的地址。new_tab 记它去的那个；
+     *  没落到页签上的（档案、流程）和 close_tab 退回 2.4.40 的取法 */
+    private static String auditUrl(JsonObject a, String[] actual, BrowserSession s) {
+        if ("new_tab".equals(text(a, "action"))) {
+            String want = text(a, "value").trim();
+            if (!want.isEmpty()) return want;
+            return actual[1].isEmpty() ? "about:blank" : actual[1];
+        }
+        return actual[1].isEmpty() ? s.currentPageUrl() : actual[1];
     }
 
     /**
@@ -556,7 +678,7 @@ public class BrowserActionTool implements Tool {
             if(!"reobserve".equals(rebound.getKey()))audited.add(rebound.getKey(),rebound.getValue());
         audited.addProperty("reobserved",true);
         executed[0]=audited;
-        ToolResult out=pageAction(s,next,action);
+        ToolResult out=pageAction(s,next,action,new String[]{"",""});
         if(out.ok)out=markReobserved(out,target);
         return out;
     }
@@ -591,9 +713,10 @@ public class BrowserActionTool implements Tool {
         boolean[] seen = STALE_OBSERVATION.get();
         return seen != null && seen[0];
     }
-    /** 审计里记哪个地址：new_tab 是要去的那个，其余是当前页面的 */
+    /** 审计里记哪个地址（2.4.40 的取法，actionAuditActualTargetUrl 关着时用）：new_tab 是要去的那个，其余是调用结束时当前页面的 */
     private static String auditedUrl(BrowserSession s,JsonObject a){return "new_tab".equals(text(a,"action"))?text(a,"value"):s.currentPageUrl();}
-    private ToolResult run(BrowserSession s,JsonObject a)throws Exception {
+    /** {@code actual}：动作真正落在的页签和那时它的地址，执行中记进去（审计和回执用，见 {@link #onSession}） */
+    private ToolResult run(BrowserSession s,JsonObject a,final String[] actual)throws Exception {
         String action=text(a,"action").toLowerCase(Locale.ROOT),selector=text(a,"selector"),frame=text(a,"frameSelector");
         // 一次性短批次与持久流程共用同一个逐步执行器；里面每一步仍过原工具与嵌套门禁。
         if("batch".equals(action))return batch(s,a);
@@ -612,7 +735,7 @@ public class BrowserActionTool implements Tool {
         // 暂停是按页签记的，页面探测更不能探到别的页签上（2026-12-09 审计 P1 #23）
         if("status".equals(action)||"manual_takeover".equals(action)||"resume".equals(action)||"ensure_login".equals(action)){
             return onBoundTab(s,a,new BrowserSession.TabCall<ToolResult>(){
-                @Override public ToolResult run()throws IOException{
+                @Override public ToolResult run()throws IOException{try{
                     BrowserReliability r=s.reliability();
                     if("status".equals(action)){
                         s.forgetSettledInterrupted();   // 弹窗被用户自己关了：被打断的动作转成带 resumeToken 的暂停，这里才看得到
@@ -648,12 +771,12 @@ public class BrowserActionTool implements Tool {
                         return BrowserReliability.bool(out,"loggedIn")?ok(out):ToolResult.error(out.toString());
                     }
                     return ok(r.resume(a));
-                }
+                }finally{remember(s,actual);}}
             });
         }
-        if("download_status".equals(action))return result(s.downloadStatus(text(a,"guid"),downloadPath(s,a),integer(a,"timeoutMs",10000),this::allowed,backgroundLedger));
+        if("download_status".equals(action))return result(s.downloadStatus(text(a,"guid"),downloadPath(s,a),siteOrLegacy(a,action,s,LEGACY_TIMEOUT_MS),this::allowed,backgroundLedger));
         // 等一个下载到终态（内网浏览器方案 BR7）：和 download_status 一样不看暂停状态——等它、核对它都不再碰页面
-        if("download_wait".equals(action))return result(s.downloadWait(text(a,"guid"),downloadPath(s,a),integer(a,"timeoutMs",10000),this::allowed,backgroundLedger));
+        if("download_wait".equals(action))return result(s.downloadWait(text(a,"guid"),downloadPath(s,a),siteOrLegacy(a,action,s,LEGACY_TIMEOUT_MS),this::allowed,backgroundLedger));
         // 页签管理动作按「本会话绑定的那个页签」的暂停状态把关，页面动作在 onBoundTab 里面（切到绑定的页签之后）把关。
         // 这里以前先查一次会话当前页签的闩锁：当前页签是所有会话共用的，会话 A 暂停了它，
         // 会话 B 在自己没暂停的页签上做什么都被挡（2026-12-10 复核：审计 P1 #23 只修了 onBoundTab 里面那一次）
@@ -662,28 +785,70 @@ public class BrowserActionTool implements Tool {
         if("new_tab".equals(action)){
             s.cursorNavStart("新页签");
             String id=s.createTab(text(a,"value"),latch);
-            String out=id.isEmpty()?"已创建标签页: 完成":"已创建标签页: "+id;
-            // switch=true：新页签直接归本会话用，后面的动作都落在它上面（多 Agent 并行时各用各的页签）
-            if(!id.isEmpty()&&ToolArguments.bool(a,"switch",false)){out+="；"+s.switchTab(id,latch);if(handle!=null)handle.bind(id);}
+            // switch 没显式传时按 browser.newTabSwitchDefault（2026-12-25 对标优化 P0-1，出厂 true）：新页签归本会话用，后面的动作都落在它上面
+            // （多 Agent 并行时各用各的页签）。显式传了 true / false 以调用方为准
+            boolean explicit=a.has("switch")&&!a.get("switch").isJsonNull();
+            boolean sw=ToolArguments.bool(a,"switch",cfg().newTabSwitchDefault);
+            String before=handle!=null&&handle.bound()?handle.targetId():"";
+            JsonObject out=new JsonObject();
+            out.addProperty("action","new_tab");out.addProperty("targetId",id);out.addProperty("created",!id.isEmpty());
+            if(id.isEmpty()){
+                // 直连页面端点的老路径拿不到新页签的 id：切不过去，也没法绑定
+                out.addProperty("switched",false);out.addProperty("bound",false);
+                out.addProperty("message","已创建标签页: 完成（这个连接拿不到新页签的 targetId，没有切过去）");
+            }else if(sw){
+                try{
+                    String switched=s.switchTab(id,latch);
+                    if(handle!=null)handle.bind(id);
+                    actual[0]=id;actual[1]=s.currentPageUrl();
+                    out.addProperty("switched",true);out.addProperty("bound",handle!=null&&handle.bound());
+                    out.addProperty("message","已创建标签页: "+id+"；"+switched);
+                }catch(IOException|RuntimeException refused){
+                    // 新页签已经建出来了，只是没切过去 / 没绑上（内核按页签归属拒绝，或者它一开就关了）：说清楚绑定还落在哪，不报成成功
+                    s.cursorNavDone("新页签没有切换");
+                    out.addProperty("switched",false);out.addProperty("bound",false);
+                    out.addProperty("message","新页签已创建（"+id+"），但没有切换过去："+(refused.getMessage()==null?refused.toString():refused.getMessage()));
+                    out.addProperty("hint",(handle==null?"会话的当前页签没有变":"本会话的页签绑定没有变"+(before.isEmpty()?"":"（仍是 "+before+"）"))
+                            +"；后面的动作不落在新页签上。要它归本会话用，先按报错处理，再 switch_tab（targetId="+id+"）");
+                    return ToolResult.error(out.toString());
+                }
+            }else{
+                out.addProperty("switched",false);out.addProperty("bound",false);
+                out.addProperty("message","已创建标签页: "+id);
+                out.addProperty("hint",(explicit?"switch=false":"browser.newTabSwitchDefault=false")
+                        +"：新页签建好了，本会话的页签绑定没有切过去，后面的动作还落在原来的页签上；要在新页签上操作请 switch_tab（targetId="+id+"）"
+                        +(explicit?"":"，或者 new_tab 时带 switch=true"));
+                actual[0]=id;
+            }
             // 模型开了一个新页签：告诉界面（工作区切到「浏览器」页）；放在绑定之后，面板直接拿到新页签 targetId
             if(!id.isEmpty()&&manager!=null)manager.pageOpened(handle);
             s.agentActions().advanceEpoch("新页签");
             s.cursorNavDone("已打开新页签");
-            return ToolResult.success(out);
+            return ToolResult.success(out.toString());
         }
-        // switch_tab：targetId 原样；或者 opener = 打开它的页签；或者 index = 页签清单里第几个（内网浏览器方案 BR4）
+        // switch_tab：targetId 原样；或者 opener = 打开它的页签；或者 index = 页签清单里第几个（内网浏览器方案 BR4）。
+        // 内核按页签归属拒绝切换时异常从这里带出去（绑定不动、不报成成功），由 execute 转成结果
         if("switch_tab".equals(action)){
             s.cursorNavStart("切换页签");
             String target=s.resolveTabRef(text(a,"targetId"),integer(a,"index",0),text(a,"opener"));
             String out=s.switchTab(target,latch);
             if(handle!=null)handle.bind(target);
+            actual[0]=target;actual[1]=s.currentPageUrl();
             // 切到另一个页签也告诉界面：首次用浏览器/子 Agent 复用已开页签时同样展开工作区并把画面跟过去
             if(!target.isEmpty()&&manager!=null)manager.pageOpened(handle);
             s.agentActions().advanceEpoch("切换页签");
             s.cursorNavDone("已切换页签");
             return ToolResult.success(out);
         }
-        if("close_tab".equals(action))return ToolResult.success(s.closeTab(text(a,"targetId"),latch));
+        if("close_tab".equals(action)){
+            String target=text(a,"targetId").trim();
+            String out=s.closeTab(target,latch);
+            actual[0]=target;
+            // 关掉的是本会话自己绑定的那个页签：绑定还指着它，下一次动作会报「标签页不存在」——先说清楚，免得模型以为还在别的页上
+            if(handle!=null&&handle.bound()&&handle.targetId().equals(target))
+                out+="（这是本会话绑定的页签：后面的动作会报「标签页不存在」，要继续操作请先 new_tab 或 switch_tab）";
+            return ToolResult.success(out);
+        }
         final JsonObject args=a;
         // 页面弹出的 alert / confirm / prompt：处理它（prompt 可带 promptText；被它打断的动作在这里接着做完）。
         // 不看暂停 / 不确定状态——被弹窗打断的点击正留着不确定闩锁，要的就是先处理弹窗
@@ -699,7 +864,7 @@ public class BrowserActionTool implements Tool {
         }
         // 其余动作都落在本会话绑定的页签上；别的会话切页签不会把这里带走。
         // 带了 targetId 时先确认那个页签还在，才把绑定改过去；不存在就报错，原来的绑定不动
-        return pageAction(s,args,pageAction);
+        return pageAction(s,args,pageAction,actual);
     }
 
     /**
@@ -711,7 +876,7 @@ public class BrowserActionTool implements Tool {
      * → ⑥ {@link #onPage}（危险点击确认在它里面）。
      * 这里的任何异常都转成结果往外回（不抛）：写前预检拒绝带 noSideEffect，发出去了之后的失败不带。
      */
-    private ToolResult pageAction(final BrowserSession s, final JsonObject a, final String pageAction) {
+    private ToolResult pageAction(final BrowserSession s, final JsonObject a, final String pageAction, final String[] actual) {
         if (pageAction.contains("click") || "press_key".equals(pageAction))
             s.noteDownloadAction(pageAction, text(a, "targetId").isEmpty() && handle != null && handle.bound() ? handle.targetId() : text(a, "targetId"));
         return onBoundTab(s,a,new BrowserSession.TabCall<ToolResult>(){
@@ -745,7 +910,7 @@ public class BrowserActionTool implements Tool {
                         catch(Exception e){return errorResult(e);}
                     }
                 });
-            }catch(Exception e){return errorResult(e);}}
+            }catch(Exception e){return errorResult(e);}finally{remember(s,actual);}}
         });
     }
     /** 在本会话绑定的页签上跑一次调用（带了 targetId 就落在那个页签上）；异常转成错误结果 */
@@ -756,7 +921,7 @@ public class BrowserActionTool implements Tool {
     private ToolResult onPage(BrowserSession s,JsonObject a)throws Exception {
         String action=text(a,"action").toLowerCase(Locale.ROOT),selector=text(a,"selector"),frame=text(a,"frameSelector");
         BrowserReliability r=s.reliability();
-        if("network_idle".equals(action))return ToolResult.success(s.waitForNetworkIdle(integer(a,"timeoutMs",15000),800));
+        if("network_idle".equals(action))return ToolResult.success(s.waitForNetworkIdle(siteOrLegacy(a,action,s,15000),800));
         if(action.startsWith("xy_")){
             if(!Arrays.asList("xy_click","xy_doubleclick","xy_rightclick","xy_drag","xy_scroll").contains(action))
                 return ToolResult.error("未知视觉动作: "+action);
@@ -775,7 +940,7 @@ public class BrowserActionTool implements Tool {
         if("page_text".equals(action))return ok(s.visiblePageText(integer(a,"maxChars",50000)));
         if("extract_content".equals(action))return ok(BrowserContentExtraction.extract(s,a));
         if("read_all".equals(action))return ok(BrowserReadAll.readAll(s,a));
-        if("wait_text".equals(action)||"wait_url".equals(action))return ok(r.waitAction(action,a));   // 这两个不用 selector（内网浏览器方案 BR6）
+        if("wait_text".equals(action)||"wait_url".equals(action))return ok(r.waitAction(action,timed(a,action,s)));   // 这两个不用 selector（内网浏览器方案 BR6）
         if("scroll".equals(action)){
             int amount=Math.max(-10000,Math.min(integer(a,"value",600),10000));
             // 普通 scroll 以前直接 evaluate 后返回、没有任何光标事件：补上锚点 AIM + SCROLL 事件（锚点优先最近指针位置，否则视口中心）
@@ -809,16 +974,16 @@ public class BrowserActionTool implements Tool {
             return ToolResult.errorWithoutSideEffects("ref 仅支持 click/type/select/hover/scroll_into_view/upload，以及 select_option/check/uncheck/clear/press_key");
         }
         if(selector.isEmpty()){
-            if("press_key".equals(action))return outcome(r.formAction(action,a,null,integer(a,"timeoutMs",10000)));   // 按键发给当前聚焦的元素
+            if("press_key".equals(action))return outcome(r.formAction(action,a,null,siteOrLegacy(a,action,s,LEGACY_TIMEOUT_MS)));   // 按键发给当前聚焦的元素
             return ToolResult.errorWithoutSideEffects(action+" 需要 selector 参数");
         }
-        if(Arrays.asList("wait","wait_selector").contains(action))return ok(BrowserWait.state(a).isEmpty()?r.waitFor(selector,frame,ToolArguments.bool(a,"interactive",true),integer(a,"timeoutMs",10000)):r.waitAction(action,a));   // 带 state 走新的（BR6），不带还是原来的
-        if("wait_gone".equals(action))return ok(r.waitAction(action,a));
-        if(BrowserSession.FORM_ACTIONS.contains(action))return outcome(r.act(action,a));
-        if(Arrays.asList("click","type","select").contains(action)){if("click".equals(action))guardDangerousClick(s,a,false);return outcome(follow(s,a,r.act(action,a)));}
-        if("text".equals(action))return ok(r.waitFor(selector,frame,false,integer(a,"timeoutMs",10000)));
+        if(Arrays.asList("wait","wait_selector").contains(action))return ok(BrowserWait.state(a).isEmpty()?r.waitFor(selector,frame,ToolArguments.bool(a,"interactive",true),waitTimeout(a,action,s)):r.waitAction(action,timed(a,action,s)));   // 带 state 走新的（BR6），不带还是原来的
+        if("wait_gone".equals(action))return ok(r.waitAction(action,timed(a,action,s)));
+        if(BrowserSession.FORM_ACTIONS.contains(action)){locateFirst(s,a,r);return outcome(r.act(action,a));}
+        if(Arrays.asList("click","type","select").contains(action)){if("click".equals(action))guardDangerousClick(s,a,false);locateFirst(s,a,r);return outcome(follow(s,a,r.act(action,a)));}
+        if("text".equals(action))return ok(r.waitFor(selector,frame,false,waitTimeout(a,action,s)));
         if("table".equals(action)||"table_export".equals(action)){
-            r.waitFor(selector,frame,false,integer(a,"timeoutMs",10000));
+            r.waitFor(selector,frame,false,waitTimeout(a,action,s));
             String raw=s.evaluate("(function(){"+BrowserReliability.documentScript(frame)+"var list=deepQueryAll(d,"+js(selector)+");if(list.length!==1)throw Error('表格必须唯一');return Array.prototype.map.call(deepQueryAll(list[0],'tr'),function(r){return Array.prototype.map.call(deepQueryAll(r,'th,td'),function(c){return (c.innerText||'').trim()})})})()");
             if("table".equals(action))return ToolResult.success(raw);
             return exportTable(raw,a);
@@ -834,6 +999,55 @@ public class BrowserActionTool implements Tool {
         if(!policy.dangerProblem().isEmpty())throw new BrowserSession.NotDispatched("browser.dangerousPatterns 配置有误，点击未执行："+policy.dangerProblem());
         BrowserDanger.Hit hit=BrowserDanger.hit(refPath?s.dangerProbeRef(text(a,"ref")):s.dangerProbeSelector(text(a,"selector"),text(a,"frameSelector")));
         if(hit!=null)BrowserDanger.guard(s.currentOrigin(),hit,a,confirmGate,BrowserDanger.sourceOf(hit,s.currentSite()));
+    }
+    /** 普通定位 / 等待的短超时（browser.fastLocatorTimeout 开着时的默认值）和 2.4.40 的原默认 */
+    static final int FAST_TIMEOUT_MS = 3000, LEGACY_TIMEOUT_MS = 10000;
+
+    /**
+     * 没带 timeoutMs 的动作用哪个超时（毫秒，2026-12-25 对标优化 P1-1 / P2-3）。站点档案的 timeouts 里记了就用它（以动作名为键的那一项，其次 defaultLocatorMs；
+     * browser.siteTimeoutsEnabled 关着就忽略），否则是全局默认：browser.fastLocatorTimeout 开着 3000，关着 10000。纯计算；显式传了 timeoutMs 的不经过这里
+     */
+    static int defaultTimeout(String action, BrowserSite site, BrowserConfig config) {
+        if (config.siteTimeoutsEnabled && site != null) {
+            long ms = site.timeoutMs(action);
+            if (ms >= BrowserSite.MIN_TIMEOUT_MS && ms <= BrowserSite.MAX_TIMEOUT_MS) return (int) ms;
+        }
+        return config.fastLocatorTimeout ? FAST_TIMEOUT_MS : LEGACY_TIMEOUT_MS;
+    }
+    /** 定位 / 等待类动作这次的超时：显式传了 timeoutMs 以它为准，否则 {@link #defaultTimeout}（按这个页签当时的站点档案） */
+    private int waitTimeout(JsonObject a, String action, BrowserSession s) {
+        return given(a, "timeoutMs") ? integer(a, "timeoutMs", LEGACY_TIMEOUT_MS) : defaultTimeout(action, s.currentSite(), cfg());
+    }
+    /** 交给 BrowserReliability 的参数：这次的默认超时不是它自己那个 10000 时写进 timeoutMs（它只认参数）。显式传了的、或者就是 10000 的原样给 */
+    private JsonObject timed(JsonObject a, String action, BrowserSession s) {
+        int ms = waitTimeout(a, action, s);
+        if (given(a, "timeoutMs") || ms == LEGACY_TIMEOUT_MS) return a;
+        JsonObject copy = a.deepCopy();
+        copy.addProperty("timeoutMs", ms);
+        return copy;
+    }
+    /** 站点档案给这个动作记的默认超时（browser.siteTimeoutsEnabled 关着、没记 = 0） */
+    private long siteTimeoutOf(String action, BrowserSession s) {
+        if (!cfg().siteTimeoutsEnabled) return 0L;
+        BrowserSite site = s.currentSite();
+        return site == null ? 0L : site.timeoutMs(action);
+    }
+    /** 不走短超时默认的那些动作（下载、翻页、等网络空闲）：显式传了以它为准，站点档案给这个动作记了合法的默认值就用它，否则是原来的 {@code legacy} */
+    private int siteOrLegacy(JsonObject a, String action, BrowserSession s, int legacy) {
+        if (given(a, "timeoutMs")) return integer(a, "timeoutMs", legacy);
+        long ms = siteTimeoutOf(action, s);
+        return ms >= BrowserSite.MIN_TIMEOUT_MS && ms <= BrowserSite.MAX_TIMEOUT_MS ? (int) ms : legacy;
+    }
+    /**
+     * 选择器路径的写动作（click / type / select / 富表单）交给 BrowserReliability.act 之前，先用短超时把目标等出来。
+     * act 里「定位」和「发出去之后等回执 / 等选项」共用同一个 timeoutMs：直接把它调短，慢页面的回执就等不到，多出一堆「结果不确定」的暂停。
+     * 所以这里只把定位的预算缩到 {@link #FAST_TIMEOUT_MS}，act 本身照旧按 10000 发。目标没等到是写前拒绝（带 noSideEffect）。
+     * 显式传了 timeoutMs、站点档案给这个动作记了默认值、或者 fastLocatorTimeout 关着的时候什么都不做
+     */
+    private void locateFirst(BrowserSession s, JsonObject a, BrowserReliability r) throws IOException {
+        if (given(a, "timeoutMs") || !cfg().fastLocatorTimeout || siteTimeoutOf(text(a, "action").toLowerCase(Locale.ROOT), s) > 0) return;
+        try { r.waitFor(text(a, "selector"), text(a, "frameSelector"), true, FAST_TIMEOUT_MS); }
+        catch (IOException notReady) { throw new BrowserSession.NotDispatched(notReady.getMessage()); }
     }
     private void guardDangerousCoordinate(BrowserSession s, JsonObject a, JsonObject target) throws IOException {
         BrowserPolicy policy = s.dangerPolicy();
@@ -863,9 +1077,14 @@ public class BrowserActionTool implements Tool {
         flow = BrowserFlow.normalized(flow);
         List<String> problems = BrowserFlow.problems(flow);
         if (!problems.isEmpty()) return ToolResult.errorWithoutSideEffects("batch 未执行：\n- " + String.join("\n- ", problems));
-        JsonObject report = new BrowserFlowRunner(this, session.sites(), workspace).run(flow, null);
-        return "completed".equals(text(report, "status")) ? ok(report) : ToolResult.error(report.toString());
+        // macroPrecheckV2（2026-12-25 对标优化 P2-1）：发第一条命令之前先把每一步静态预检一遍（动作合不合法、该带 selector 的带没带、
+        // 有没有把确认 / 恢复类的动作写进批里）；有一步不合规就一步都不发。precheckAll=false 只对这一次关掉；开关关着时只做上面那层原有校验
+        boolean precheck = cfg().macroPrecheckV2 && ToolArguments.bool(args, "precheckAll", true);
+        JsonObject report = new BrowserFlowRunner(this, session.sites(), workspace).precheck(precheck).run(flow, null);
+        if ("completed".equals(text(report, "status"))) return ok(report);
+        return BrowserReliability.bool(report, "precheck") ? ToolResult.errorWithoutSideEffects(report.toString()) : ToolResult.error(report.toString());
     }
+    BrowserConfig configOf() { return cfg(); }
 
     // ==================== 站点档案（内网浏览器方案 BR15） ====================
 
@@ -987,28 +1206,41 @@ public class BrowserActionTool implements Tool {
         return out;
     }
     /**
-     * site_save：新建 / 修改一份档案。一律要 userConfirmed=true + 用户在确认卡上点头——档案里的 denyClickText 会改变以后在这个站点上
-     * 哪些点击要确认（方案里只要求改源和 denyClickText 时确认，这里一律确认，更严）。先校验，有问题的不问用户、直接把问题逐条报出来。
-     * siteId 指向已有的档案 = 修改：site 里带了的字段整项替换，没带的保持原值；新站点缺的 id / name / origins 按当前页面取
+     * site_save：新建 / 修改一份档案。不带 quickNote 时一律要 userConfirmed=true + 用户在确认卡上点头——档案里的 denyClickText 会改变以后在这个站点上
+     * 哪些点击要确认。先校验，有问题的不问用户、直接把问题逐条报出来。
+     * siteId 指向已有的档案 = 修改：没带的字段保持原值；paths / selectors 按 key 合并（同名的新值覆盖，没提的旧 key 留着），notes / appendNote 是带日期追加
+     * （2026-12-25 对标优化 P1-2；browser.siteMergeByDefault=false，或者这一次带 mode=replace，才是 2.4.40 的整项替换）；新站点缺的 id / name / origins 按当前页面取。
+     * quickNote=true（browser.siteQuickNoteEnabled）是免确认的窄口子：只给已有档案追加备注、而且当前页面就在这个档案的站点上，才不弹确认卡直接存。
+     * 它放得开是因为 notes 只是说明文字、不参与任何安全闸口（闸口用的是 denyClickText 和 browser.dangerousPatterns），免确认改它不改变任何拦截规则；
+     * origins / denyClickText / 入口这些安全字段永远走确认——请求里夹带了就直接拒绝、不写盘，不悄悄忽略夹带的字段
      */
     private ToolResult siteSave(BrowserSession s,JsonObject a)throws IOException {
         BrowserSiteStore store=s.sites();
         if(store==null)return ToolResult.error(NO_SITE_STORE);
-        if(!a.has("site")||!a.get("site").isJsonObject())
-            return ToolResult.error("site_save 需要 site（一份档案的 JSON 对象：id / name / origins / entryUrl / notes / denyClickText / paths / selectors / login，可以只带要改的字段）");
-        JsonObject patch=a.getAsJsonObject("site");
+        boolean quick=ToolArguments.bool(a,"quickNote",false)&&cfg().siteQuickNoteEnabled;
+        String appendNote=text(a,"appendNote").trim();
+        // site 可以不带：只带 appendNote 追加一句备注的时候用不着它
+        boolean hasSite=a.has("site")&&!a.get("site").isJsonNull();
+        if(hasSite&&!a.get("site").isJsonObject()||!hasSite&&appendNote.isEmpty()&&!quick)
+            return ToolResult.error("site_save 需要 site（一份档案的 JSON 对象：id / name / origins / entryUrl / notes / denyClickText / paths / selectors / login / timeouts，可以只带要改的字段；只追加一句备注可以不带它、只给 appendNote）");
+        JsonObject patch=hasSite?a.getAsJsonObject("site"):new JsonObject();
         String siteId=text(a,"siteId").trim(),patchId=str(patch,"id").trim();
         if(!siteId.isEmpty()&&!patchId.isEmpty()&&!siteId.equals(patchId))
             return ToolResult.error("site_save：site 里的 id（"+patchId+"）和 siteId（"+siteId+"）不一致；档案的 id 就是文件名，不能在这里改（要换显示的名字请带 siteId，只改 name）");
         String id=siteId.isEmpty()?patchId:siteId;
         BrowserSite old=id.isEmpty()?null:store.get(id);
         boolean created=old==null;
+        if(quick){
+            String problem=quickNoteProblem(patch,appendNote,created);
+            if(problem!=null)return ToolResult.errorWithoutSideEffects("站点档案没有保存："+problem);
+        }
         if(id.isEmpty()){
             // 新站点没给 id：按当前页面主机名的第一段（点分十进制的地址整个算，点换成连字符）
             id=hostLabel(pageForDefaults(s,false));
             if(id.isEmpty())return ToolResult.error("site_save：新站点要带 id（小写字母 / 数字 / 下划线 / 连字符，开头是字母或数字），或者先 open 这个站点再存");
             if(store.get(id)!=null)return ToolResult.error("site_save：按当前页面推出的 id「"+id+"」已经有档案了；要改它请带 siteId="+id+"，要另存一份请在 site 里给一个新的 id");
         }
+        boolean merge=quick||mergeMode(a);
         List<String> changed=new ArrayList<String>(),ignored=new ArrayList<String>();
         BrowserSite merged=created?new BrowserSite():old.copy();
         merged.id=id;
@@ -1024,11 +1256,13 @@ public class BrowserActionTool implements Tool {
         }
         if(given(patch,"name")){merged.name=str(patch,"name");changed.add("name");}
         if(given(patch,"entryUrl")){merged.entryUrl=str(patch,"entryUrl");changed.add("entryUrl");}
-        if(given(patch,"notes")){merged.notes=str(patch,"notes");changed.add("notes");}
+        if(given(patch,"notes")){if(merge)appendNoteLine(merged,str(patch,"notes"));else merged.notes=str(patch,"notes");changed.add("notes");}
+        if(!appendNote.isEmpty()){appendNoteLine(merged,appendNote);changed.add("notes");}
         List<String> origins=stringList(patch,"origins");if(origins!=null){merged.origins=origins;changed.add("origins");}
         List<String> deny=stringList(patch,"denyClickText");if(deny!=null){merged.denyClickText=deny;changed.add("denyClickText");}
-        Map<String,String> paths=stringMap(patch,"paths");if(paths!=null){merged.paths=paths;changed.add("paths");}
-        Map<String,String> selectors=stringMap(patch,"selectors");if(selectors!=null){merged.selectors=selectors;changed.add("selectors");}
+        Map<String,String> paths=stringMap(patch,"paths");if(paths!=null){if(merge)merged.paths.putAll(paths);else merged.paths=paths;changed.add("paths");}
+        Map<String,String> selectors=stringMap(patch,"selectors");if(selectors!=null){if(merge)merged.selectors.putAll(selectors);else merged.selectors=selectors;changed.add("selectors");}
+        Map<String,Long> timeouts=longMap(patch,"timeouts");if(timeouts!=null){if(merge)merged.timeouts.putAll(timeouts);else merged.timeouts=timeouts;changed.add("timeouts");}
         if(patch.has("login")){merged.login=patch.get("login").isJsonNull()?null:loginOf(patch.get("login"));changed.add("login");}
         for(Map.Entry<String,JsonElement> e:patch.entrySet())
             if(!SITE_FIELDS.contains(e.getKey()))ignored.add(e.getKey());
@@ -1038,21 +1272,100 @@ public class BrowserActionTool implements Tool {
         String what=(created?"新建站点档案「":"修改站点档案「")+clean.title()+"」："+String.join("、",clean.origins)
                 +(clean.denyClickText.isEmpty()?"":"；不要点的字样："+String.join("、",clean.denyClickText))
                 +(created?"":"；改的字段："+String.join("、",changed))+"。存在 "+store.fileOf(merged.id);
-        if(!ToolArguments.bool(a,"userConfirmed",false))
-            return ToolResult.error("站点档案没有保存："+what+"。先向用户说明——尤其是 denyClickText，它决定以后在这个站点上哪些点击要用户确认——取得同意后带 userConfirmed=true 重新调用（会弹确认卡，由用户决定）");
-        if(confirmGate==null)return ToolResult.error("站点档案没有保存："+what+"。这个会话没有用户确认通道");
-        if(!confirmGate.check(BrowserDanger.card(what),new JsonObject()))
-            return ToolResult.error("站点档案没有保存："+what+"。用户没有确认，或者当前运行环境没有确认通道");
+        // quickNote 免确认的条件：只追加备注（上面已经保证），而且当前页面就在这个档案的站点上——不把别的站点的经验写到错站的档案里。
+        // 页面不在（或者认不出页面）时不当免确认，照旧走下面的确认
+        String page=quick?boundPageUrl(s):"";
+        boolean free=quick&&clean.covers(page);
+        if(!free){
+            if(!ToolArguments.bool(a,"userConfirmed",false))
+                return ToolResult.error("站点档案没有保存："+what+"。先向用户说明——尤其是 denyClickText，它决定以后在这个站点上哪些点击要用户确认——取得同意后带 userConfirmed=true 重新调用（会弹确认卡，由用户决定）"
+                        +(quick?"。quickNote 免确认只用在当前页面就是这个档案的站点的时候；现在的页面不是（"+(page.isEmpty()?"认不出当前页面":page)+"），所以照旧要确认":""));
+            if(confirmGate==null)return ToolResult.error("站点档案没有保存："+what+"。这个会话没有用户确认通道");
+            if(!confirmGate.check(BrowserDanger.card(what),new JsonObject()))
+                return ToolResult.error("站点档案没有保存："+what+"。用户没有确认，或者当前运行环境没有确认通道");
+        }
         store.save(merged);
         JsonObject out=new JsonObject();
         out.addProperty("saved",true);out.addProperty("created",created);
+        if(quick){out.addProperty("quickNote",true);out.addProperty("confirmed",!free);}
         out.add("changed",strings(changed));out.add("ignored",strings(ignored));
         out.add("site",siteJson(store.get(merged.id),store));
-        out.addProperty("hint","下一次 status / ax_snapshot 就带它的摘要；要改再带 siteId="+merged.id);
+        if(free){
+            String source=confirmGate==null?batchP2SessionId():confirmGate.sessionId();
+            out.addProperty("sourceSession",source);
+            noteQuickSave(source,page,a);
+            out.addProperty("hint","免确认追加的备注已经存下，下一次 status / ax_snapshot 就带它的摘要（摘要只取前 600 字，完整的用 site_get）");
+        }else out.addProperty("hint","下一次 status / ax_snapshot 就带它的摘要；要改再带 siteId="+merged.id);
         return ok(out);
     }
+    /** 这次 site_save 按不按 key 合并：带了 mode 就听它的（append = 合并，replace = 2.4.40 的整项替换），没带按 browser.siteMergeByDefault */
+    private boolean mergeMode(JsonObject a){
+        String mode=text(a,"mode").trim().toLowerCase(Locale.ROOT);
+        return "append".equals(mode)||("replace".equals(mode)?false:cfg().siteMergeByDefault);
+    }
+    /** 在备注末尾加一行带日期的；这一行已经在里面了就不再加（同一句话重复提交不堆叠）；空白的备注不加 */
+    private static void appendNoteLine(BrowserSite site,String note){
+        String text=note==null?"":note.trim();
+        if(text.isEmpty())return;
+        String line="["+java.time.LocalDate.now()+"] "+text;
+        String notes=site.notes==null?"":site.notes;
+        for(String have:notes.split("\n"))if(have.equals(line))return;
+        site.notes=(notes.trim().isEmpty()?"":notes.replaceAll("\\s+\\z","")+"\n")+line;
+    }
+    /** quickNote 免确认只放行备注；这是它不放行的情形（一句说明；没有问题 = null） */
+    private static String quickNoteProblem(JsonObject patch,String appendNote,boolean created){
+        if(created)return "quickNote 只能给已有的档案追加备注（带 siteId）；新建档案要用户在确认卡上同意——去掉 quickNote、带 userConfirmed=true 重新调用";
+        for(Map.Entry<String,JsonElement> e:patch.entrySet()){
+            String key=e.getKey();
+            if("id".equals(key)||"notes".equals(key)||e.getValue()==null||e.getValue().isJsonNull())continue;
+            return "quickNote 只能追加备注，这次还带了「"+key+"」"+(Arrays.asList("origins","denyClickText","entryUrl").contains(key)
+                    ?"——它是安全字段，改它一定要用户在确认卡上同意":"")
+                    +"；没有保存，也没有忽略它。只追加备注就去掉这个字段；要改它请不带 quickNote、带 userConfirmed=true 走确认";
+        }
+        if(appendNote.isEmpty()&&!given(patch,"notes"))return "quickNote 要带 appendNote（或者 site 里的 notes）：要追加的那句备注";
+        return null;
+    }
+    /**
+     * 这个会话绑定的那个页签现在的地址（给 quickNote 认「当前页面在不在档案的站点上」）：不连接、不启动浏览器、不探页面。
+     * 扁平连接下按绑定的 targetId 问调试端点的页签清单；问不到、没绑页签、或者直连连接，退回老的取法（会话正落在绑定的页签上时才算它当时的地址）
+     */
+    private String boundPageUrl(BrowserSession s){
+        if(handle!=null&&handle.bound()&&s.isFlatten()){
+            try{for(String[] row:s.tabSummaries())if(row.length>2&&handle.targetId().equals(row[0]))return row[2];}
+            catch(IOException|RuntimeException unreachable){/* 端点问不到：按下面的老取法 */}
+        }
+        return pageForDefaults(s,false);
+    }
+    /** 没有确认门的那种会话（后台子 Agent）免确认写进去的备注：execute 里照常的那行审计不带会话号，这里另留一行写明是哪个会话写的（地址只记源） */
+    private void noteQuickSave(String source,String page,JsonObject a){
+        if(confirmGate!=null||manager==null)return;
+        BrowserAudit audit=manager.audit();
+        if(audit==null)return;
+        JsonObject args=new JsonObject();
+        args.addProperty("action","site_save");args.addProperty("quickNote",true);
+        args.addProperty("siteId",text(a,"siteId"));args.addProperty("targetId",boundTargetId());
+        audit.record(source,BrowserPolicy.originOf(page),"BrowserAction.siteNote",args,true);
+    }
     /** site 里认得的字段；别的不报错，回在 ignored 里 */
-    private static final List<String> SITE_FIELDS=Arrays.asList("id","name","origins","entryUrl","notes","denyClickText","paths","selectors","login");
+    private static final List<String> SITE_FIELDS=Arrays.asList("id","name","origins","entryUrl","notes","denyClickText","paths","selectors","login","timeouts");
+    /** 毫秒数表（timeouts）；没带 = null；不是整数抛 IOException 说清是哪一项（范围由 BrowserSite.problems 判） */
+    private static Map<String,Long> longMap(JsonObject o,String k)throws IOException{
+        JsonElement v=o.get(k);
+        if(v==null||v.isJsonNull())return null;
+        if(!v.isJsonObject())throw new IOException("site 里的 "+k+" 要是对象（动作名 → 毫秒数）");
+        Map<String,Long> out=new LinkedHashMap<String,Long>();
+        for(Map.Entry<String,JsonElement> e:v.getAsJsonObject().entrySet()){
+            JsonElement value=e.getValue();
+            long ms;
+            try{
+                if(value==null||!value.isJsonPrimitive()||!value.getAsJsonPrimitive().isNumber())throw new NumberFormatException("不是数字");
+                double exact=value.getAsDouble();ms=value.getAsLong();
+                if(exact!=ms)throw new NumberFormatException("不是整数");
+            }catch(NumberFormatException notWhole){throw new IOException("site 里的 "+k+" 的「"+e.getKey()+"」要是整数毫秒（1000–120000）");}
+            out.put(e.getKey(),ms);
+        }
+        return out;
+    }
     /** site_save 按当前页面取默认值时看哪个页面：没绑页签、或固定 session 的用法 = 会话当前的页签（工具第一次用时就落在它上面）；绑了就只在会话正落在那个页签上时才算。不连接、不启动浏览器 */
     private String pageForDefaults(BrowserSession s,boolean title){
         if(handle!=null&&handle.bound()&&!handle.targetId().equals(s.currentTabId()))return "";
@@ -1176,7 +1489,7 @@ public class BrowserActionTool implements Tool {
         }
         if(receipt.isEmpty()){s.reliability().finishUncertain();return ToolResult.success(selected);}
         JsonObject observed;
-        try{observed=s.receiptWait(a,receipt,integer(a,"timeoutMs",10000));}
+        try{observed=s.receiptWait(a,receipt,siteOrLegacy(a,"upload",s,LEGACY_TIMEOUT_MS));}
         catch(IOException|RuntimeException e){
             // 回执没等到：不能让模型当成「没传」再来一遍。挂上暂停，给人工一个 resumeToken
             // （ref 路径的不确定闩锁在 accessibilityAction 里选完文件就解开了，这里不补就一直没有）
@@ -1199,7 +1512,7 @@ public class BrowserActionTool implements Tool {
         guardPaginateNext(s,next,frame);   // 翻页按钮命中危险动作：动页面之前就拒绝（内网浏览器方案 BR8）
         String capture="(function(){"+BrowserReliability.documentScript(frame)
             +"var cs=deepQueryAll(d,"+js(container)+");if(cs.length!==1)throw Error('容器必须唯一');var rr=deepQueryAll(cs[0],"+js(row)+");if(rr.length>10000)throw Error('单页超过10000行');var rows=Array.prototype.map.call(rr,function(r){var kk="+(key.isEmpty()?"[r]":"deepQueryAll(r,"+js(key)+")")+";if(kk.length!==1)throw Error('行主键必须唯一匹配');return {key:String("+(attribute.isEmpty()?"kk[0].innerText||kk[0].textContent||''":"kk[0].getAttribute("+js(attribute)+")||''")+").trim(),text:String(r.innerText||r.textContent||'').trim(),cells:Array.prototype.map.call(deepQueryAll(r,'th,td'),function(c){return (c.innerText||'').trim()})}});var hh=Array.prototype.map.call(deepQueryAll(cs[0],'tr th'),function(c){return (c.innerText||'').trim()});var mm="+(marker.isEmpty()?"[]":"deepQueryAll(d,"+js(marker)+")")+";if(mm.length>1)throw Error('页标识必须唯一');return {url:d.location.href,marker:mm.length?String(mm[0].innerText||mm[0].textContent||'').trim():'',header:hh,rows:rows};})()";
-        PaginationEvidence evidence=new PaginationEvidence();int max=Math.max(1,Math.min(integer(a,"pages",5),100)),timeout=integer(a,"timeoutMs",10000),bytes=0;boolean exhausted=false;
+        PaginationEvidence evidence=new PaginationEvidence();int max=Math.max(1,Math.min(integer(a,"pages",5),100)),timeout=siteOrLegacy(a,"paginate",s,LEGACY_TIMEOUT_MS),bytes=0;boolean exhausted=false;
         for(int i=0;i<max;i++){
             s.reliability().waitFor(container,frame,false,timeout);
             JsonObject page=BrowserReliability.object(s.inspect(capture));bytes+=page.toString().length();if(bytes>8*1024*1024)throw new IOException("分页证据超过8MB上限");

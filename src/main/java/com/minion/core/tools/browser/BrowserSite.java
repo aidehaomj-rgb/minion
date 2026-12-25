@@ -20,7 +20,11 @@ public final class BrowserSite {
     /** id：小写字母、数字、下划线、连字符，开头是字母或数字（和存放处的文件名是同一个规矩） */
     static final Pattern ID = BrowserJsonStore.ID;
     static final int MAX_NAME = 80, MAX_NOTES = 4000, MAX_ENTRIES = 50, MAX_KEY = 40, MAX_PATH = 300, MAX_SELECTOR = 200,
-            MAX_DENY = 40, MAX_LOGIN_ITEM = 120, MAX_LOGIN_ENTRIES = 20, MAX_MODE = 20;
+            MAX_DENY = 40, MAX_LOGIN_ITEM = 120, MAX_LOGIN_ENTRIES = 20, MAX_MODE = 20, MAX_TIMEOUTS = 20;
+    /** 站点默认超时（毫秒）的合法范围：再短区分不出「没找到」和网络抖动，再长不如让模型显式传 timeoutMs */
+    public static final long MIN_TIMEOUT_MS = 1000L, MAX_TIMEOUT_MS = 120000L;
+    /** timeouts 里给所有定位 / 等待类动作兜底的那一项；别的键是动作名（wait_text / paginate / download_wait …）或给人看的说明 */
+    public static final String DEFAULT_LOCATOR_TIMEOUT = "defaultLocatorMs";
 
     public String id = "", name = "", entryUrl = "", notes = "", updatedAt = "";
     /** 这个站点包含的源（scheme://host[:port]，已规范化：默认端口不写）；至少一个 */
@@ -31,6 +35,12 @@ public final class BrowserSite {
     public Map<String, String> paths = new LinkedHashMap<String, String>();
     /** 常用控件的名字 → CSS 选择器 */
     public Map<String, String> selectors = new LinkedHashMap<String, String>();
+    /**
+     * 这个站点的默认超时（毫秒，1000–120000）：动作没带 timeoutMs 时用它。键是动作名（wait_text / paginate / download_wait …）、
+     * {@link #DEFAULT_LOCATOR_TIMEOUT}（所有定位 / 等待类动作的兜底），或者只是记下来的说明（sqlRunMs / exportMs 这类）。
+     * 读它的是 BrowserActionTool（browser.siteTimeoutsEnabled）
+     */
+    public Map<String, Long> timeouts = new LinkedHashMap<String, Long>();
     public Login login;
 
     /** 登录方式：sso / form / ukey / none；只是记下来给人看，登录检测仍按 BR9 自己的规则 */
@@ -46,6 +56,19 @@ public final class BrowserSite {
         return !origin.isEmpty() && origins != null && origins.contains(origin);
     }
 
+    /**
+     * 这个动作在这个站点上的默认超时（毫秒）：先找以动作名为键的那一项，再找 {@link #DEFAULT_LOCATOR_TIMEOUT}；都没记 = 0。
+     * 只读表，不改任何东西
+     */
+    public long timeoutMs(String action) {
+        Map<String, Long> table = timeouts;
+        if (table == null || action == null || action.isEmpty()) return 0L;
+        Long byAction = table.get(action);
+        if (byAction != null) return byAction;
+        Long generic = table.get(DEFAULT_LOCATOR_TIMEOUT);
+        return generic == null ? 0L : generic;
+    }
+
     /** 一份深拷贝（改它不影响原来那份） */
     public BrowserSite copy() {
         BrowserSite out = new BrowserSite();
@@ -54,6 +77,7 @@ public final class BrowserSite {
         out.denyClickText = new ArrayList<String>(denyClickText == null ? new ArrayList<String>() : denyClickText);
         out.paths = new LinkedHashMap<String, String>(paths == null ? new LinkedHashMap<String, String>() : paths);
         out.selectors = new LinkedHashMap<String, String>(selectors == null ? new LinkedHashMap<String, String>() : selectors);
+        out.timeouts = new LinkedHashMap<String, Long>(timeouts == null ? new LinkedHashMap<String, Long>() : timeouts);
         if (login != null) {
             out.login = new Login();
             out.login.mode = login.mode;
@@ -90,6 +114,7 @@ public final class BrowserSite {
         if (s.notes.length() > MAX_NOTES) out.add("notes 最长 " + MAX_NOTES + " 个字符（现在 " + s.notes.length() + "）");
         out.addAll(mapProblems("paths", s.paths, MAX_PATH, true));
         out.addAll(mapProblems("selectors", s.selectors, MAX_SELECTOR, false));
+        out.addAll(timeoutProblems(s.timeouts));
         if (s.denyClickText.size() > MAX_ENTRIES) out.add("denyClickText 最多 " + MAX_ENTRIES + " 项");
         int i = 0;
         for (String word : s.denyClickText) {
@@ -126,6 +151,24 @@ public final class BrowserSite {
                 if (value.length() > maxValue) out.add(field + "「" + brief(key) + "」的值最长 " + maxValue + " 个字符");
                 if (pathValue && !value.startsWith("/")) out.add(field + "「" + brief(key) + "」的值要以 / 开头（站内路径）");
             }
+        }
+        return out;
+    }
+
+    /** 超出 1000–120000 毫秒的不让存：档案里的默认值悄悄把动作等上几分钟，比报错更难发现。各项都已去空白、都不为 null */
+    private static List<String> timeoutProblems(Map<String, Long> timeouts) {
+        List<String> out = new ArrayList<String>();
+        if (timeouts.size() > MAX_TIMEOUTS) out.add("timeouts 最多 " + MAX_TIMEOUTS + " 项");
+        int i = 0;
+        for (Map.Entry<String, Long> e : timeouts.entrySet()) {
+            i++;
+            String key = e.getKey();
+            Long value = e.getValue();
+            if (key.isEmpty()) out.add("timeouts 第 " + i + " 项的名字是空的");
+            else if (key.length() > MAX_KEY) out.add("timeouts 第 " + i + " 项的名字最长 " + MAX_KEY + " 个字符");
+            if (value == null) out.add("timeouts「" + brief(key) + "」的值是空的");
+            else if (value < MIN_TIMEOUT_MS || value > MAX_TIMEOUT_MS)
+                out.add("timeouts「" + brief(key) + "」的值得在 " + MIN_TIMEOUT_MS + "–" + MAX_TIMEOUT_MS + " 之间（毫秒，现在是 " + value + "）");
         }
         return out;
     }
@@ -169,6 +212,8 @@ public final class BrowserSite {
         out.denyClickText = cutAll(in.denyClickText);
         out.paths = cutMap(in.paths);
         out.selectors = cutMap(in.selectors);
+        out.timeouts = new LinkedHashMap<String, Long>();
+        if (in.timeouts != null) for (Map.Entry<String, Long> e : in.timeouts.entrySet()) out.timeouts.put(cut(e.getKey()), e.getValue());
         if (in.login != null) {
             out.login = new Login();
             out.login.mode = cut(in.login.mode);

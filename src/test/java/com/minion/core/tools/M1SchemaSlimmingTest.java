@@ -96,14 +96,19 @@ public class M1SchemaSlimmingTest {
                 "key", "modifiers", "state", "format", "siteId", "flowId", "observationId", "x", "y", "x2", "y2",
                 "deltaX", "deltaY", "diff", "mode", "submit", "timeoutMs", "pages", "expectedPages", "expectedRecords",
                 "firstPage", "index", "maxResults", "maxChars", "limit", "interactive", "userConfirmed", "switch",
-                "follow", "custom", "regex", "gone", "fields", "site", "flow", "inputs", "steps", "topic"));
+                "follow", "custom", "regex", "gone", "fields", "site", "flow", "inputs", "steps", "topic",
+                // 2026-12-25 对标优化（B 组）：代码一直在读、Schema 里没声明的三个闭环参数，和新增的 appendNote / quickNote / precheckAll
+                "reobserve", "expectTargetId", "expectedObservationEpoch", "appendNote", "quickNote", "precheckAll"));
         assertEquals(expectedBrowser, names(browser));
         JsonObject bp = browser.getAsJsonObject("properties");
         for (String k : Arrays.asList("timeoutMs", "pages", "expectedPages", "expectedRecords", "firstPage", "index",
-                "maxResults", "maxChars", "limit", "x", "y", "x2", "y2", "deltaX", "deltaY"))
+                "maxResults", "maxChars", "limit", "x", "y", "x2", "y2", "deltaX", "deltaY", "expectedObservationEpoch"))
             assertEquals(k, "integer", bp.getAsJsonObject(k).get("type").getAsString());
-        for (String k : Arrays.asList("interactive", "userConfirmed", "switch", "follow", "custom", "regex", "gone", "diff", "submit"))
+        for (String k : Arrays.asList("interactive", "userConfirmed", "switch", "follow", "custom", "regex", "gone", "diff", "submit",
+                "reobserve", "quickNote", "precheckAll"))
             assertEquals(k, "boolean", bp.getAsJsonObject(k).get("type").getAsString());
+        for (String k : Arrays.asList("expectTargetId", "appendNote"))
+            assertEquals(k, "string", bp.getAsJsonObject(k).get("type").getAsString());
         for (String k : Arrays.asList("fields", "site", "flow", "inputs"))
             assertEquals(k, "object", bp.getAsJsonObject(k).get("type").getAsString());
         assertEquals("array", bp.getAsJsonObject("steps").get("type").getAsString());

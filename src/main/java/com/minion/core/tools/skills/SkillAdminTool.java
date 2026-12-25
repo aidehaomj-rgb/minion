@@ -41,6 +41,13 @@ import java.util.zip.ZipOutputStream;
 /** Local skill lifecycle management. Changes take effect in a newly created session. */
 public final class SkillAdminTool implements Tool {
     private static final long MAX_SKILL_BYTES = 10L * 1024 * 1024;
+    /** 按小节一次最多追加多少字符（技能正文是说明文字，不是数据 dump） */
+    static final int MAX_SECTION_CHARS = 100000;
+    /**
+     * update 带 section 时按小节追加（2026-12-25 对标优化 P2-2）：开关是 tools.json 的 browser.skillAdminAppendEnabled，出厂 true。
+     * 这个工具在装配时拿不到配置实例，读的是这里的静态副本（BrowserConfig 同步过来）；关着的时候带了 section 直接拒绝，不悄悄改成整篇覆盖
+     */
+    public static volatile boolean appendEnabled = true;
     private final Path root;
     private final Workspace workspace;
     private final Path history;
@@ -59,9 +66,11 @@ public final class SkillAdminTool implements Tool {
     }
     @Override public JsonObject schema() {
         JsonObject schema=SchemaGenerator.objectSchema("技能管理、导入导出、版本回退与金样例",
-                new String[]{"action","name","description","content","path","resourcePaths","outputPath","version","data"},new String[]{"action"});
-        schema.getAsJsonObject("properties").getAsJsonObject("data").addProperty("description",
-                "golden:{cases:[{name,input,expectedContains:[必须出现的文字],requiredTools:[可选工具名]}]}，最多100例；保存并校验数据，不代表已经执行模型评测");
+                new String[]{"action","name","description","content","section","path","resourcePaths","outputPath","version","data"},new String[]{"action"});
+        JsonObject properties=schema.getAsJsonObject("properties");
+        properties.getAsJsonObject("data").addProperty("description",
+                "golden:{cases:[{name,input,expectedContains:[必出现的文字],requiredTools:[可选工具名]}]}");
+        properties.getAsJsonObject("section").addProperty("description","update：追加到该小节末尾");
         return schema;
     }
     @Override public boolean isHighRisk(JsonObject args) {
@@ -109,6 +118,8 @@ public final class SkillAdminTool implements Tool {
     private ToolResult save(String action,String name,Path dir,Path file,Path disabled,JsonObject args)throws Exception {
         if(("create".equals(action)||"capture".equals(action))&&Files.exists(file))return ToolResult.error("技能已存在: "+name+"；如需覆盖请使用 update");
         String content=text(args,"content");if(content.trim().isEmpty())return ToolResult.error(action+" 缺少 content");
+        String section=sectionOf(text(args,"section"));
+        if(!section.isEmpty())return appendSection(action,name,dir,file,section,content);
         String description=text(args,"description").replace("\n"," ").trim();
         if("capture".equals(action)&&description.isEmpty())return ToolResult.error("capture 缺少 description（必须说明以后何时调用）");
         List<Path> resources=resourcePaths(text(args,"resourcePaths"));String version=Files.exists(dir)?backup(name,dir,action):"";
@@ -127,6 +138,100 @@ public final class SkillAdminTool implements Tool {
         AtomicFiles.writeText(file,body,StandardCharsets.UTF_8);Files.deleteIfExists(disabled);int copied=copyResources(resources,dir.resolve("assets"));
         return ToolResult.success("已保存技能: "+file+(copied>0?"；已收录 "+copied+" 个资源文件":"")
                 +(version.isEmpty()?"":"；修改前版本: "+version)+"。请用validate/audit校验，新建会话后生效");
+    }
+    /**
+     * 按小节追加（2026-12-25 对标优化 P2-2）：content 接到「## section」小节的末尾；没有这个小节就在文件末尾新建。
+     * frontmatter 和别的小节一个字节不动（只改正文里要动的那一处），照旧先备份到 history、再原子写回，回退走原来的 rollback
+     */
+    private ToolResult appendSection(String action,String name,Path dir,Path file,String section,String content)throws Exception {
+        if(!appendEnabled)return ToolResult.error("按小节追加没有启用（browser.skillAdminAppendEnabled=false），没有保存；要整篇替换请去掉 section");
+        if(!Files.isRegularFile(file))return ToolResult.error("按小节追加只能用在已有的技能上（"+name+" 还没有 SKILL.md）；新建请去掉 section");
+        if(content.length()>MAX_SECTION_CHARS)return ToolResult.error("按小节一次最多追加 "+MAX_SECTION_CHARS+" 个字符（现在 "+content.length()+"）");
+        String existing=new String(Files.readAllBytes(file),StandardCharsets.UTF_8);
+        int bodyStart=bodyStartOf(existing);
+        String body=existing.substring(bodyStart);
+        boolean found=findSection(body,section)!=null;
+        String version=backup(name,dir,action);
+        AtomicFiles.writeText(file,existing.substring(0,bodyStart)+appendToSection(body,section,content),StandardCharsets.UTF_8);
+        return ToolResult.success((found?"已追加到技能 ":"技能 "+name+" 里没有这个小节，已在末尾新建并追加到 ")+name+" 的小节「"+section+"」: "+file
+                +(version.isEmpty()?"":"；修改前版本: "+version)+"。frontmatter 和别的小节没有动；请用validate/audit校验，新建会话后生效");
+    }
+    /** frontmatter（连同定界符、可能带着的 BOM）到哪儿为止：正文第一个字符的下标。没有闭合的 frontmatter = 整个文件都算正文 */
+    static int bodyStartOf(String text){
+        boolean bom=text.startsWith("\uFEFF");
+        String body=bom?text.substring(1):text;
+        if(!body.startsWith("---"))return 0;
+        int end=body.indexOf("\n---",3);
+        if(end<0)return 0;
+        int lineEnd=body.indexOf('\n',end+1);
+        return lineEnd<0?text.length():(bom?lineEnd+2:lineEnd+1);
+    }
+    /** 模型给的小节名：去掉开头的 # 和首尾空白、只取第一行、截到 80 个字符；剩下的是空的 = 没给 */
+    static String sectionOf(String raw){
+        if(raw==null)return "";
+        String line=raw.split("\\r?\\n",2)[0].trim();
+        while(line.startsWith("#"))line=line.substring(1);
+        line=line.replaceAll("\\s+#+\\s*$","").trim();
+        return line.length()>80?line.substring(0,80).trim():line;
+    }
+    /**
+     * 把 content 接到「section」小节的末尾：小节从标题行起到下一个级别不比它低的标题为止（代码块里的 # 不算）。
+     * 接在正文最后一行后面、空一行；标题和小节之间原有的空行留在新内容之后。没有这个小节就在文件末尾新建。行尾跟着原文件（CRLF / LF）
+     */
+    static String appendToSection(String body,String section,String content){
+        String newline=body.contains("\r\n")?"\r\n":"\n";
+        String[] lines=body.split("\n",-1);
+        String text=content.replace("\r\n","\n").replace('\r','\n').trim();
+        StringBuilder out=new StringBuilder();
+        int[] found=findSection(body,section);
+        if(found==null){
+            out.append(body);
+            if(!body.isEmpty()&&!body.endsWith("\n"))out.append(newline);
+            out.append(newline).append("## ").append(section).append(newline).append(newline).append(text.replace("\n",newline)).append(newline);
+            return out.toString();
+        }
+        int heading=found[0],end=found[2],last=heading;
+        for(int i=heading+1;i<end;i++)if(!lines[i].replace("\r","").trim().isEmpty())last=i;
+        out.append(String.join("\n",java.util.Arrays.asList(lines).subList(0,last+1)));
+        out.append('\n').append(newline).append(text.replace("\n",newline)).append(newline);
+        if(last+1<lines.length)out.append(String.join("\n",java.util.Arrays.asList(lines).subList(last+1,lines.length)));
+        return out.toString();
+    }
+    /** 标题为 section 的小节：{标题行的行号, 级别, 小节结束的行号（不含）}；没有 = null。只认 ATX 标题，代码块（``` / ~~~）里的不算；标题不分大小写 */
+    static int[] findSection(String body,String section){
+        String[] lines=body.split("\n",-1);
+        boolean fenced=false;char fenceChar=0;
+        for(int i=0;i<lines.length;i++){
+            String line=lines[i].replace("\r","").trim();
+            if(line.startsWith("```")||line.startsWith("~~~")){
+                char c=line.charAt(0);
+                if(!fenced){fenced=true;fenceChar=c;}else if(c==fenceChar)fenced=false;
+                continue;
+            }
+            if(fenced||headingLevel(line)==0||!headingTitle(line).equalsIgnoreCase(section))continue;
+            int end=lines.length;boolean inFence=false;char open=0;
+            for(int j=i+1;j<lines.length;j++){
+                String next=lines[j].replace("\r","").trim();
+                if(next.startsWith("```")||next.startsWith("~~~")){
+                    char c=next.charAt(0);
+                    if(!inFence){inFence=true;open=c;}else if(c==open)inFence=false;
+                    continue;
+                }
+                int level=inFence?0:headingLevel(next);
+                if(level>0&&level<=headingLevel(line)){end=j;break;}
+            }
+            return new int[]{i,headingLevel(line),end};
+        }
+        return null;
+    }
+    private static int headingLevel(String line){
+        int n=0;
+        while(n<line.length()&&line.charAt(n)=='#')n++;
+        if(n==0||n>6)return 0;
+        return line.length()==n||line.charAt(n)==' '||line.charAt(n)=='\t'?n:0;
+    }
+    private static String headingTitle(String line){
+        return line.substring(headingLevel(line)).trim().replaceAll("\\s+#+\\s*$","").trim();
     }
     /** 文件开头两个 --- 之间的 frontmatter 文本（不含定界符，统一成 \n）；没有闭合的 frontmatter 返回 null。
      *  带 UTF-8 BOM 的文件先去掉 BOM：否则会被当成「没有 frontmatter」，update 把其余的键全冲掉。
