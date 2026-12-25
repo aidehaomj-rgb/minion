@@ -26,6 +26,11 @@ import java.util.function.Supplier;
  *
  * <p>线程：一个守护线程负责连接 / 重连 / 查状态 / 兜底截图；帧在 OkHttp 的读线程上到（监听者要轻，自己转线程）。
  * {@link Source} 会在镜像线程上调，里面可能拿会话的锁——所以 {@link #stop()} 直接断连接，不等线程。
+ *
+ * <p>换页签时沿用连接（浏览器对标 P1-4，2026-12-25）：端点没变、这条连接还活着，只是要看的页签换了（跟着模型切页、用户手动选页签），
+ * 就不再整条断开重连——在同一条连接上停掉旧页签的推流、把它解附着（{@code Target.detachFromTarget}），再附着新的
+ * （{@code Target.attachToTarget}）、开页面域和推流；少一次握手，画面切得快。中途任何一步不成自动退回原来的断开重连，
+ * 画面不会卡住。tools.json 的 {@code browser.mirrorReuseConnection=false} 恢复每次换页签都断开重连。</p>
  */
 public final class BrowserMirror implements AutoCloseable {
 
@@ -57,6 +62,9 @@ public final class BrowserMirror implements AutoCloseable {
         /** 窗口在，但页面被 Chrome 当成看不见：被别的窗口完全挡住，或者这个页签不在它那个窗口的最前面 */
         HIDDEN
     }
+
+    /** 怎么建调试连接（测试换成记命令的假连接）；默认新建一条 okhttp WebSocket 连接 */
+    public interface Clients { CdpClient create(); }
 
     /** 去哪儿找 Chrome、附着哪个页签（面板实现；都在镜像线程上调） */
     public interface Source {
@@ -127,6 +135,18 @@ public final class BrowserMirror implements AutoCloseable {
     private volatile double lastFrameTimestamp;
     private final Object startStop = new Object();
     private Thread worker;
+    /** 新连接怎么建（测试替换） */
+    private volatile Clients clients = () -> new CdpClient(5000, 10000);
+    /** 换页签时这条连接留不留：面板接 tools.json 的 browser.mirrorReuseConnection，每次换页签现看；没接就按留 */
+    private volatile BooleanSupplier reuseConnection = () -> true;
+    /** Chrome 报过「附着断了」的最近一个页签：同连接换页签时它那一边不用再发解附着（对已经没了的页面会话发会报错） */
+    private volatile String lastDetachedTargetId = "";
+    private final CdpClient.SessionListener detachNotes = new CdpClient.SessionListener() {
+        @Override public void attachedToTarget(String parentSessionId, String sessionId, String targetId, String type) { }
+        @Override public void detachedFromTarget(String parentSessionId, String targetId) {
+            if (targetId != null && !targetId.isEmpty()) lastDetachedTargetId = targetId;
+        }
+    };
     private volatile boolean running;
     /** 被换页签 / 换端点时置位：下一圈立刻重查，不用等 CHECK_MS */
     private volatile boolean poked;
@@ -168,6 +188,17 @@ public final class BrowserMirror implements AutoCloseable {
         this.listener = listener;
         this.maxFps = maxFps <= 0 ? 0 : maxFps;
         this.appliedMaxFps = this.maxFps;
+    }
+
+    /** 同上，另外指定怎么建调试连接（测试用：看换页签时连接留没留、发了哪些命令；生产走上面两个构造器） */
+    BrowserMirror(Source source, Listener listener, int maxFps, Clients clients) {
+        this(source, listener, maxFps);
+        if (clients != null) this.clients = clients;
+    }
+
+    /** 换页签时这条连接留不留（tools.json 的 browser.mirrorReuseConnection）：每次换页签现看这个来源，改了配置不用重建镜像 */
+    public void setReuseConnectionSupplier(BooleanSupplier supplier) {
+        if (supplier != null) reuseConnection = supplier;
     }
     public BrowserDiagnostics diagnostics() { return diagnostics; }
     /** Records a model-agent action for adaptive streaming policy consumers. */
@@ -294,56 +325,52 @@ public final class BrowserMirror implements AutoCloseable {
                         drop("Chrome 已启动，但没有可以显示的页签", false);
                         endpoint = null; targetId = ""; sessionId = null; activeSessionId = null; mine = null; state = null;
                     } else if (mine == null || !found.equals(endpoint) || !target.equals(targetId) || stream != screencast) {
-                        // 新连接 / 换了端点 / 换了页签 / 推流开关变了：旧连接整个不要（旧页签的 startScreencast 随连接一起失效）
-                        if (mine != null) mine.disconnect();
-                        CdpClient fresh = new CdpClient(5000, 10000);
-                        final CdpClient owner = fresh;
-                        fresh.setFrameListener((sid, params) -> deliver(owner, sid, params, true));
-                        try {
-                            fresh.connect(found);
-                            JsonObject attach = new JsonObject();
-                            attach.addProperty("targetId", target);
-                            attach.addProperty("flatten", true);
-                            String sid = text(fresh.command(CdpClient.BROWSER, "Target.attachToTarget", attach), "sessionId");
-                            if (sid.isEmpty()) throw new IOException("附着页签失败");
-                            fresh.command(sid, "Page.enable", new JsonObject());
-                            if (stream) {
-                                JsonObject cast = new JsonObject();
-                                cast.addProperty("format", "jpeg");
-                                cast.addProperty("quality", FRAME_QUALITY);
-                                cast.addProperty("maxWidth", MAX_WIDTH);
-                                cast.addProperty("maxHeight", MAX_HEIGHT);
-                                long castNow = System.currentTimeMillis();
-                                int initialNth = desiredEveryNth(castNow);
-                                int initialFps = desiredMaxFps(castNow);
-                                cast.addProperty("everyNthFrame", initialNth);
-                                fresh.command(sid, "Page.startScreencast", cast);
-                                appliedEveryNth = initialNth;
-                                appliedMaxFps = initialFps;
-                                liveCastEveryNth = initialNth;
-                                liveCastMaxFps = initialFps;
-                                logConnection(found, target, sid);
-                            }
-                            mine = fresh;
-                            client = fresh;
-                            endpoint = found;
+                        // 只是换了页签、端点没变、这条连接还活着：不断线，在同一条连接上换附着的页签（P1-4）；换不成再走下面的断开重连
+                        String reused = null;
+                        if (mine != null && stream == screencast && found.equals(endpoint) && reuseConnection.getAsBoolean() && mine.isConnected())
+                            reused = switchTarget(mine, sessionId, targetId, found, target, stream);
+                        if (reused != null) {
+                            sessionId = reused;
                             targetId = target;
-                            sessionId = sid;
-                            activeSessionId = sid;
                             inputTarget = target;
                             inputs.clear();
                             picks.clear();
-                            screencast = stream;
                             lastFrameAt = now;
                             lastFrameTimestamp = 0;
                             state = new State();
                             listener.target(target);
                             report(stream ? "已连接" : "已连接（实时画面已关：只看状态）", true);
-                        } catch (IOException | RuntimeException problem) {
-                            fresh.disconnect();
-                            if (client == fresh) client = null;
-                            mine = null; endpoint = null; targetId = ""; sessionId = null; state = null; inputTarget = ""; inputs.clear(); picks.clear();
-                            report("连接失败：" + problem.getMessage(), false);
+                        } else {
+                            // 新连接 / 换了端点 / 同连接换页签没成 / 推流开关变了：旧连接整个不要（旧页签的 startScreencast 随连接一起失效）
+                            if (mine != null) mine.disconnect();
+                            CdpClient fresh = clients.create();
+                            final CdpClient owner = fresh;
+                            fresh.setFrameListener((sid, params) -> deliver(owner, sid, params, true));
+                            fresh.setSessionListener(detachNotes);
+                            try {
+                                fresh.connect(found);
+                                String sid = attachAndStart(fresh, found, target, stream);
+                                mine = fresh;
+                                client = fresh;
+                                endpoint = found;
+                                targetId = target;
+                                sessionId = sid;
+                                inputTarget = target;
+                                inputs.clear();
+                                picks.clear();
+                                screencast = stream;
+                                lastFrameAt = now;
+                                lastFrameTimestamp = 0;
+                                state = new State();
+                                listener.target(target);
+                                report(stream ? "已连接" : "已连接（实时画面已关：只看状态）", true);
+                            } catch (IOException | RuntimeException problem) {
+                                fresh.disconnect();
+                                if (client == fresh) client = null;
+                                activeSessionId = null;
+                                mine = null; endpoint = null; targetId = ""; sessionId = null; state = null; inputTarget = ""; inputs.clear(); picks.clear();
+                                report("连接失败：" + problem.getMessage(), false);
+                            }
                         }
                     }
                 }
@@ -380,6 +407,56 @@ public final class BrowserMirror implements AutoCloseable {
         // 停了之后又被很快 start()：那一次 start() 看到本线程还没退就没有另起线程——由本线程在退出前补起一个
         synchronized (startStop) { if (worker == Thread.currentThread()) worker = null; }
         if (running) start();
+    }
+
+    /**
+     * 同一条连接上换附着的页签（P1-4）：旧页签的推流停掉、把它从这条连接上解附着，再附着新页签、开页面域和推流。返回新的页面会话 id；
+     * 中途任何一步不成返回 null，由调用方走原来的断开重连（旧内核不认解附着、附着失败、连接断了……画面不会卡在旧页上）。
+     * 旧页签已经被 Chrome 关掉了（报过附着断开）的就不用再对它发命令——对已经没了的页面会话发会报错，白白重连一次。
+     * 只在镜像线程上调。
+     */
+    private String switchTarget(CdpClient link, String oldSessionId, String oldTargetId, String endpoint, String target, boolean stream) {
+        try {
+            boolean oldAlreadyGone = !oldTargetId.isEmpty() && oldTargetId.equals(lastDetachedTargetId);
+            if (!oldAlreadyGone && oldSessionId != null) {
+                try { link.command(oldSessionId, "Page.stopScreencast", new JsonObject()); }
+                catch (IOException | RuntimeException oldTabIsQuietAlready) { /* 旧页签已经不出帧了（正在跳转 / 没响应）：接着换 */ }
+                JsonObject detach = new JsonObject();
+                detach.addProperty("sessionId", oldSessionId);
+                link.command(CdpClient.BROWSER, "Target.detachFromTarget", detach);
+            }
+            return attachAndStart(link, endpoint, target, stream);
+        } catch (IOException | RuntimeException problem) {
+            DiagnosticLog.info("browser", "镜像同连接换页签没有成，退回断开重连: " + problem.getMessage());
+            activeSessionId = null;
+            return null;
+        }
+    }
+
+    /**
+     * 在这条连接上附着到 target（扁平化）、开页面域、要画面就开推流；返回页面会话 id。新连接之后的第一次附着和同一条连接上换页签
+     * 都走这里，推流参数和 {@link #appliedEveryNth} / {@link #appliedMaxFps} 的记法两条路一致（自适应推流据此接着调）。只在镜像线程上调。
+     */
+    private String attachAndStart(CdpClient link, String endpoint, String target, boolean stream) throws IOException {
+        JsonObject attach = new JsonObject();
+        attach.addProperty("targetId", target);
+        attach.addProperty("flatten", true);
+        String sid = text(link.command(CdpClient.BROWSER, "Target.attachToTarget", attach), "sessionId");
+        if (sid.isEmpty()) throw new IOException("附着页签失败");
+        activeSessionId = sid;   // 从这一刻起只认这个页面会话的帧：换页签时旧页签迟到的帧丢掉
+        link.command(sid, "Page.enable", new JsonObject());
+        if (stream) {
+            long castNow = System.currentTimeMillis();
+            int initialNth = desiredEveryNth(castNow);
+            int initialFps = desiredMaxFps(castNow);
+            link.command(sid, "Page.startScreencast", castParameters(initialNth));
+            appliedEveryNth = initialNth;
+            appliedMaxFps = initialFps;
+            liveCastEveryNth = initialNth;
+            liveCastMaxFps = initialFps;
+            logConnection(endpoint, target, sid);
+        }
+        return sid;
     }
 
     private void drainInputs(CdpClient link, String sessionId, String targetId) {
@@ -615,6 +692,9 @@ public final class BrowserMirror implements AutoCloseable {
     /** 一帧（startScreencast 推来的，带 metadata）或一张兜底截图（没有位置信息）；先回执再交出去 */
     private void deliver(CdpClient from, String sid, JsonObject params, boolean pushed) {
         if (pushed) {
+            // 同一条连接上换了附着的页签之后，旧页签迟到的帧：不回执、不交出去（它那个会话马上就没了）
+            String live = activeSessionId;
+            if (live != null && sid != null && !sid.equals(live)) return;
             lastFrameAt = System.currentTimeMillis();
             diagnostics.recordFrameReceived(lastFrameAt);
             if (params.has("sessionId") && !params.get("sessionId").isJsonNull()) {

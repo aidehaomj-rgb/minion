@@ -77,6 +77,37 @@ public class BrowserConfig {
      * volatile：动作线程上的 hub 每次订阅 / 发射都现看这个值，界面线程也直接读，不走锁。
      */
     public volatile boolean agentCursorEnabled = true;
+    /**
+     * 右侧「浏览器」面板跟随模型（浏览器对标 P0-5，2026-12-25）：下拉里手动选页签只改面板看哪一页、进入「手动查看」，
+     * 绝不改模型工具的页签句柄；不手动选时画面跟着模型正在操作的页签走，状态行有「恢复跟随」按钮。
+     * false 恢复 2.4.40 的旧下拉逻辑：会话有页签句柄时，手动选页签会把这个会话的模型工具句柄改绑到选中的页签上——
+     * 用户只是想在面板上看一眼别的页签，模型的下一条动作却落到那一页上（旧行为已知的风险，只留作回退）。
+     */
+    public boolean mirrorFollowModel = true;
+    /**
+     * 面板跟着 / 手动查看的那个页签在 Chrome 里已经找不到了（被关掉了）：false（默认）不换别的页来显示，状态行说明目标页签已关闭、
+     * 可以点「恢复跟随」重新对齐；true 恢复 2.4.40 的旧行为——拿页签列表里的第一个页签顶上（那一页多半和模型正在看的无关）。
+     */
+    public boolean mirrorFallbackFirstTab = false;
+    /**
+     * 面板「接管 / 继续」按浏览器当时真实的状态分流（浏览器对标 P0-6，2026-12-25）：点「继续」时先问内核——没在接管 / 暂停就直接说明、
+     * 登录暂停可以由用户确认已登录、结果不确定的动作让用户选「已执行 / 未执行」，提示语和模型实际被不被拦保持一致；
+     * 点「接管」只走一条调用链（不重复置位）。内核有新入口就用新的，没有就退回它原来的公开方法。
+     * false 恢复 2.4.40 的面板按钮逻辑（只认「用户接管」这一种状态，其余一律报「当前没有用户接管」）。
+     * 和内核那一侧的 takeoverUnifiedResume 不是同一个开关。
+     */
+    public boolean takeoverPanelUnifiedResume = true;
+    /**
+     * 浏览器动作审计与 BrowserDebug 输出里的地址，查询串中敏感参数（令牌、口令、会话、票据……）的值先脱敏（浏览器对标 P1-4，2026-12-25）：
+     * 参数名按编码解码后认（%73essionid 也认得出）。只影响敏感参数的值，主机、路径和普通参数照旧。
+     * false 恢复 2.4.40 的打码口径（只按原始参数名认，编码过的参数名认不出）。
+     */
+    public boolean auditUrlRedact = true;
+    /**
+     * 右侧面板换到别的页签时沿用同一条调试连接（浏览器对标 P1-4，2026-12-25）：在同一条连接上换附着的页签，不再每次都断开重连
+     * （少一次握手，画面切得快）。软切换中途失败会自动退回断开重连。false 恢复 2.4.40 的旧行为：每次换页签都断开重连。
+     */
+    public boolean mirrorReuseConnection = true;
 
     // ==================== 浏览器对标优化 B 组（2026-12-25）：工具面的开关 ====================
     /**
@@ -145,6 +176,11 @@ public class BrowserConfig {
         c.macroPrecheckV2 = macroPrecheckV2;
         c.skillAdminAppendEnabled = skillAdminAppendEnabled;
         c.siteTimeoutsEnabled = siteTimeoutsEnabled;
+        c.mirrorFollowModel = mirrorFollowModel;
+        c.mirrorFallbackFirstTab = mirrorFallbackFirstTab;
+        c.takeoverPanelUnifiedResume = takeoverPanelUnifiedResume;
+        c.auditUrlRedact = auditUrlRedact;
+        c.mirrorReuseConnection = mirrorReuseConnection;
         return c;
     }
 
@@ -186,7 +222,6 @@ public class BrowserConfig {
         this.siteTimeoutsEnabled = other.siteTimeoutsEnabled;
         publishGlobals();
     }
-
     /**
      * 内置技能 browser-automation、browser 子 Agent 提示词和 SkillAdmin 拿不到配置实例，读的是各自类里的静态副本：
      * 设置页保存（{@link #copyFrom}）和带管理器的 BrowserActionTool 建出来的时候各同步一次。
@@ -195,5 +230,10 @@ public class BrowserConfig {
         com.minion.core.skills.BuiltinSkills.disciplinePromptV2 = disciplinePromptV2;
         com.minion.core.skills.BuiltinSkills.fastLocatorTimeout = fastLocatorTimeout;
         com.minion.core.tools.skills.SkillAdminTool.appendEnabled = skillAdminAppendEnabled;
+        this.mirrorFollowModel = other.mirrorFollowModel;
+        this.mirrorFallbackFirstTab = other.mirrorFallbackFirstTab;
+        this.takeoverPanelUnifiedResume = other.takeoverPanelUnifiedResume;
+        this.auditUrlRedact = other.auditUrlRedact;
+        this.mirrorReuseConnection = other.mirrorReuseConnection;
     }
 }

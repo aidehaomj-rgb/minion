@@ -13,6 +13,7 @@ import com.minion.core.tools.browser.BrowserMirror;
 import com.minion.core.tools.browser.BrowserPick;
 import com.minion.core.tools.browser.BrowserSession;
 import com.minion.core.tools.browser.BrowserTabHandle;
+import com.minion.core.tools.browser.TabSummaryCache;
 import com.minion.core.tools.plugin.BrowserManager;
 import com.minion.gui.cursor.AgentCursorOverlay;
 import com.minion.gui.cursor.BrowserCursorBridge;
@@ -83,8 +84,22 @@ import java.util.function.Supplier;
  * 所以一律在后台线程上调（界面上不能等一个正在跑的浏览器工具），结果经 {@code Platform.runLater} 回来。
  * 「接管」/「继续」是用户亲手点的：接管 = 暂停模型的自动操作（整个浏览器范围，直到用户点继续），继续 = 用户确认（不要模型猜 token）。
  *
- * <p>线程：帧解码一条线程（不等任何锁，模型跑长动作时画面照样走）；面板发起的会话调用一条线程（按钮、页签清单、状态轮询，串行）。
- * 跨线程只碰 volatile 字段和并发表；界面的读写一律在界面线程上。
+
+ * <p>线程：帧解码一条线程（不等任何锁，模型跑长动作时画面照样走）；面板发起的会话调用一条线程（按钮、状态轮询，串行）；
+ * 「接管 / 继续」的内核调用另有一条线程（不排在会等会话锁的轮询后面）；Chrome 的页签清单在 {@link TabSummaryCache} 自己的线程上刷新，
+ * 镜像线程和界面线程只读它的快照。跨线程只碰 volatile 字段和并发表；界面的读写一律在界面线程上。
+ *
+ * <p>看哪一页（浏览器对标 P0-5，2026-12-25）：默认「跟随模型」——画面跟着模型（这个会话和它派出的浏览器子 Agent）正在操作的页签走，
+ * 模型 open / switch_tab / 新开页签，这里自动跟。用户在下拉里手动选一个页签只是想看一眼：只改画面看哪一页，进入「手动查看」，
+ * <b>绝不改模型工具的页签句柄</b>；状态行写明「正在手动查看：…（模型仍在原标签操作）」，点「恢复跟随」回到跟随。
+ * 手动查看别的页签时，面板自己的地址栏 / 后退 / 前进 / 刷新 / 截图落在正在看的那一页上（一次性的临时句柄），模型的光标不画在这张画面上。
+ * 跟着 / 看着的那个页签被关掉了：不拿列表里第一个页签顶上，状态行说明目标页签已关闭。
+ * tools.json 的 {@code browser.mirrorFollowModel=false} 恢复 2.4.40 的旧下拉逻辑（有句柄时手动选页签会改绑模型的句柄），
+ * {@code browser.mirrorFallbackFirstTab=true} 恢复找不到就跳第一个页签。</p>
+ *
+ * <p>接管 / 继续（浏览器对标 P0-6，2026-12-25）：都经 {@link PanelTakeoverGateway} 问内核真实的状态——点「继续」时没在接管 / 暂停就直说，
+ * 登录暂停可以由用户确认、结果不确定的动作让用户选「已执行 / 未执行」，状态行说的和模型实际被不被拦一致；点「接管」只置位一次。
+ * tools.json 的 {@code browser.takeoverPanelUnifiedResume=false} 恢复 2.4.40 的按钮逻辑。</p>
  */
 final class BrowserDockPane extends BorderPane implements AutoCloseable {
 
@@ -118,6 +133,64 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     static final String CURSOR_WAITING_FRAME_TEXT = "虚拟指针等待浏览器画面帧（Chrome 可能被遮挡/最小化或未开启调试截图）";
     static final long CURSOR_FRAME_DIAG_DELAY_MS = 2000L;
 
+    // ==================== 看哪一页：跟随模型 / 手动查看（浏览器对标 P0-5） ====================
+    enum DisplayMode {
+        /** 画面跟着模型正在操作的页签走（默认） */
+        FOLLOW_MODEL,
+        /** 用户在下拉里手动选了一个页签，只看那一页；模型操作哪个页签不受影响 */
+        MANUAL_LOCKED
+    }
+
+    /** 清单多久没刷新成功就不拿它判断「页签还在不在」 */
+    static final long FRESH_LIST_MS = 10000L;
+    static final String MANUAL_VIEW_PREFIX = "正在手动查看：";
+    static final String MANUAL_VIEW_SUFFIX = "（模型仍在原标签操作）";
+    static final String MODEL_MOVED_TEXT = "；模型已切换到其它页（点恢复跟随同步）";
+    static final String GONE_FOLLOWING_TEXT = "正在跟随的目标页签已关闭或不存在（点恢复跟随可重新对齐）";
+    static final String GONE_LOCKED_TEXT = "正在手动查看的页签已关闭或不存在（点恢复跟随可重新对齐）";
+    static final String FOLLOW_RESUMED_TEXT = "已恢复跟随模型：画面跟着模型正在操作的页签走";
+    // ==================== 接管 / 继续（浏览器对标 P0-6） ====================
+    static final String TAKEOVER_LABEL = "用户点击人工接管";
+    static final String TAKEOVER_PENDING_TEXT = "正在请求接管…";
+    static final String RESUME_PENDING_TEXT = "正在处理「继续」…";
+    static final String RESUMED_TEXT = "已继续：模型可以接着操作浏览器";
+    static final String IDLE_RESUME_TEXT = "当前未处于接管/暂停状态，模型可直接操作";
+    static final String UNCERTAIN_ASK_TEXT = "需要你核对上一个动作的结果：在下面选「已执行」或「未执行」（不选之前模型一直被拦着，不会重放）";
+    static final String LOGIN_ASK_TEXT = "登录 / 验证码暂停：处理完了点「已登录，继续」";
+    static final String CANCELLED_TEXT = "已取消：浏览器保持原样（模型仍被拦着），核对之后再点「继续」";
+    private static final String IDLE = PanelTakeoverGateway.IDLE, USER_TAKEOVER = PanelTakeoverGateway.USER_TAKEOVER,
+            PAUSED_LOGIN = PanelTakeoverGateway.PAUSED_LOGIN, UNCERTAIN_WRITE = PanelTakeoverGateway.UNCERTAIN_WRITE,
+            PAUSED_OTHER = PanelTakeoverGateway.PAUSED_OTHER, RESUME = PanelTakeoverGateway.RESUME,
+            APPLIED = PanelTakeoverGateway.APPLIED, NOT_APPLIED = PanelTakeoverGateway.NOT_APPLIED,
+            CONFIRM_LOGIN = PanelTakeoverGateway.CONFIRM_LOGIN;
+    private static final java.util.Set<String> TAKEOVER_STATES = new java.util.HashSet<String>(java.util.Arrays.asList(
+            IDLE, USER_TAKEOVER, PAUSED_LOGIN, UNCERTAIN_WRITE, PAUSED_OTHER));
+
+    /** 「继续」点下去之后怎么走：由内核当时的状态决定（纯函数，界面和测试共用） */
+    static final class ResumePlan {
+        /** 出发时的状态 */
+        final String state;
+        /** 这一次调内核用的口径 */
+        final String resolution;
+        final String message;
+        /** 调内核之前先让用户选一下（结果不确定的动作：已执行 / 未执行） */
+        final boolean askFirst;
+        /** 内核不肯直接恢复时再问用户一次（登录暂停：确认已经登录） */
+        final boolean confirmAfterRefusal;
+        /** false = 不调内核，只把 message 说出来 */
+        final boolean callKernel;
+
+        ResumePlan(String state, String resolution, String message, boolean askFirst, boolean confirmAfterRefusal, boolean callKernel) {
+            this.state = state;
+            this.resolution = resolution;
+            this.message = message;
+            this.askFirst = askFirst;
+            this.confirmAfterRefusal = confirmAfterRefusal;
+            this.callKernel = callKernel;
+        }
+    }
+
+
     private final Supplier<BrowserManager> managers;
     private final Supplier<Workspace> workspaces;
     private final Supplier<Integer> maxFps;
@@ -136,9 +209,30 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     /** 只在画面收不到、而且要用户处理时才出现（浏览器窗口最小化了 / 被挡住了）：点了把浏览器窗口还原 / 提到前面。平时不占位置 */
     private final Button showWindow = new Button("显示窗口");
     private volatile String sessionId;
-    /** 仅用于画面显示的页签覆盖（用户下拉选择 / 子 Agent 正在驱动的页签）；绝不改模型工具的 tabHandle 绑定 */
+    /** 画面此刻看（要看）的那个页签：跟随时是模型正在操作的页签，手动查看时是用户选的那一页；只给画面用，绝不改模型工具的 tabHandle 绑定 */
     private volatile String displayTargetId;
+    private volatile DisplayMode displayMode = DisplayMode.FOLLOW_MODEL;
+    /** 手动查看的那个页签的标题（状态行用） */
+    private volatile String lockedTitle = "";
+    /** 开始手动查看那一刻模型在操作的页签：之后模型换到别的页签了，状态行才提示（一上来就看别的页不算「模型切换了」） */
+    private volatile String modelTargetAtLock = "";
+    /** 跟随的线索：主窗口自动展开时给的页签 / 光标桥刚看到模型动过的页签，以及记线索那一下这个会话自己的句柄绑的页签
+     *  （句柄后来换过页，线索就过期）。镜像线程和界面线程都会写，各自整串替换；读取只看 volatile */
+    private volatile String followHint = "", hintOwnTarget = "";
+    private volatile String lastObservedTarget = "";
+    /** 模型（这个会话家族）此刻在操作的页签：镜像线程每次解析时更新；手动查看时状态行和光标规则据此提示 */
+    private volatile String modelTargetId = "";
+    /** 跟着 / 看着的那个页签在 Chrome 里已经找不到了 */
+    private volatile boolean targetGone;
+    /** 下面两个只在 displayLock 里读写：解析时这个目标是什么时候成为要看的目标的——清单比它还旧时不能据此说「已经不在了」 */
+    private String lastWant = "";
+    private long wantSince = 0L;
+    private final Object displayLock = new Object();
+    /** 旧下拉逻辑给句柄绑页签的口子（测试换成计数的）：只在 mirrorFollowModel=false 的回退分支里用 */
+    interface TabBinder { void bind(BrowserTabHandle handle, String targetId); }
+    TabBinder tabBinder = BrowserTabHandle::bind;
     private volatile boolean shown, closed;
+
     /** 画面里按下过、还没松开（只在界面线程上用）：拖到画面外面才松开时，「松开」照样要送到页面 */
     private boolean pressSent;
     /** 下拉框的选中项是程序改的（跟着镜像走），不是用户挑的——界面上不要再当成「切页签」 */
@@ -160,6 +254,25 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private volatile String waitingText;
     private String feedback;
     private long feedbackUntil;
+
+    // ==================== 页签清单快照 / 接管网关（浏览器对标 P0-5、P0-6） ====================
+    /** Chrome 页签摘要的只读快照：镜像线程和界面线程只读它，不等会话的锁、不等 I/O */
+    private final TabSummaryCache tabCache;
+    /** 面板「接管 / 继续」怎么跟内核说话（测试换成假的） */
+    PanelTakeoverGateway takeoverGateway = new ReflectivePanelTakeoverGateway();
+    /** 「接管 / 继续」的内核调用：单独一条线程，不排在会等会话锁的状态轮询后面（模型跑长动作时点接管才来得及生效） */
+    private final ExecutorService takeoverCalls;
+    /** 等用户在面板上选一下（已执行 / 未执行 / 已登录）时挂着的那一份方案；只在界面线程上读写 */
+    private volatile ResumePlan pendingChoice;
+    /** 手动查看（或者跟着的页签没了）时才出来：点了回到跟随模型。平时不占位置 */
+    private final Button followButton = new Button("恢复跟随");
+    /** 内核要用户明确选一下时才出现的一行（只在用户点了「继续」之后）：不弹窗口、不抢焦点 */
+    private final FlowPane choiceBar = new FlowPane(6, 4);
+    private final Label choiceLabel = new Label();
+    private final Button choicePrimary = new Button();
+    private final Button choiceSecondary = new Button();
+    private final Button choiceCancel = new Button("取消");
+
 
     // ==================== M4-A：实时 HUD / 抽屉 / 指选（只在界面线程上读写） ====================
     private final Canvas hud = new Canvas();
@@ -218,6 +331,8 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
                         () -> { com.minion.core.config.Config c = MinionApp.config(); return c == null ? 15 : c.browserMirrorAdaptiveTargetFps(); },
                         () -> { com.minion.core.config.Config c = MinionApp.config(); return c == null ? 3000L : c.browserMirrorAdaptiveHoldMs(); });
                 m.setChromeVersionSupplier(() -> { BrowserManager manager = managers.get(); return manager == null ? null : manager.mirrorVersion(); });
+                // 换页签时留不留这条调试连接：tools.json 的 browser.mirrorReuseConnection，每次换页签现看
+                m.setReuseConnectionSupplier(() -> { BrowserManager manager = managers.get(); return manager == null || manager.config().mirrorReuseConnection; });
                 return m; });
     }
 
@@ -228,6 +343,19 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         this.mirrors = mirrors;
         this.decoder = Executors.newSingleThreadExecutor(runnable -> daemon(runnable, "minion-browser-decode"));
         this.calls = Executors.newSingleThreadScheduledExecutor(runnable -> daemon(runnable, "minion-browser-panel"));
+        this.takeoverCalls = Executors.newSingleThreadExecutor(runnable -> daemon(runnable, "minion-browser-takeover"));
+        // 页签清单在它自己的线程上刷新；读的人只拿快照。清单变了就催镜像重查目标（模型新开 / 关掉了页签，画面跟得上）
+        tabCache = new TabSummaryCache(TabSummaryCache.panelLoader(managers));
+        tabCache.setListener((cache, changed, problem) -> {
+            final TabSummaryCache.Snapshot fresh = cache.snapshot();
+            final String why = problem;
+            runOnFx(() -> {
+                if (closed) return;
+                if (shown) applyTabRows(fresh);
+                if (why != null) say("页签清单取不到：" + why);
+            });
+            if (changed) { BrowserMirror current = mirror; if (current != null) current.poke(); }
+        });
         getStyleClass().add("workspace-browser");
         status.getStyleClass().add("artifact-meta");
         status.setMaxWidth(Double.MAX_VALUE);
@@ -306,6 +434,10 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         takeOver.setOnAction(e -> takeover(true));
         Button resume = new Button("继续");
         resume.setOnAction(e -> takeover(false));
+        followButton.setTooltip(new Tooltip("画面回到跟着模型正在操作的页签走（手动查看不改模型操作哪个页签）"));
+        followButton.setVisible(false);
+        followButton.setManaged(false);
+        followButton.setOnAction(e -> resumeFollow());
         Button shot = new Button("截图");
         shot.setOnAction(e -> screenshot());
         pickToggle.setTooltip(new Tooltip("开启后点击画面里的网页元素，只读地取角色 / 文本 / 选择器并框选；不触发页面动作，Esc 退出"));
@@ -356,8 +488,17 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             reveal.setDaemon(true);
             reveal.start();
         });
-        FlowPane buttons = new FlowPane(6, 4, back, forward, reload, takeOver, resume, shot, showWindow, pickToggle);
-        VBox bar = new VBox(6, head, where, buttons, pickBar);
+        FlowPane buttons = new FlowPane(6, 4, back, forward, reload, takeOver, resume, shot, followButton, showWindow, pickToggle);
+        choiceLabel.setWrapText(true);
+        choiceLabel.setMaxWidth(440);
+        choicePrimary.setOnAction(e -> answerChoice(true));
+        choiceSecondary.setOnAction(e -> answerChoice(false));
+        choiceCancel.setOnAction(e -> cancelChoice());
+        choiceBar.getChildren().addAll(choiceLabel, choicePrimary, choiceSecondary, choiceCancel);
+        choiceBar.setPadding(new Insets(2, 0, 2, 2));
+        choiceBar.setVisible(false);
+        choiceBar.setManaged(false);
+        VBox bar = new VBox(6, head, where, buttons, pickBar, choiceBar);
         bar.setPadding(new Insets(6));
         setTop(bar);
 
@@ -409,36 +550,96 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         return thread;
     }
 
-    /** 当前会话换了（null = 没有活动会话）：镜像跟着换目标，状态和页签清单重读 */
+    /** 当前会话换了（null = 没有活动会话）：镜像跟着换目标，状态和页签清单重读；会话真的换了时，手动查看、跟随线索、「目标已关闭」一并清掉 */
     void setSession(String sessionId) {
         String nextId = sessionId == null || sessionId.trim().isEmpty() ? null : sessionId;
         boolean changed = !java.util.Objects.equals(this.sessionId, nextId);
         this.sessionId = nextId;
-        if (changed) displayTargetId = null;
+        if (changed) clearDisplayChoice();
         if (pickToggle.isSelected()) exitPickMode();
         BrowserMirror current = mirror;
         if (current != null) current.poke();
-        if (shown) { reloadTabs(); pollNow(); }
+        if (shown) {
+            if (changed) tabCache.reset();   // 换会话：页签清单从没加载过的状态重新来
+            reloadTabs();
+            pollNow();
+        }
         if (cursorBridge != null) {
             if (changed) cursorBridge.onSessionIdChanged();
             else cursorBridge.triggerRefresh();
         }
         if (this.sessionId == null) say("没有活动会话");
+        runOnFx(this::render);
     }
 
-    /** 自动展开到某个正在驱动浏览器的页签：sessionId 仍用于工具/状态，画面直接附着 preferredTargetId（不动模型句柄） */
+    /**
+     * 自动展开到某个正在驱动浏览器的页签（主窗口在模型打开页面 / 光标桥第一次看到动作时调）：sessionId 仍用于工具/状态，
+     * preferredTargetId 是「模型此刻在那一页上动」的线索，只给画面用，不动模型句柄。
+     * 跟随模式下画面先看它；线索所在的页签被关掉、或者这个会话自己的页签句柄换了页，线索自动作废。
+     * 用户正手动看着别的页签时不拽走画面，只把线索记下（恢复跟随时用）。
+     */
     void setSessionForDisplay(String sessionId, String preferredTargetId) {
+        String nextId = sessionId == null || sessionId.trim().isEmpty() ? null : sessionId;
+        boolean changed = !java.util.Objects.equals(this.sessionId, nextId);
         setSession(sessionId);
-        displayTargetId = preferredTargetId == null || preferredTargetId.trim().isEmpty() ? null : preferredTargetId.trim();
+        String preferred = preferredTargetId == null ? "" : preferredTargetId.trim();
+        if (preferred.isEmpty()) return;
+        synchronized (displayLock) {
+            followHint = preferred;
+            hintOwnTarget = ownTarget();
+            if (displayMode == DisplayMode.MANUAL_LOCKED && !changed) return;   // 用户正手动看着别的页签：不拽走
+            displayMode = DisplayMode.FOLLOW_MODEL;
+            displayTargetId = preferred;
+            lockedTitle = "";
+            modelTargetAtLock = "";
+        }
+        targetGone = false;
         BrowserMirror current = mirror;
         if (current != null) current.poke();
+        runOnFx(this::render);
     }
 
     String displayTargetId() { return displayTargetId; }
 
+    /** 画面现在是跟随模型还是手动查看 */
+    DisplayMode displayMode() { return displayMode; }
+
+    /** 这个会话自己的页签句柄现在绑的页签（没句柄 / 没绑是空串）：只读一张并发表和一个 volatile 字段，不拿锁 */
+    private String ownTarget() {
+        BrowserManager manager = managers.get();
+        BrowserTabHandle handle = manager == null || sessionId == null ? null : manager.tabHandle(sessionId);
+        return handle != null && handle.bound() && handle.targetId() != null ? handle.targetId() : "";
+    }
+
+    /** 会话真的换了：手动查看、跟随线索、「目标已关闭」的提示、挂着的选择一并清掉，回到跟随 */
+    private void clearDisplayChoice() {
+        synchronized (displayLock) {
+            displayMode = DisplayMode.FOLLOW_MODEL;
+            displayTargetId = null;
+            lockedTitle = "";
+            modelTargetAtLock = "";
+            followHint = "";
+            hintOwnTarget = "";
+            lastWant = "";
+            wantSince = 0L;
+        }
+        lastObservedTarget = "";
+        modelTargetId = "";
+        targetGone = false;
+        hideChoice();
+    }
+
+    private boolean followModelOn(BrowserManager manager) {
+        return manager == null || manager.config().mirrorFollowModel;
+    }
+
+    private boolean fallbackFirstTabOn(BrowserManager manager) {
+        return manager != null && manager.config().mirrorFallbackFirstTab;
+    }
+
     /**
-     * 用户在下拉框里挑了一个页签（界面线程）：有句柄时照旧绑句柄；没有句柄（或绑定抛异常）时直接设显示用覆盖，
-     * 不碰模型工具句柄，并确保镜像在跑且立刻按新 targetId 重连。
+     * 用户在下拉框里挑了一个页签（界面线程）：只改画面看哪一页，进入「手动查看」，<b>不碰模型工具的页签句柄</b>——
+     * 模型下一条动作照旧落在它原来的页签上（状态行写明「模型仍在原标签操作」，想跟回模型点「恢复跟随」）。
      */
     void chooseTabForDisplay(TabItem picked) {
         if (picked == null || picked.targetId == null || picked.targetId.trim().isEmpty()) {
@@ -446,11 +647,58 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             return;
         }
         BrowserManager manager = managers.get();
-        BrowserTabHandle handle = manager == null || sessionId == null ? null : manager.tabHandle(sessionId);
         String title = picked.title == null || picked.title.trim().isEmpty() ? picked.url : picked.title;
+        if (!followModelOn(manager)) { chooseTabLegacy(picked, manager, title); return; }
+        lockDisplayOn(picked.targetId, title);
+    }
+
+    /** 只改画面看哪一页、进入手动查看：不动模型句柄，镜像立刻按新的目标换过去 */
+    void lockDisplayOn(String targetId, String title) {
+        synchronized (displayLock) {
+            displayMode = DisplayMode.MANUAL_LOCKED;
+            displayTargetId = targetId;
+            lockedTitle = title == null ? "" : title;
+        }
+        modelTargetAtLock = modelTargetId;
+        targetGone = false;
+        ensureMirrorOnTarget();
+        refreshCursorRule();
+        runOnFx(this::render);
+    }
+
+    /** 用户点了「恢复跟随」（界面线程）：回到跟随模型，画面立刻对齐模型正在操作的页签 */
+    void resumeFollow() {
+        String model = modelTargetId;
+        synchronized (displayLock) {
+            displayMode = DisplayMode.FOLLOW_MODEL;
+            lockedTitle = "";
+            modelTargetAtLock = "";
+            followHint = "";
+            hintOwnTarget = "";
+            lastWant = "";
+            wantSince = 0L;
+            displayTargetId = model.isEmpty() ? null : model;   // 先对齐到上一次解析到的模型目标，镜像线程紧接着重查
+        }
+        targetGone = false;
+        tabCache.refresh();
+        ensureMirrorOnTarget();
+        BrowserMirror current = mirror;
+        if (current != null) current.poke();
+        refreshCursorRule();
+        say(FOLLOW_RESUMED_TEXT);
+        runOnFx(this::render);
+    }
+
+    /**
+     * 2.4.40 的旧下拉逻辑（tools.json 的 browser.mirrorFollowModel=false 时才走），原样保留作回退：会话有页签句柄时，
+     * 手动选页签会把模型的工具句柄改绑到选中的页签上——用户只是想在面板上看一眼别的页签，模型的下一条动作却落到那一页上
+     * （旧行为已知的风险）。没有句柄（或绑定抛异常）时才是只改显示。
+     */
+    private void chooseTabLegacy(TabItem picked, BrowserManager manager, String title) {
+        BrowserTabHandle handle = manager == null || sessionId == null ? null : manager.tabHandle(sessionId);
         if (handle != null) {
             try {
-                handle.bind(picked.targetId);
+                tabBinder.bind(handle, picked.targetId);
                 displayTargetId = picked.targetId;
                 ensureMirrorOnTarget();
                 say("已切到页签：" + title);
@@ -469,12 +717,15 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         startMirror();   // startMirror 对已在跑的镜像只 poke；停了或没建则启动。targetId 变了 BrowserMirror 会换连接重附着
     }
 
-    /** 界面线程：地址栏「打开」。无模型句柄但有显示目标时，用一次性临时句柄只在那一个页签上导航（不动模型句柄、不改会话默认当前页） */
+    /**
+     * 界面线程：地址栏「打开」。有模型句柄、而且画面看的就是它绑的那一页时照旧走句柄；无模型句柄、或者手动查看看的是别的页签时，
+     * 用一次性临时句柄只在那一个页签上导航（不动模型句柄、不改会话默认当前页）——用户看着 B 页输入地址，开的就该是 B 页。
+     */
     private void openAddress() {
         final String url = address.getText();
         BrowserManager manager = managers.get();
         BrowserTabHandle handle = manager == null || sessionId == null ? null : manager.tabHandle(sessionId);
-        if (handle != null) { runInSession("打开", false, s -> s.open(url)); return; }
+        if (handle != null && !viewingAnotherTab(handle)) { runInSession("打开", false, s -> s.open(url)); return; }
         final String target = displayTargetId;
         calls.execute(() -> {
             try {
@@ -502,6 +753,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     void panelShown() {
         if (closed) return;
         shown = true;
+        tabCache.start();
         startMirror();
         reloadTabs();
         startPolling();
@@ -518,6 +770,9 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         exitPickMode();
         detachActivity();
         stopHud();
+        tabCache.stop();          // 看不见了就不刷新页签清单（快照留着）
+        pendingChoice = null;     // 挂着的「已执行 / 未执行 / 已登录」不再等：要看的时候重新点「继续」
+        hideChoice();
         BrowserMirror current = mirror;
         if (current != null) current.stop();
         view.setImage(null);
@@ -540,6 +795,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         exitPickMode();
         detachActivity();
         stopHud();
+        tabCache.stop();
         stopPolling();
         if (cursorBridge != null) cursorBridge.close();
         BrowserMirror current = mirror;
@@ -547,6 +803,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         if (pickScene != null) { pickScene.removeEventFilter(KeyEvent.KEY_PRESSED, pickEsc); pickScene = null; }
         decoder.shutdownNow();
         calls.shutdownNow();
+        takeoverCalls.shutdownNow();
     }
 
     // ==================== 工作区可视化光标挂接（只读纯内存会话，不动窗口层级 / 焦点） ====================
@@ -556,9 +813,22 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         return m == null ? null : m.existingSession();   // 纯内存：绝不调会启动 Chrome 的 session()
     }
 
+    /** 可视化光标的开关：配置里的开关，加上「画面看的就是模型正在操作的那一页」——手动查看别的页签时，
+     *  模型动作的坐标是另一页的，不画在这张画面上（和 HUD 只画当前画面那个页签的事件一个规矩） */
     private boolean cursorSwitchOn() {
         BrowserManager m = managers.get();
-        return m != null && m.config().agentCursorEnabled;
+        if (m == null || !m.config().agentCursorEnabled) return false;
+        if (displayMode != DisplayMode.MANUAL_LOCKED || modelTargetId.isEmpty()) return true;
+        String showing = currentTargetId.isEmpty() ? (displayTargetId == null ? "" : displayTargetId) : currentTargetId;
+        return modelTargetId.equals(showing);
+    }
+
+    /** 画面看哪一页 / 模型在哪一页变了：让光标桥重新看一眼开关（它自己转后台线程读，这里不等） */
+    private void refreshCursorRule() {
+        BrowserCursorBridge bridge = cursorBridge;
+        if (bridge == null) return;
+        try { bridge.triggerRefresh(); }
+        catch (RuntimeException bridgeClosed) { /* 面板已经关了 */ }
     }
 
     void setAutoShowBrowserAction(Runnable action) { this.autoShowBrowserAction = action; }
@@ -609,32 +879,134 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         };
     }
 
-    /** 镜像线程：先显示覆盖，再原句柄/会话解析；解析不出或目标已不在 Chrome 页签列表里时兜底第一个有效页签（列表为空返回 null） */
+    /**
+     * 镜像线程（或者想知道「现在该看哪一页」的人）：手动查看看用户选的那一页，否则跟模型正在操作的页签。
+     * 页签清单读的是缓存快照（不等会话的锁、不等 I/O）。跟着 / 看着的那个页签在 Chrome 里已经找不到了就返回 null，
+     * 状态行说明原因——<b>不拿列表里第一个页签顶上</b>（那一页多半和模型正在看的无关）；只有压根没有目标时才取第一个有效页。
+     */
     String resolveMirrorTarget() {
         BrowserManager m = managers.get();
         if (m == null) return null;
-        String override = displayTargetId;
-        String preferred = override != null && !override.trim().isEmpty() ? override.trim() : m.mirrorTargetId(sessionId);
-        List<String[]> summaries = null;
-        try {
-            BrowserSession s = m.existingSession();
-            if (s != null) summaries = s.tabSummaries();
-        } catch (IOException | RuntimeException listingFailed) { summaries = null; }
-        return pickMirrorTarget(preferred, summaries);
+        tabCache.refresh();                       // 不等：清单在缓存线程上刷，刷到了缓存会催镜像重查
+        String sid = sessionId;
+        if (!followModelOn(m)) return resolveLegacyTarget(m, sid);
+        String model = sid == null ? "" : followTarget(m, sid);
+        boolean modelMoved = !model.equals(modelTargetId);
+        modelTargetId = model;
+        boolean locked = displayMode == DisplayMode.MANUAL_LOCKED;
+        String preferred = locked ? (displayTargetId == null ? "" : displayTargetId) : model;
+        boolean specified = !preferred.isEmpty();
+        String resolved;
+        boolean gone, wasGone = targetGone;
+        synchronized (displayLock) {
+            long now = System.currentTimeMillis();
+            if (!preferred.equals(lastWant)) { lastWant = preferred; wantSince = now; }
+            TabSummaryCache.Snapshot list = tabCache.snapshot();
+            // 清单比这个目标还旧（页签是刚打开的、还没列进来）时不拿它下结论；太久没刷新成功（缓存线程在等会话的锁）也不算数
+            boolean known = list.loadedAtMs() >= wantSince && list.known(now, FRESH_LIST_MS);
+            resolved = pickMirrorTarget(preferred, specified, known ? list.rows() : null, fallbackFirstTabOn(m));
+            gone = specified && resolved == null;
+            // 跟随时 displayTargetId 就是画面此刻看的那一页：要跟的页签，或者没指定目标时取到的列表第一个有效页
+            if (!locked) displayTargetId = resolved != null ? resolved : specified ? preferred : null;
+        }
+        targetGone = gone;
+        if (gone != wasGone || (locked && modelMoved)) {
+            runOnFx(this::render);
+            if (locked && modelMoved) refreshCursorRule();
+        }
+        return resolved;
     }
 
-    static String pickMirrorTarget(String preferred, List<String[]> summaries) {
-        String want = preferred == null ? "" : preferred.trim();
-        if (!want.isEmpty()) {
+    /**
+     * 2.4.40 的解析（tools.json 的 browser.mirrorFollowModel=false 时才走）：显示覆盖（下拉选的 / 自动展开给的）优先，
+     * 其次句柄绑的页签、会话当前的页签；显示覆盖不由这里改写（一直压着模型的目标，直到换会话）。清单同样读缓存快照。
+     */
+    private String resolveLegacyTarget(BrowserManager m, String sid) {
+        String override = displayTargetId;
+        String fallback = sid == null ? "" : m.mirrorTargetId(sid);
+        String preferred = override != null && !override.trim().isEmpty() ? override.trim() : fallback == null ? "" : fallback.trim();
+        boolean specified = !preferred.isEmpty();
+        String resolved;
+        boolean gone, wasGone = targetGone;
+        synchronized (displayLock) {
+            long now = System.currentTimeMillis();
+            if (!preferred.equals(lastWant)) { lastWant = preferred; wantSince = now; }
+            TabSummaryCache.Snapshot list = tabCache.snapshot();
+            boolean known = list.loadedAtMs() >= wantSince && list.known(now, FRESH_LIST_MS);
+            resolved = pickMirrorTarget(preferred, specified, known ? list.rows() : null, fallbackFirstTabOn(m));
+            gone = specified && resolved == null;
+        }
+        targetGone = gone;
+        if (gone != wasGone) runOnFx(this::render);
+        return resolved;
+    }
+
+    /**
+     * 模型此刻在操作的页签（镜像线程上调；不拿会话的锁去读清单）：先是线索——主窗口自动展开时给的页签、光标桥刚看到模型动过的页签
+     * （线索还得是这个会话家族的页签句柄正指着 / 正在操作的那一页才算数，别的对话在动的页签不跟）。这个会话自己的页签句柄后来
+     * 换过页（它自己 switch_tab / 新开了页签），线索过期，跟句柄走。没有线索按这个会话家族绑定的页签，再没有退回会话当前的默认页签
+     * （和以前一样的解析）。空串 = 不知道。
+     */
+    private String followTarget(BrowserManager m, String sid) {
+        String ownNow = ownTarget();
+        String hint = followHint == null ? "" : followHint;
+        if (!hint.isEmpty() && !hintOwnTarget.equals(ownNow)) hint = "";   // 会话自己的句柄换过页：线索过期
+        String observed = cursorBridge == null ? "" : cursorBridge.lastObservedTargetId();
+        if (observed == null) observed = "";
+        if (!observed.isEmpty() && !observed.equals(lastObservedTarget)) {   // 模型刚在某个页签上动过
+            lastObservedTarget = observed;
+            followHint = observed;
+            hintOwnTarget = ownNow;
+            hint = observed;
+        }
+        if (!hint.isEmpty()) {
+            String corroborated = m.familyActiveTargetId(null, sid);
+            if (corroborated != null && hint.equals(corroborated.trim())) return hint;
+        }
+        String family = m.familyActiveTargetId(sid, sid);
+        if (family != null && !family.trim().isEmpty()) return family.trim();
+        String legacy = m.mirrorTargetId(sid);
+        return legacy == null ? "" : legacy.trim();
+    }
+
+    /**
+     * 该看哪一页（纯函数）。{@code targetSpecified} = 确实指定了要看的目标（手动选的、模型句柄指着的）；
+     * {@code summaries} 是 Chrome 现在的页签清单，null = 还不知道。
+     * <ul>
+     *   <li>指定了、清单还不知道：按指定的来（下一轮再核对）；</li>
+     *   <li>指定了、清单里有：就是它；</li>
+     *   <li>指定了、清单里没有（那一页被关掉了）：null——不拿别的页冒充；{@code fallbackFirstTab=true} 才退回 2.4.40 的「列表第一个」；</li>
+     *   <li>没指定：清单里第一个有效页；清单还不知道是 null。</li>
+     * </ul>
+     */
+    static String pickMirrorTarget(String preferredTargetId, boolean targetSpecified, List<String[]> summaries, boolean fallbackFirstTab) {
+        String want = preferredTargetId == null ? "" : preferredTargetId.trim();
+        if (targetSpecified && !want.isEmpty()) {
             if (summaries == null) return want;
             for (String[] row : summaries)
                 if (row != null && row.length > 0 && want.equals(row[0] == null ? null : row[0].trim())) return want;
+            return fallbackFirstTab ? firstTab(summaries) : null;
         }
-        if (summaries != null) {
-            for (String[] row : summaries)
-                if (row != null && row.length > 0 && row[0] != null && !row[0].trim().isEmpty()) return row[0].trim();
-        }
+        return summaries == null ? null : firstTab(summaries);
+    }
+
+    private static String firstTab(List<String[]> summaries) {
+        for (String[] row : summaries)
+            if (row != null && row.length > 0 && row[0] != null && !row[0].trim().isEmpty()) return row[0].trim();
         return null;
+    }
+
+    /** 状态行里跟着模式走的那一句（手动查看的提示 / 目标页签已关闭的说明）；没有就 null。只在界面线程上调 */
+    private String modeText() {
+        if (displayMode == DisplayMode.MANUAL_LOCKED) {
+            if (targetGone) return GONE_LOCKED_TEXT;
+            String title = lockedTitle == null || lockedTitle.trim().isEmpty() ? "所选页签" : lockedTitle.trim();
+            String text = MANUAL_VIEW_PREFIX + title + MANUAL_VIEW_SUFFIX;
+            String model = modelTargetId;
+            if (!model.isEmpty() && !model.equals(displayTargetId) && !model.equals(modelTargetAtLock)) text += MODEL_MOVED_TEXT;
+            return text;
+        }
+        return targetGone ? GONE_FOLLOWING_TEXT : null;
     }
 
     private BrowserMirror.Listener listener() {
@@ -660,6 +1032,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
                         pickBar.setVisible(false);
                         pickBar.setManaged(false);
                         drawHud();
+                        if (displayMode == DisplayMode.MANUAL_LOCKED) refreshCursorRule();
                     }
                     selectTab(targetId);
                 });
@@ -1060,16 +1433,31 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
 
     // ==================== 状态行 ====================
 
-    /** 状态行该显示哪一句：按钮的结果（8 秒内）或轮询到的「等待用户」与镜像连接状态同时可见；无提示时只显镜像状态。只在界面线程上调 */
+    /**
+     * 状态行该显示哪一句：按钮的结果（8 秒内）或轮询到的「等待用户」，加上跟模式走的那一句（手动查看 / 目标页签已关闭），
+     * 和镜像连接状态同时可见；都没有时只显镜像状态。只在界面线程上调。
+     */
     private void render() {
         if (closed) return;
+        boolean offerFollow = displayMode == DisplayMode.MANUAL_LOCKED || targetGone;
+        followButton.setVisible(offerFollow);
+        followButton.setManaged(offerFollow);
         long now = System.currentTimeMillis();
         if (cursorWaitingFrame && cursorSwitchOn() && currentCursorMapping().isValid()) {
             cursorWaitingFrame = false;
         }
         if (cursorWaitingFrame && cursorSwitchOn()) { status.setText(CURSOR_WAITING_FRAME_TEXT); return; }
         String base = feedback != null && now < feedbackUntil ? feedback : waitingText != null ? waitingText : null;
-        status.setText(base != null ? base + " ｜ 画面：" + mirrorStatus : mirrorStatus);
+        String mode = modeText();
+        String head = base != null ? base : "";
+        if (mode != null) head = head.isEmpty() ? mode : head + " ｜ " + mode;
+        status.setText(head.isEmpty() ? mirrorStatus : head + " ｜ 画面：" + mirrorStatus);
+    }
+
+    /** 现在就在界面线程上做；别的线程调就排到界面线程（不在调用线程上等） */
+    private static void runOnFx(Runnable action) {
+        if (Platform.isFxApplicationThread()) action.run();
+        else Platform.runLater(action);
     }
 
     /** 光标桥每应用一条动作（FX 线程）：开关开且镜像映射还没就绪时启动「等画面帧」计时；拿到帧则不打扰 */
@@ -1140,11 +1528,10 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             BrowserManager manager = managers.get();
             if (manager == null) return;
             JsonObject state = manager.latchState(sessionId);
-            waiting = state != null && "waiting_user".equals(text(state, "status"))
-                    ? (state.has("userTakeover") ? TAKING_OVER : "等待用户：" + firstLine(text(state, "reason"))) : null;
             BrowserAudit audit = manager.boundAudit();
             tail = audit == null ? null : audit.tail(LOG_LINES);
             BrowserSession existing = manager.existingSession();   // 纯内存；没有会话或没连浏览器就不碰
+            waiting = waitingLineFrom(state, existing);
             files = existing == null ? Collections.<BrowserActivityFeed.Entry>emptyList() : existing.activityFeed().entries();
         } catch (IOException | RuntimeException busy) { return; }
         Platform.runLater(() -> {
@@ -1196,7 +1583,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
                 BrowserSession session = manager == null ? null : manager.session();
                 if (session == null) { say(what + "：浏览器插件没有配置"); return; }
                 if (needsOpenPage && session.currentTabId().isEmpty()) { say(what + "：还没有打开任何页面（先在地址栏里打开一个）"); return; }
-                BrowserTabHandle handle = sessionId == null ? null : manager.tabHandle(sessionId);
+                BrowserTabHandle handle = actingHandle(manager);
                 String out = session.asUser(() -> handle == null ? action.run(session)
                         : session.withHandle(handle, () -> action.run(session)));
                 say(what + "：" + firstLine(out));
@@ -1204,7 +1591,55 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         });
     }
 
+    /**
+     * 用户点了「接管」/「继续」（界面线程）。默认走新逻辑：经 {@link PanelTakeoverGateway} 按内核真实的状态分流
+     * （tools.json 的 browser.takeoverPanelUnifiedResume=false 时走下面 2.4.40 的旧逻辑）。界面线程只发请求：
+     * 点击瞬间先把光标桥闩上、清屏（纯界面内存），内核调用在接管那条线程上。
+     */
+    /**
+     * 后退 / 前进 / 刷新 / 截图 / 地址栏落在哪个页签上：跟随时是模型句柄（没句柄 = 会话当前页，和以前一样）；
+     * 手动查看看的是别的页签时落在正在看的那一页上——用一次性的临时句柄，不动模型的句柄（和下拉选页签一个规矩）。
+     */
+    private BrowserTabHandle actingHandle(BrowserManager manager) {
+        BrowserTabHandle handle = manager == null || sessionId == null ? null : manager.tabHandle(sessionId);
+        if (!viewingAnotherTab(handle)) return handle;
+        BrowserTabHandle temporary = new BrowserTabHandle();
+        temporary.bind(displayTargetId);
+        return temporary;
+    }
+
+    /** 手动查看模式下，画面看的是不是模型句柄绑的那一页以外的页签 */
+    private boolean viewingAnotherTab(BrowserTabHandle handle) {
+        String viewing = displayTargetId == null ? "" : displayTargetId;
+        return displayMode == DisplayMode.MANUAL_LOCKED && !viewing.isEmpty()
+                && (handle == null || !handle.bound() || !viewing.equals(handle.targetId()));
+    }
+
     private void takeover(final boolean takeOverNow) {
+        if (!unifiedResumeOn()) { takeoverLegacy(takeOverNow); return; }
+        say(takeOverNow ? TAKEOVER_PENDING_TEXT : RESUME_PENDING_TEXT);
+        if (takeOverNow && cursorBridge != null) cursorBridge.latchTakeover();
+        takeoverCalls.execute(() -> {
+            try {
+                takeOverOrResume(takeOverNow);
+            } catch (IOException | RuntimeException problem) {
+                if (takeOverNow && cursorBridge != null) cursorBridge.releaseTakeoverLatch();
+                say((takeOverNow ? "接管" : "继续") + "没有做成：" + problem.getMessage());
+            }
+        });
+    }
+
+    private boolean unifiedResumeOn() {
+        BrowserManager manager = managers.get();
+        return manager == null || manager.config().takeoverPanelUnifiedResume;
+    }
+
+    /**
+     * 2.4.40 的面板按钮逻辑（tools.json 的 browser.takeoverPanelUnifiedResume=false 时才走），原样保留作回退：
+     * 点「接管」时光标桥和管理器各置位一次（同一次点击两次 pause）；点「继续」只认「用户接管」，登录暂停 / 结果不确定时
+     * 内核报「当前没有用户接管」，而结束了接管、页签上还留着暂停时面板照样说「可以接着操作」。
+     */
+    private void takeoverLegacy(final boolean takeOverNow) {
         if (takeOverNow && cursorBridge != null) cursorBridge.requestTakeoverAsync("用户点击人工接管");
         calls.execute(() -> {
             try {
@@ -1224,6 +1659,226 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         });
     }
 
+    /** 后台线程（接管那一条）：「接管」只置位一次；「继续」先问状态再分流 */
+    private void takeOverOrResume(final boolean takeOverNow) throws IOException {
+        BrowserManager manager = managers.get();
+        if (manager == null) { say("浏览器插件没有配置"); return; }
+        if (!takeOverNow) { continueFromPanel(manager); return; }
+        BrowserSession existing = manager.existingSession();   // 纯内存
+        if (existing != null) {
+            try { existing.agentActions().clear(TAKEOVER_LABEL); }   // 光标换到新的代次：正在跑的那个动作剩下的事件不再画出来
+            catch (RuntimeException cursorQuiet) { /* 光标清不掉也要照常接管 */ }
+        }
+        JsonObject latch = takeoverGateway.requestTakeover(manager, sessionId);   // 整个按钮只在这里置位一次
+        JsonObject view = takeoverGateway.status(manager.existingSession(), manager.tabHandle(sessionId));
+        boolean takeover = isTakeover(view);
+        if (!takeover && cursorBridge != null) cursorBridge.releaseTakeoverLatch();   // 没接管成：光标不再拦着
+        String told = waitingLine(view);
+        final String line = takeover && told != null ? told
+                : "接管没有做成：内核没有进入「用户接管」状态" + detailOf(view, latch);
+        final boolean taken = takeover;
+        runOnFx(() -> { if (!closed) { waitingText = taken ? line : null; render(); } });
+        say(line);
+        pollNow();
+    }
+
+    private static boolean isTakeover(JsonObject view) {
+        return view != null && (USER_TAKEOVER.equals(text(view, "state")) || bool(view, "userTakeover"));
+    }
+
+    private static String detailOf(JsonObject view, JsonObject latch) {
+        String reason = text(view, "reason");
+        if (reason.isEmpty() && latch != null) reason = text(latch, "reason");
+        if (reason.isEmpty() && latch != null) reason = text(latch, "status");
+        return reason.isEmpty() ? "" : "（" + firstLine(reason) + "）";
+    }
+
+    /** 后台线程：「继续」先问内核现在是什么状态，再决定直接恢复、先让用户选一下、还是只说明 */
+    private void continueFromPanel(BrowserManager manager) throws IOException {
+        BrowserSession session = manager.existingSession();   // 纯内存
+        BrowserTabHandle tab = manager.tabHandle(sessionId);
+        ResumePlan plan = planResume(takeoverGateway.status(session, tab));
+        if (!plan.callKernel) { say(plan.message); return; }
+        if (plan.askFirst) { final ResumePlan waiting = plan; runOnFx(() -> offerChoice(waiting)); return; }
+        JsonObject result = takeoverGateway.resume(session, tab, plan.resolution);
+        JsonObject after = takeoverGateway.status(session, tab);
+        // 登录暂停：内核没直接放行（挡回来了，或者说处理了、页签却还停在登录暂停上）——让用户明确确认一次「已登录」
+        if (plan.confirmAfterRefusal && (needsConfirm(result) || PAUSED_LOGIN.equals(stateOf(after)))) {
+            final ResumePlan waiting = plan;
+            runOnFx(() -> offerChoice(waiting));
+            return;
+        }
+        finishResume(plan, result, after);
+    }
+
+    /** 用户在面板上选了（已执行 / 未执行 / 已登录）之后：按选的口径再调一次内核 */
+    private void resumeWith(ResumePlan plan, String resolution) throws IOException {
+        BrowserManager manager = managers.get();
+        BrowserSession session = manager == null ? null : manager.existingSession();
+        BrowserTabHandle tab = manager == null || sessionId == null ? null : manager.tabHandle(sessionId);
+        JsonObject result = takeoverGateway.resume(session, tab, resolution);
+        finishResume(plan, result, takeoverGateway.status(session, tab));
+    }
+
+    /** 内核的恢复调用回来了：按它最终的真实状态说，光标闩锁、状态行一并对齐（面板说能继续的时候模型一定不被「用户接管」拦着） */
+    private void finishResume(ResumePlan plan, JsonObject result, JsonObject after) {
+        final boolean released = after == null ? bool(result, "ok") : !isTakeover(after);
+        final String message = resumeMessage(plan, result, after == null ? "" : text(after, "state"));
+        final String line = after == null ? null : waitingLine(after);
+        runOnFx(() -> {
+            if (closed) return;
+            pendingChoice = null;
+            hideChoice();
+            waitingText = line;
+            render();
+            if (cursorBridge != null) cursorBridge.releaseTakeoverLatchIfResumed(released);
+        });
+        say(message);
+        pollNow();
+    }
+
+    /** 界面线程：内核要用户明确选一下时，在工具条下面出一行选项（不弹窗口）。只在用户点了「继续」之后才出 */
+    private void offerChoice(ResumePlan plan) {
+        if (closed || plan == null) return;
+        pendingChoice = plan;
+        boolean uncertain = UNCERTAIN_WRITE.equals(plan.state);
+        choiceLabel.setText(uncertain ? "上一个动作结果不确定：核对页面 / 服务端之后选一个——" : "这个页签停在登录 / 验证码暂停上：确认你已经处理完了？");
+        choicePrimary.setText(uncertain ? "已执行（applied）" : "已登录，继续");
+        choiceSecondary.setText(uncertain ? "未执行（not_applied）" : "");
+        choiceSecondary.setVisible(uncertain);
+        choiceSecondary.setManaged(uncertain);
+        choiceBar.setVisible(true);
+        choiceBar.setManaged(true);
+        say(uncertain ? UNCERTAIN_ASK_TEXT : LOGIN_ASK_TEXT);
+    }
+
+    private void hideChoice() {
+        if (!Platform.isFxApplicationThread()) { Platform.runLater(this::hideChoice); return; }
+        choiceBar.setVisible(false);
+        choiceBar.setManaged(false);
+    }
+
+    /** 用户在那一行选项里点了「已执行」/「未执行」（结果不确定）或者「已登录，继续」（登录暂停） */
+    private void answerChoice(boolean primary) {
+        ResumePlan plan = pendingChoice;
+        pendingChoice = null;
+        hideChoice();
+        if (plan == null) return;
+        String resolution = UNCERTAIN_WRITE.equals(plan.state) ? (primary ? APPLIED : NOT_APPLIED) : CONFIRM_LOGIN;
+        final ResumePlan chosen = new ResumePlan(plan.state, resolution, plan.message, false, false, true);   // 带着所选的口径
+        say("正在按你的选择继续…");
+        takeoverCalls.execute(() -> {
+            try {
+                resumeWith(chosen, resolution);
+            } catch (IOException | RuntimeException problem) {
+                say("继续没有做成：" + problem.getMessage());
+            }
+        });
+    }
+
+    /** 用户没选：什么都不动，浏览器保持原样 */
+    private void cancelChoice() {
+        pendingChoice = null;
+        hideChoice();
+        say(CANCELLED_TEXT);
+    }
+
+    // ---------- 「继续」怎么走、结果怎么说（纯函数，界面和测试共用） ----------
+
+    /** 内核说的状态：没说按空闲；认不出的按「别的暂停」（不说空闲乱放行） */
+    static String stateOf(JsonObject view) {
+        String state = view == null ? "" : text(view, "state");
+        if (state.isEmpty()) return IDLE;
+        return TAKEOVER_STATES.contains(state) ? state : PAUSED_OTHER;
+    }
+
+    static String describeState(String state) {
+        if (USER_TAKEOVER.equals(state)) return "用户接管";
+        if (PAUSED_LOGIN.equals(state)) return "登录 / 验证码暂停";
+        if (UNCERTAIN_WRITE.equals(state)) return "结果不确定的动作";
+        if (PAUSED_OTHER.equals(state)) return "需要人工处理的暂停";
+        return "空闲";
+    }
+
+    /**
+     * 「继续」点下去之后怎么走：
+     * <ul>
+     *   <li>没在等谁：不是错误——内核有面板入口就调一下让它自己收尾，没有就直接说明「当前未处于接管 / 暂停状态」；</li>
+     *   <li>用户接管：直接恢复；</li>
+     *   <li>结果不确定的动作：先让用户核对选「已执行 / 未执行」，选了再按口径恢复（不点一下就当没风险地清掉）；</li>
+     *   <li>登录 / 验证码暂停：先直接恢复，内核要明确确认再问用户「已登录？」；</li>
+     *   <li>别的暂停：直接恢复；</li>
+     *   <li>内核还没有面板恢复入口（基线）时，只有「用户接管」面板解除得了：其余如实说明要在对话里由模型按规矩 resume。</li>
+     * </ul>
+     */
+    static ResumePlan planResume(JsonObject view) {
+        String state = stateOf(view), reason = firstLine(text(view, "reason"));
+        boolean advanced = bool(view, "panelApi");
+        if (USER_TAKEOVER.equals(state)) return new ResumePlan(state, RESUME, null, false, false, true);
+        if (IDLE.equals(state)) return advanced ? new ResumePlan(state, RESUME, null, false, false, true)
+                : new ResumePlan(state, RESUME, IDLE_RESUME_TEXT, false, false, false);
+        if (!advanced) return new ResumePlan(state, RESUME, "还没能继续：" + describeState(state)
+                + "只能在对话里由模型按规矩 resume（当前浏览器内核没有给面板留解除它的入口）" + (reason.isEmpty() ? "" : "：" + reason), false, false, false);
+        if (UNCERTAIN_WRITE.equals(state)) return new ResumePlan(state, RESUME, null, true, false, true);
+        if (PAUSED_LOGIN.equals(state)) return new ResumePlan(state, RESUME, null, false, true, true);
+        return new ResumePlan(state, RESUME, null, false, false, true);
+    }
+
+    /** 登录暂停下直接恢复被内核挡回来了，是不是要用户明确确认「已登录」才算：内核标了要确认，或者没说去哪了 / 还停在登录暂停上 */
+    static boolean needsConfirm(JsonObject result) {
+        if (result == null || bool(result, "ok")) return false;
+        for (String flag : new String[]{"needsConfirm", "confirmRequired", "needConfirm", "confirm"})
+            if (bool(result, flag)) return true;
+        String state = text(result, "state");
+        return state.isEmpty() || PAUSED_LOGIN.equals(state);
+    }
+
+    /** 恢复调用回来之后状态行说的话：按内核最终的真实状态说，不按「调用没抛异常」说 */
+    static String resumeMessage(ResumePlan plan, JsonObject result, String afterState) {
+        if (plan == null) return "继续没有做成：内核没有应答";
+        if (result == null) return IDLE.equals(plan.state) ? IDLE_RESUME_TEXT : "继续没有做成：内核没有应答";
+        boolean ok = bool(result, "ok");
+        String message = result == null ? "" : firstLine(text(result, "message"));
+        String after = afterState == null || afterState.isEmpty() ? (result == null ? "" : text(result, "state")) : afterState;
+        boolean idle = after.isEmpty() ? ok : IDLE.equals(after);
+        if (IDLE.equals(plan.state) && !ok) return IDLE_RESUME_TEXT;   // 本来就没在等谁：内核的「没有接管」不是错误
+        if (ok && idle) {
+            if (IDLE.equals(plan.state)) return IDLE_RESUME_TEXT;
+            if (APPLIED.equals(plan.resolution) || NOT_APPLIED.equals(plan.resolution))
+                return "已记录你的核对（上一个动作" + (APPLIED.equals(plan.resolution) ? "已执行" : "未执行") + "），模型可以接着操作浏览器";
+            if (CONFIRM_LOGIN.equals(plan.resolution)) return "已确认登录：模型可以接着操作浏览器";
+            return RESUMED_TEXT;
+        }
+        if (ok) return "已处理「继续」，但页面还在等待人工处理（" + describeState(after) + "）" + (message.isEmpty() ? "" : "：" + message);
+        return "继续没有做成：" + (message.isEmpty() ? describeState(after) : message);
+    }
+
+    /** 轮询到的「等待用户」在状态行上怎么说：先按老的口径；新逻辑下内核有面板入口、说得出更具体的一句（带作用域的接管 / 登录 / 结果不确定）就用它 */
+    private String waitingLineFrom(JsonObject state, BrowserSession existing) {
+        if (state == null || !"waiting_user".equals(text(state, "status"))) return null;
+        String legacy = state.has("userTakeover") ? TAKING_OVER : "等待用户：" + firstLine(text(state, "reason"));
+        if (!unifiedResumeOn()) return legacy;
+        try {
+            BrowserManager manager = managers.get();
+            JsonObject view = takeoverGateway.status(existing, manager == null || sessionId == null ? null : manager.tabHandle(sessionId));
+            String finer = bool(view, "panelApi") ? waitingLine(view) : null;
+            return finer == null ? legacy : finer;
+        } catch (RuntimeException gatewayFailed) { return legacy; }
+    }
+
+    /** 某个状态下状态行该说的那句；空闲是 null。内核没有面板入口时只说在等什么，不让人白点「继续」 */
+    static String waitingLine(JsonObject view) {
+        if (view == null) return null;
+        String state = stateOf(view), kernel = firstLine(text(view, "latchState")), reason = firstLine(text(view, "reason"));
+        if (IDLE.equals(state)) return null;
+        if (USER_TAKEOVER.equals(state)) return kernel.isEmpty() ? TAKING_OVER : "你正在接管：" + kernel + "，做完点「继续」";
+        String detail = firstNonEmpty(kernel, reason, describeState(state));
+        if (!bool(view, "panelApi")) return "等待用户：" + detail;
+        if (UNCERTAIN_WRITE.equals(state)) return "等待用户：" + detail + "——核对后点「继续」选择已执行 / 未执行";
+        if (PAUSED_LOGIN.equals(state)) return "等待用户：" + detail + "——处理完点「继续」";
+        return "等待用户：" + detail + "（处理后点「继续」）";
+    }
+
     /** 截图存到工作区的 browser-downloads 下（和模型截图落的是同一类位置） */
     private void screenshot() {
         calls.execute(() -> {
@@ -1237,7 +1892,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
                 Path dir = Paths.get(workspace.workDir()).resolve("browser-downloads").toAbsolutePath().normalize();
                 Files.createDirectories(dir);
                 Path file = dir.resolve("面板截图-" + new SimpleDateFormat("yyyyMMdd-HHmmss").format(new Date()) + ".png");
-                BrowserTabHandle handle = sessionId == null ? null : manager.tabHandle(sessionId);
+                BrowserTabHandle handle = actingHandle(manager);
                 String out = session.asUser(() -> handle == null ? session.screenshot(file.toString(), false)
                         : session.withHandle(handle, () -> session.screenshot(file.toString(), false)));
                 say("截图：" + firstLine(out));
@@ -1247,25 +1902,31 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
 
     // ==================== 页签下拉 ====================
 
+    /** 页签清单：下拉框立刻按缓存的快照填（不等），再催缓存刷一遍——刷到了由监听更新，取不到的原因也由监听说 */
     private void reloadTabs() {
-        final String session = sessionId;
-        calls.execute(() -> {
-            List<TabItem> listed = new ArrayList<TabItem>();
-            String problem = null;
-            try {
-                BrowserManager manager = managers.get();
-                BrowserSession s = manager == null ? null : manager.session();
-                if (s != null) for (String[] row : s.tabSummaries()) listed.add(new TabItem(row[0], row[1], row[2]));
-            } catch (IOException | RuntimeException listing) { problem = listing.getMessage(); }
-            final List<TabItem> items = listed;
-            final String why = problem;
-            Platform.runLater(() -> {
-                if (!shown || closed) return;
-                tabs.setItems(FXCollections.observableArrayList(items));
-                if (!items.isEmpty()) selectTab(items.get(0).targetId);
-                if (why != null) say("页签清单取不到：" + why);
-            });
-        });
+        tabCache.refresh();
+        runOnFx(() -> applyTabRows(tabCache.snapshot()));
+    }
+
+    /** 界面线程：下拉框按快照更新。清单没变就不动它（免得把选中的那一项改掉）；变了就选中画面正在看的页签，不在列表里选第一个 */
+    private void applyTabRows(TabSummaryCache.Snapshot snapshot) {
+        List<TabItem> items = new ArrayList<TabItem>();
+        if (snapshot != null && snapshot.available())
+            for (String[] row : snapshot.rows()) items.add(new TabItem(row[0], row[1], row[2]));
+        if (sameItems(tabs.getItems(), items)) return;
+        tabs.setItems(FXCollections.observableArrayList(items));
+        if (items.isEmpty()) return;
+        selectTab(!currentTargetId.isEmpty() ? currentTargetId : displayTargetId == null ? "" : displayTargetId);
+    }
+
+    private static boolean sameItems(List<TabItem> a, List<TabItem> b) {
+        if (a.size() != b.size()) return false;
+        for (int i = 0; i < a.size(); i++) {
+            TabItem x = a.get(i), y = b.get(i);
+            if (!java.util.Objects.equals(x.targetId, y.targetId) || !java.util.Objects.equals(x.title, y.title)
+                    || !java.util.Objects.equals(x.url, y.url)) return false;
+        }
+        return true;
     }
 
     /** 下拉框里选中镜像正看着的那个页签；镜像没在看就选列表第一个。只在界面线程上调 */
@@ -1297,10 +1958,31 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         return o != null && o.has(key) && o.get(key).isJsonPrimitive() ? o.get(key).getAsString() : "";
     }
 
+    private static boolean bool(JsonObject o, String key) {
+        try {
+            return o != null && o.has(key) && o.get(key).isJsonPrimitive() && o.get(key).getAsBoolean();
+        } catch (RuntimeException notBoolean) { return false; }
+    }
+
+    private static String firstNonEmpty(String... options) {
+        for (String option : options) if (option != null && !option.isEmpty()) return option;
+        return "";
+    }
+
     /** 测试看得到的状态行、画面、页签下拉、操作记录和「显示窗口」 */
     Label statusLabel() { return status; }
     ImageView view() { return view; }
     ComboBox<TabItem> tabBox() { return tabs; }
     TextArea logBox() { return log; }
     Button showWindowButton() { return showWindow; }
+    /** 测试看得到：「恢复跟随」、内核要用户选一下时那一行、页签清单缓存 */
+    Button followButton() { return followButton; }
+    FlowPane choiceBarBox() { return choiceBar; }
+    Label choiceLabelBox() { return choiceLabel; }
+    Button choicePrimaryButton() { return choicePrimary; }
+    Button choiceSecondaryButton() { return choiceSecondary; }
+    Button choiceCancelButton() { return choiceCancel; }
+    TabSummaryCache tabCache() { return tabCache; }
+    /** 镜像线程最近一次解析到的「模型此刻在操作的页签」 */
+    String modelTargetForTest() { return modelTargetId; }
 }
