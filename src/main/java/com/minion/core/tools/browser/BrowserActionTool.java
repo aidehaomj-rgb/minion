@@ -541,8 +541,10 @@ public class BrowserActionTool implements Tool {
         // 动作真正落在哪个页签上、那时那个页签的地址：在页签上下文里记下来（会话切回原来的页签之前）
         final String[] actual={"",""};
         ToolResult out;
+        System.err.println("TRUTHDBG before run cursor="+truthCursor+" action="+earlyAction+" args="+args);
         try{out=BrowserTabHandle.around(handle,BrowserTabHandle.safeLabel(text(args,"action")),()->session.asToolOwner(handle==null?"":handle.ownerKey(),()->run(session,args,actual)));}
         catch(Exception e){out=errorResult(e);}
+        System.err.println("TRUTHDBG after run out="+out.output+" ok="+out.ok+" noSE="+out.noSideEffect);
         if(BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction) || cfg().truthReceiptEnabled && ("fill".equals(earlyAction)||"upload".equals(earlyAction)))
             out=closedLoopAfterRun(session,args,earlyAction,out,actionTabId,executed,truthCursor);
         boolean actualTarget=cfg().auditActualTargetUrlEnabled();
@@ -622,8 +624,11 @@ public class BrowserActionTool implements Tool {
                         cl.postActionReadback,cl.closedLoopDiagnostics,actionEventListener,
                         "",taskRevision,reobserved[0],candidateCount[0],boundId);
                 if (cl.truthReceiptEnabled && !finished.noSideEffect && (BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction) || "fill".equals(earlyAction) || "upload".equals(earlyAction))) {
+                    java.util.List<com.google.gson.JsonObject> dbgEvents = session.truthEventsSince(truthCursorValue);
+                    System.err.println("TRUTHDBG cursor="+truthCursorValue+" current="+session.truthEventCursor()+" events="+dbgEvents.size()+" action="+earlyAction);
+                    for (com.google.gson.JsonObject dbg : dbgEvents) System.err.println("TRUTHDBG ev="+dbg);
                     BusinessTruthReceipt receipt = BusinessTruthReceiptVerifier.verify(session, args,
-                            session.truthEventsSince(truthCursorValue), cl.truthReceiptMaxBodyChars, truthCursorValue);
+                            dbgEvents, cl.truthReceiptMaxBodyChars, truthCursorValue);
                     try {
                         JsonObject node = finished.output != null && finished.output.trim().startsWith("{") ? new com.google.gson.JsonParser().parse(finished.output).getAsJsonObject() : new JsonObject();
                         node.add("businessTruth", receipt.toJson());
