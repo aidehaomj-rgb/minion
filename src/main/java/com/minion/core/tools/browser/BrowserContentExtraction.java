@@ -17,6 +17,10 @@ import java.util.regex.Pattern;
  * {@code maxChars}（1–50000，默认 12000）、{@code frameSelector}（within 是选择器时限定同源 frame）。
  * 截断在 Java 这边按字符数做，并避免切开 UTF-16 代理对；返回 JSON 带 title / url / markdown / truncated / chars /
  * maxChars / empty。</p>
+ *
+ * <p>行窗口游标分页（P0-4，默认关）：{@code maxRows>0} 时改走 {@link #EXTRACT_ROWS_FN}，按 {@code rowOffset} / {@code maxRows}
+ * 取表格行的一页，结果多出 rowOffset / maxRows / totalRows / rowCount / hasMoreRows（还有更多行时 nextRowOffset）；不传或 0 时
+ * 页面脚本、输出都与基线完全一致。两个参数不进 Schema，说明在 {@code BrowserActionTool.CONTENT_HELP}。</p>
  */
 final class BrowserContentExtraction {
     private BrowserContentExtraction() { }
@@ -24,6 +28,10 @@ final class BrowserContentExtraction {
     static final int DEFAULT_MAX_CHARS = 12000;
     static final int MAX_CHARS = 50000;
     static final int MIN_MAX_CHARS = 1;
+    /** 行窗口：rowOffset 的上限 */
+    static final int MAX_ROW_OFFSET = 1000000;
+    /** 行窗口：maxRows 的上限（0 = 关闭） */
+    static final int MAX_ROWS_CAP = 1000;
     private static final Pattern REF_SHAPE = Pattern.compile("@?(f[1-9][0-9]{0,2}:)?e[1-9][0-9]{0,3}");
 
     /** extract_content 的页面规则：去噪音、标题/段落/列表/表格转紧凑 Markdown；纯 ES5 */
@@ -115,6 +123,91 @@ final class BrowserContentExtraction {
             + "var url=doc&&doc.location?String(doc.location.href||''):'';"
             + "return {markdown:markdown,truncated:overflow,title:title,url:url};}";
 
+    /**
+     * 行窗口模式的页面规则（rowOffset / maxRows；maxRows>0 才用，纯 ES5）。<b>先切行、再格式化</b>：每张表只用 rowsOf 收集
+     * TR 节点的引用数组，按行窗口切出目标行之后，才对切片内的行调 cellsOf / collectText 拼 Markdown——被跳过的行不做任何
+     * 字符串构建，这是省内存的核心。去噪、取行、取单元格的规则与 {@link #EXTRACT_FN} 逐字符相同。
+     *
+     * <p>行计数口径：每张表的行序列 = 原 tableMarkdown 的数据行（没有单元格的行不算），第 0 行是该表的表头；表按文档顺序
+     * 排成一个全局序列（与原脚本 walk / list 走到表的顺序相同），totalRows 只数 DOM 节点、不读单元格文字。字符上限按整行
+     * 生效：某一行加进去会超过 maxChars 就停，剩下的行留给下一页（charClipped）。每张表的片段自带它的第 0 行表头和分隔线，
+     * 表头不计入行数。</p>
+     */
+    static final String EXTRACT_ROWS_FN =
+            "function(root,maxChars,rowOffset,maxRows){"
+            + "var limit=Math.max(1,Number(maxChars)||12000);"
+            + "var offset=Math.max(0,Math.floor(Number(rowOffset)||0));"
+            + "var cap=Math.max(1,Math.floor(Number(maxRows)||1));"
+            + "var doc=root&&root.ownerDocument?root.ownerDocument:(root&&root.documentElement?root:(typeof document!=='undefined'?document:null));"
+            + "var BLOCKS=' DIV SECTION ARTICLE MAIN HEADER HGROUP DL DT DD FIGURE FIGCAPTION FORM FIELDSET DETAILS SUMMARY ADDRESS BODY HTML ';"
+            + "function tagOf(x){return String(x&&x.tagName||'').toUpperCase();}"
+            + "function attr(el,n){try{return el&&el.getAttribute?el.getAttribute(n):null;}catch(e){return null;}}"
+            + "function styleHidden(el){try{var w=doc&&doc.defaultView;if(w&&w.getComputedStyle){var cs=w.getComputedStyle(el);"
+            + "if(cs&&(cs.display==='none'||cs.visibility==='hidden'||cs.visibility==='collapse'))return true;}}catch(e){}return false;}"
+            + "function isNoise(el){var t=tagOf(el);"
+            + "if(t==='SCRIPT'||t==='STYLE'||t==='NOSCRIPT'||t==='TEMPLATE'||t==='NAV'||t==='ASIDE'||t==='FOOTER'||t==='SVG'||t==='CANVAS'||t==='IFRAME')return true;"
+            + "var role=String(attr(el,'role')||'').toLowerCase();if(role==='navigation'||role==='complementary'||role==='contentinfo')return true;"
+            + "if(attr(el,'hidden')!==null)return true;if(String(attr(el,'aria-hidden')||'').toLowerCase()==='true')return true;"
+            + "if(el&&el.style&&(el.style.display==='none'||el.style.visibility==='hidden'))return true;"
+            + "if(styleHidden(el))return true;return false;}"
+            + "function kidsOf(el){if(!el)return [];"
+            + "if(tagOf(el)==='SLOT'&&el.assignedNodes){var assigned=null;try{assigned=el.assignedNodes({flatten:true});}catch(e){try{assigned=el.assignedNodes();}catch(e2){assigned=null;}}if(assigned&&assigned.length)return assigned;}"
+            + "if(el.shadowRoot)return el.shadowRoot.childNodes||[];return el.childNodes||[];}"
+            + "function norm(s){return String(s==null?'':s).replace(/[\\s\\u00a0]+/g,' ').trim();}"
+            + "function esc(s){s=norm(s);if(!s)return '';"
+            + "s=s.replace(/\\\\/g,'\\\\\\\\');"
+            + "s=s.replace(/([`*_\\[\\]<>])/g,'\\\\$1');"
+            + "s=s.replace(/^([#>\\-+])/,'\\\\$1');"
+            + "s=s.replace(/^(\\d+)\\./,'$1\\\\.');"
+            + "return s;}"
+            + "function escCell(s){return esc(s).replace(/\\|/g,'\\\\|');}"
+            + "function isBlockTag(t){return BLOCKS.indexOf(' '+t+' ')>=0;}"
+            + "function collectText(node,skipLists){var parts=[];"
+            + "function go(n,d){if(!n||d>200)return;if(n.nodeType===3){parts.push(String(n.nodeValue||''));return;}"
+            + "if(n.nodeType!==1)return;var t=tagOf(n);if(isNoise(n))return;if(t==='BR'){parts.push(' ');return;}"
+            + "if(skipLists&&(t==='UL'||t==='OL'||t==='TABLE'))return;"
+            + "var cs=kidsOf(n);for(var i=0;i<cs.length;i++)go(cs[i],d+1);if(isBlockTag(t))parts.push(' ');}"
+            + "go(node,0);return parts.join('');}"
+            + "function nestedLists(li){var out=[];function walk(n,d){if(!n||d>200)return;var cs=kidsOf(n);"
+            + "for(var i=0;i<cs.length;i++){var c=cs[i];if(!c||c.nodeType!==1||isNoise(c))continue;var t=tagOf(c);"
+            + "if(t==='UL'||t==='OL'||t==='TABLE'){out.push(c);continue;}walk(c,d+1);}}walk(li,0);return out;}"
+            + "function rowsOf(tableEl){var rows=[];function scan(n,d){if(!n||d>200)return;var cs=kidsOf(n);"
+            + "for(var i=0;i<cs.length;i++){var c=cs[i];if(!c||c.nodeType!==1||isNoise(c))continue;var t=tagOf(c);"
+            + "if(t==='TR'){rows.push(c);continue;}if(t==='TABLE'||t==='UL'||t==='OL')continue;scan(c,d+1);}}scan(tableEl,0);return rows;}"
+            + "function cellsOf(tr){var cells=[];function scan(n,d){if(!n||d>200)return;var cs=kidsOf(n);"
+            + "for(var i=0;i<cs.length;i++){var c=cs[i];if(!c||c.nodeType!==1||isNoise(c))continue;var t=tagOf(c);"
+            + "if(t==='TD'||t==='TH'){cells.push(c);continue;}if(t==='TABLE'||t==='TR')continue;scan(c,d+1);}}scan(tr,0);return cells;}"
+            + "var tables=[];"
+            + "function listTables(el,depth){if(depth>200)return;var cs=kidsOf(el);"
+            + "for(var i=0;i<cs.length;i++){var c=cs[i];if(!c||c.nodeType!==1)continue;var t=tagOf(c);if(isNoise(c))continue;"
+            + "if(t==='LI'){var nested=nestedLists(c);for(var j=0;j<nested.length;j++){var n=nested[j];"
+            + "if(tagOf(n)==='TABLE')tables.push(n);else listTables(n,depth+1);}}"
+            + "else if(t==='UL'||t==='OL')listTables(c,depth);else if(t==='TABLE')tables.push(c);}}"
+            + "function walk(n,depth){if(!n||depth>200)return;"
+            + "if(n.nodeType!==1){var cs0=kidsOf(n);for(var z=0;z<cs0.length;z++)walk(cs0[z],depth+1);return;}"
+            + "var t=tagOf(n);if(isNoise(n))return;"
+            + "if(t==='UL'||t==='OL'){listTables(n,0);return;}if(t==='TABLE'){tables.push(n);return;}"
+            + "if(/^H[1-6]$/.test(t)||t==='P'||t==='LI'||t==='PRE'||t==='BLOCKQUOTE')return;"
+            + "if(isBlockTag(t)){var cs1=kidsOf(n);for(var i1=0;i1<cs1.length;i1++)walk(cs1[i1],depth+1);return;}"
+            + "var cs2=kidsOf(n);for(var i2=0;i2<cs2.length;i2++)walk(cs2[i2],depth+1);}"
+            + "if(root){if(root.nodeType===1){if(!isNoise(root))walk(root,0);}else{var rcs=kidsOf(root);for(var r=0;r<rcs.length;r++)walk(rcs[r],0);}}"
+            + "var total=0,per=[];"
+            + "for(var a=0;a<tables.length;a++){var trs=rowsOf(tables[a]),rows=[],cols=0;"
+            + "for(var b=0;b<trs.length;b++){var cs=cellsOf(trs[b]);if(!cs.length)continue;rows.push(trs[b]);if(cs.length>cols)cols=cs.length;}"
+            + "if(rows.length){per.push({rows:rows,cols:cols,base:total});total+=rows.length;}}"
+            + "function sepLine(cols){var sep=[];for(var k=0;k<cols;k++)sep.push('---');return '| '+sep.join(' | ')+' |';}"
+            + "function rowLine(tr,cols){var cs=cellsOf(tr),row=[];for(var j=0;j<cs.length;j++)row.push(escCell(collectText(cs[j],false)));"
+            + "while(row.length<cols)row.push('');return '| '+row.join(' | ')+' |';}"
+            + "var emitted=0,size=0,charClipped=false,segs=[];"
+            + "for(var i=0;i<per.length&&emitted<cap&&!charClipped;i++){var table=per[i],start=Math.max(0,offset-table.base),end=Math.min(table.rows.length,offset+cap-table.base),opened=false;"
+            + "for(var k=start;k<end;k++){var pre=opened?'\\n':(size>0?'\\n\\n':'')+rowLine(table.rows[0],table.cols)+'\\n'+sepLine(table.cols)+'\\n';var text=rowLine(table.rows[k],table.cols);"
+            + "if(size+pre.length+text.length>limit){charClipped=true;break;}"
+            + "segs.push(pre,text);size+=pre.length+text.length;emitted++;opened=true;}}"
+            + "var markdown=segs.join('');"
+            + "var title=doc&&doc.title?String(doc.title):'';"
+            + "var url=doc&&doc.location?String(doc.location.href||''):'';"
+            + "return {markdown:markdown,truncated:charClipped,title:title,url:url,totalRows:total,emittedRows:emitted,rowOffset:offset,hasMore:(offset+emitted<total)};}";
+
     /** 参数校验：类型不对、越界在连浏览器之前就拒绝 */
     static void validate(JsonObject args) throws IOException {
         if (args == null) return;
@@ -123,6 +216,8 @@ final class BrowserContentExtraction {
         optionalString(args, "selector");
         optionalString(args, "frameSelector");
         maxChars(args);
+        rowOffset(args);
+        maxRows(args);
         if (within != null && !within.trim().isEmpty() && !REF_SHAPE.matcher(within.trim()).matches()) {
             // CSS 选择器的语法由页面 deepQueryAll / matches 报错；这里只挡空白以外的明显类型错误
             if (within.trim().length() > 2000) throw new IOException("within 选择器太长（最多 2000 个字符）");
@@ -131,6 +226,16 @@ final class BrowserContentExtraction {
 
     static int maxChars(JsonObject args) throws IOException {
         return integerInRange(args, "maxChars", DEFAULT_MAX_CHARS, MIN_MAX_CHARS, MAX_CHARS);
+    }
+
+    /** 行窗口偏移：跳过全局行序列的前几行，0–1000000，默认 0 */
+    static int rowOffset(JsonObject args) throws IOException {
+        return integerInRange(args, "rowOffset", 0, 0, MAX_ROW_OFFSET);
+    }
+
+    /** 行窗口大小：0–1000；0（默认）= 行窗口关闭，输出与基线一致 */
+    static int maxRows(JsonObject args) throws IOException {
+        return integerInRange(args, "maxRows", 0, 0, MAX_ROWS_CAP);
     }
 
     static String optionalString(JsonObject args, String key) throws IOException {
@@ -165,6 +270,8 @@ final class BrowserContentExtraction {
     static JsonObject extract(BrowserSession session, JsonObject args) throws IOException {
         validate(args);
         int maxChars = maxChars(args);
+        int rowOffset = rowOffset(args);
+        int maxRows = maxRows(args);
         String withinRaw = optionalString(args, "within");
         String refRaw = optionalString(args, "ref");
         String selectorRaw = optionalString(args, "selector");
@@ -183,28 +290,38 @@ final class BrowserContentExtraction {
         }
         JsonObject raw;
         if (useRef) {
-            raw = extractRef(session, ref, maxChars);
+            raw = extractRef(session, ref, maxChars, rowOffset, maxRows);
         } else {
-            raw = extractSelector(session, selector, frame, maxChars);
+            raw = extractSelector(session, selector, frame, maxChars, rowOffset, maxRows);
         }
-        return postProcess(raw, maxChars, withinKind, withinEcho);
+        return postProcess(raw, maxChars, withinKind, withinEcho, rowOffset, maxRows);
     }
 
-    private static JsonObject extractSelector(BrowserSession session, String selector, String frame, int maxChars) throws IOException {
+    private static JsonObject extractSelector(BrowserSession session, String selector, String frame, int maxChars, int rowOffset, int maxRows) throws IOException {
+        String fn = pageFunction(maxRows);
+        String callArgs = pageArgs(maxChars, rowOffset, maxRows);
         String expression;
         if (selector == null || selector.isEmpty()) {
             expression = "(function(){" + BrowserReliability.documentScript(frame)
-                    + "var root=d.body||d.documentElement;return (" + EXTRACT_FN + ")(root," + maxChars + ");})()";
+                    + "var root=d.body||d.documentElement;return (" + fn + ")(root," + callArgs + ");})()";
         } else {
             expression = "(function(){" + BrowserReliability.documentScript(frame)
                     + "var roots=deepQueryAll(d," + BrowserReliability.js(selector) + ");"
                     + "if(roots.length!==1)throw Error('within 选择器必须唯一匹配（匹配 '+roots.length+' 个）');"
-                    + "return (" + EXTRACT_FN + ")(roots[0]," + maxChars + ");})()";
+                    + "return (" + fn + ")(roots[0]," + callArgs + ");})()";
         }
         return BrowserReliability.object(session.inspect(expression));
     }
 
-    private static JsonObject extractRef(BrowserSession session, String rawRef, int maxChars) throws IOException {
+    /** 发给页面的函数：行窗口打开（maxRows>0）用行窗口脚本，否则用原来的脚本（selector / ref 两条路径共用） */
+    private static String pageFunction(int maxRows) { return maxRows > 0 ? EXTRACT_ROWS_FN : EXTRACT_FN; }
+
+    /** 页面函数的实参：行窗口关闭时只有 maxChars（与基线逐字符相同）；打开时再加 rowOffset / maxRows */
+    private static String pageArgs(int maxChars, int rowOffset, int maxRows) {
+        return maxRows > 0 ? maxChars + "," + rowOffset + "," + maxRows : String.valueOf(maxChars);
+    }
+
+    private static JsonObject extractRef(BrowserSession session, String rawRef, int maxChars, int rowOffset, int maxRows) throws IOException {
         AccessibilitySnapshot snapshot = session.enterContext("").snapshot;
         AccessibilitySnapshot.Ref target = snapshot == null ? null : snapshot.resolve(rawRef);
         if (target == null) throw new IOException("ref 不存在或快照已失效；请先执行 action=ax_snapshot，再提取该引用范围");
@@ -217,14 +334,14 @@ final class BrowserContentExtraction {
             session.preparePageScript();
             String objectId = session.resolveAxObject(target, group, frameSession);
             String function = "function(){" + BrowserDom.DEEP_JS
-                    + "var root=this;return (" + EXTRACT_FN + ")(root," + maxChars + ");}";
+                    + "var root=this;return (" + pageFunction(maxRows) + ")(root," + pageArgs(maxChars, rowOffset, maxRows) + ");}";
             return session.callOn(group, frameSession, objectId, function);
         } finally {
             session.releaseScriptGroups(group, frameSession);
         }
     }
 
-    private static JsonObject postProcess(JsonObject raw, int maxChars, String withinKind, String withinEcho) {
+    private static JsonObject postProcess(JsonObject raw, int maxChars, String withinKind, String withinEcho, int rowOffset, int maxRows) {
         String title = BrowserReliability.text(raw, "title");
         String url = BrowserReliability.text(raw, "url");
         String markdown = BrowserReliability.text(raw, "markdown");
@@ -248,11 +365,45 @@ final class BrowserContentExtraction {
             out.addProperty("within", withinEcho);
             out.addProperty("withinKind", withinKind);
         }
+        if (maxRows > 0) return withRowWindow(out, raw, markdown, truncated, rowOffset, maxRows);
         if (truncated)
             out.addProperty("hint", "内容超过 maxChars，已按字符截断（不拆代理对）；可调大 maxChars 重新提取");
         else if (markdown.isEmpty())
             out.addProperty("hint", "没有提取到正文内容（可能页面没有主体文本，或 within 范围内只有噪音 / 脚本 / 样式）");
         return out;
+    }
+
+    /**
+     * 行窗口模式（maxRows>0）多出来的键。页面脚本保证 markdown 不超过 maxChars、只有整行，rowCount 就是里面完整的数据行数；
+     * 没有更多行了就不再提「调大 maxChars」。
+     */
+    private static JsonObject withRowWindow(JsonObject out, JsonObject raw, String markdown, boolean truncated, int rowOffset, int maxRows) {
+        int totalRows = integer(raw, "totalRows");
+        int rowCount = integer(raw, "emittedRows");
+        boolean hasMore = rowOffset + rowCount < totalRows;
+        out.addProperty("rowOffset", rowOffset);
+        out.addProperty("maxRows", maxRows);
+        out.addProperty("totalRows", totalRows);
+        out.addProperty("rowCount", rowCount);
+        out.addProperty("hasMoreRows", hasMore);
+        if (hasMore) {
+            int next = rowOffset + rowCount;
+            out.addProperty("nextRowOffset", next);
+            // 按字符上限停在整行边界时 rowCount 可能是 0（连表头带第一行都放不下）：照 nextRowOffset 续读会原地不动，要说清楚
+            out.addProperty("hint", truncated
+                    ? "表格还有更多行，本次按 maxChars 停在整行边界；下一次带 rowOffset=" + next + " 继续提取，一行都放不下时先调大 maxChars"
+                    : "表格还有更多行，下一次带 rowOffset=" + next + " 继续提取");
+        } else if (markdown.isEmpty()) {
+            out.addProperty("hint", totalRows == 0
+                    ? "行窗口范围内没有表格行（页面或 within 范围内没有表格，或表格都是噪音）"
+                    : "没有更多的表格行：totalRows=" + totalRows + "，rowOffset=" + rowOffset + " 已到末尾");
+        }
+        return out;
+    }
+
+    /** 页面脚本给的整数；缺了或不是数按 0 */
+    private static int integer(JsonObject raw, String key) {
+        return raw.has(key) && raw.get(key).isJsonPrimitive() ? raw.get(key).getAsInt() : 0;
     }
 
     /** 按字符数截断，末尾不能留下单独的高代理项（不拆代理对） */
