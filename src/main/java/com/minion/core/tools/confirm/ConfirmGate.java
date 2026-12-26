@@ -694,6 +694,7 @@ public class ConfirmGate {
      * P0-3 功能 B：用户在确认卡上点了「允许一次」之后，给本会话开一条短时审批窗口。开关、名单、时限、次数只来自
      * 宿主的 Config，工具参数里写什么都不算。五条全满足才开，缺一条就什么都不做、行为与没有这个功能时一样：
      * 开关打开；名单里有这个工具；这次询问是第 13 步默认询问；不是 Bash；参数非空（各种人工确认卡都是空参数）。
+     * 仅托管（managedOnly）的项目里会话层的临时放行一律失效，窗口不会被认，所以也不开。
      */
     private void openApprovalWindow(Tool tool, PendingAsk pending) {
         if (!config.permissionWindowEnabled()) return;
@@ -701,6 +702,7 @@ public class ConfirmGate {
         if (pending.step != 13) return;
         if (isBash(tool)) return;
         if (pending.windowKey == null) return;
+        if (rules().managedOnly()) return;
         rules().addSessionApprovalWindow(tool.name(), pending.windowKey,
                 config.permissionWindowTtlMs(), config.permissionWindowMaxUses());
     }

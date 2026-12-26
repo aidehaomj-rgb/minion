@@ -155,6 +155,29 @@ public class SessionApprovalWindowEngineTest {
         assertEquals(0,uses(view));
     }
 
+    @Test public void aManagedOnlyStoreIsNeverAllowedByAWindow() throws Exception {
+        Path policy=tmp.newFolder().toPath().resolve("settings.json");
+        Files.write(policy,"{\"permissions\":{\"allow\":[\"Read\"],\"managedOnly\":true}}".getBytes(StandardCharsets.UTF_8));
+        RuleStore managed=new RuleStore().addSource(policy,PermissionRule.Source.POLICY);
+        RuleStore view=managed.sessionView();
+        assertTrue("会话视图沿用上级的 managedOnly 声明",view.managedOnly());
+        view.addSessionApprovalWindow("IntranetQuery",KEY,60000L,5);
+        assertFalse("仅托管：会话层的临时放行一律失效，窗口不认",view.windowAllows("intranetquery",KEY));
+        PermissionEngine.Verdict verdict=evaluate("IntranetQuery",view,armed(),null);
+        assertTrue(verdict.needsAsk());
+        assertEquals("裁决不是窗口放行，是原来的默认询问",13,verdict.step);
+        assertEquals("默认询问",verdict.reason);
+        assertEquals(0,uses(view));
+
+        Path ordinary=tmp.newFolder().toPath().resolve("settings.json");
+        Files.write(ordinary,"{\"permissions\":{\"allow\":[\"Read\"]}}".getBytes(StandardCharsets.UTF_8));
+        RuleStore control=new RuleStore().addSource(ordinary,PermissionRule.Source.POLICY).sessionView();
+        assertFalse(control.managedOnly());
+        control.addSessionApprovalWindow("IntranetQuery",KEY,60000L,5);
+        assertTrue("对照：同一份策略不声明仅托管，窗口照常生效",control.windowAllows("intranetquery",KEY));
+        assertEquals(WINDOW_REASON,evaluate("IntranetQuery",control,armed(),null).reason);
+    }
+
     @Test public void spentOrExpiredWindowsLeaveTheDefaultAsk() {
         RuleStore spent=new RuleStore().sessionView();
         spent.addSessionApprovalWindow("IntranetQuery",KEY,60000L,1);

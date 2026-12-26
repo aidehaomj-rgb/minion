@@ -309,9 +309,10 @@ public final class RuleStore {
         approvalWindows.add(new ApprovalWindow(toolName.trim().toLowerCase(Locale.ROOT), windowKey, now + ttlMs, maxUses));
     }
 
-    /** 纯查询，不扣次数：受限模式下恒为 false；要有未过期、工具相等、键精确相等且次数没用完的窗口 */
+    /** 纯查询，不扣次数：受限模式或仅托管（managedOnly，会话层的临时放行同样失效）下恒为 false；
+     *  要有未过期、工具相等、键精确相等且次数没用完的窗口 */
     public synchronized boolean windowAllows(String toolLower, String windowKey) {
-        if (restricted() || toolLower == null || windowKey == null || windowKey.isEmpty()) return false;
+        if (restricted() || managedOnly() || toolLower == null || windowKey == null || windowKey.isEmpty()) return false;
         return firstUsable(toolLower, windowKey, approvalClock.getAsLong()) >= 0;
     }
 

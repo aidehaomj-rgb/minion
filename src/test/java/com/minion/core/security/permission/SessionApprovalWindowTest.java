@@ -346,6 +346,29 @@ public class SessionApprovalWindowTest {
         assertEquals("之后照常弹窗",2,ui.sources.size());
     }
 
+    @Test public void aManagedOnlyProjectNeverOpensAWindowEvenWhenListedAndApproved() throws Exception {
+        Path policy=tmp.newFolder().toPath().resolve("settings.json");
+        Files.write(policy,"{\"permissions\":{\"allow\":[\"Read\"],\"managedOnly\":true}}".getBytes(StandardCharsets.UTF_8));
+        RuleStore managed=new RuleStore().addSource(policy,PermissionRule.Source.POLICY);
+        assertTrue(managed.managedOnly());
+        Recording ui=new Recording();
+        ConfirmGate project=new ConfirmGate(config(ON,"true",LIST,"IntranetQuery"),ui);
+        // 门只在装配时从 ProgramData 读企业策略，测试没法让它读到：把准备好的仅托管规则库装进这扇门，之后的裁决都走真实入口
+        Field rules=ConfirmGate.class.getDeclaredField("ruleStore");rules.setAccessible(true);rules.set(project,managed);
+        ConfirmGate session=project.forSession("A");
+        for(int i=0;i<3;i++){
+            assertTrue(project.check(QUERY,args("{\"sql\":\"select 1\"}")));
+            assertTrue(session.check(QUERY,args("{\"sql\":\"select 1\"}")));
+        }
+        assertEquals("仅托管的项目里，开关打开、名单点名、用户每次都批准，项目门和会话视图都照常问",6,ui.sources.size());
+        for(String source:ui.sources)assertEquals(DEFAULT_ASK,source);
+        assertTrue("项目门上没有开出窗口",managed.sessionApprovalWindowsDebug().isEmpty());
+        Field view=ConfirmGate.class.getDeclaredField("sessionRules");view.setAccessible(true);
+        RuleStore sessionRules=(RuleStore)view.get(session);
+        assertTrue("会话视图沿用上级的 managedOnly 声明",sessionRules.managedOnly());
+        assertTrue("会话视图上也没有开出窗口",sessionRules.sessionApprovalWindowsDebug().isEmpty());
+    }
+
     @Test public void anAskForcedByARuleOpensNoWindow() throws Exception {
         Recording ui=new Recording();
         ConfirmGate gate=new ConfirmGate(config(ON,"true",LIST,"IntranetQuery"),ui);
