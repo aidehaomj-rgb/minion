@@ -17,11 +17,14 @@ import com.minion.core.tools.ToolResult;
 import com.minion.core.tools.Workspace;
 import com.minion.core.tools.data.DocumentTool;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -35,6 +38,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
@@ -43,6 +47,8 @@ public class KnowledgeTool implements Tool {
     private static final int MAX_NOTE_CHARS = 200_000;
     /** 引用缓存（.session/citations）只留最近这么多个，防磁盘无限膨胀 */
     private static final int MAX_CITATIONS = 200;
+    /** 在途的引用：某次检索从写第一个记录文件之前、到把结果交出去之前，它这一批的 citationId 都在这里，清理不动它们 */
+    private static final Set<String> CITATIONS_IN_FLIGHT = ConcurrentHashMap.newKeySet();
     private static final Pattern CITATION_ID = Pattern.compile("[A-Za-z0-9-]+");
     private static final Pattern HEX64 = Pattern.compile("[0-9a-f]{64}");
     private static final String HEX = "0123456789abcdef";
@@ -275,37 +281,72 @@ public class KnowledgeTool implements Tool {
             record.addProperty("createdAt", capturedAt);
             records.add(record);
         }
-        if (!records.isEmpty()) {
-            try {
-                saveCitations(records);
-            } catch (Exception e) {
-                return ToolResult.error("引用缓存写入失败，本次引用无法核验: " + e.getMessage());
+        List<String> inFlight = new ArrayList<String>();
+        for (JsonObject record : records) inFlight.add(record.get("citationId").getAsString());
+        citationsInFlight(inFlight);
+        try {
+            if (!records.isEmpty()) {
+                try {
+                    saveCitations(records);
+                } catch (Exception e) {
+                    return ToolResult.error("引用缓存写入失败，本次引用无法核验: " + e.getMessage());
+                }
             }
+            JsonObject out = new JsonObject();
+            out.addProperty("query", query);
+            out.addProperty("scopeId", scope);
+            out.addProperty("capturedAt", capturedAt);
+            out.add("citations", citations);
+            return ToolResult.success(CITATION_GSON.toJson(out));
+        } finally {
+            citationsHandedOut(inFlight);
         }
-        JsonObject out = new JsonObject();
-        out.addProperty("query", query);
-        out.addProperty("scopeId", scope);
-        out.addProperty("capturedAt", capturedAt);
-        out.add("citations", citations);
-        return ToolResult.success(CITATION_GSON.toJson(out));
     }
 
-    /** 引用元数据写到 .session/citations/<citationId>.json：只有标识和哈希，不存正文。 */
+    /** 这一批引用开始写记录文件：进在途名单，清理不动它们 */
+    static void citationsInFlight(List<String> citationIds) { CITATIONS_IN_FLIGHT.addAll(citationIds); }
+
+    /** 这一批引用已经交给模型（或这次检索没成）：出在途名单 */
+    static void citationsHandedOut(List<String> citationIds) { CITATIONS_IN_FLIGHT.removeAll(citationIds); }
+
+    /** 引用元数据写到 .session/citations/<citationId>.json：只有标识和哈希，不存正文。
+     *  先清理、后写这一批：给新记录腾出位置，写进来的不会被同一次检索的清理删掉；别的检索正在写的（在途名单里的）不动。 */
     private void saveCitations(List<JsonObject> records) throws Exception {
         Path dir = citationsDir();
         Files.createDirectories(dir);
-        for (JsonObject record : records)
-            Files.write(dir.resolve(record.get("citationId").getAsString() + ".json"),
-                    CITATION_GSON.toJson(record).getBytes(StandardCharsets.UTF_8));
-        pruneCitations(dir);
+        pruneCitations(dir, Math.max(0, MAX_CITATIONS - records.size()));
+        for (JsonObject record : records) writeCitation(dir, record);
     }
 
-    /** 按修改时间只留最近 MAX_CITATIONS 个；清理失败只记日志，不影响检索结果。 */
-    private static void pruneCitations(Path dir) {
+    /** 一条记录原子落盘：先写同目录的临时文件，再移成正式文件，读的一方不会读到半截；
+     *  移不动时把临时文件删掉，异常照常往外抛。 */
+    private static void writeCitation(Path dir, JsonObject record) throws Exception {
+        String id = record.get("citationId").getAsString();
+        Path file = dir.resolve(id + ".json"), temp = dir.resolve(id + ".json." + UUID.randomUUID() + ".tmp");
+        try {
+            Files.write(temp, CITATION_GSON.toJson(record).getBytes(StandardCharsets.UTF_8));
+            try {
+                Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException notAtomic) {
+                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception failure) {
+            try { Files.deleteIfExists(temp); } catch (IOException leftover) { failure.addSuppressed(leftover); }
+            throw failure;
+        }
+    }
+
+    /** 按修改时间只留最近 keep 个记录，在途名单里的不计数、也不删：只看 .json 普通文件，临时文件不碰；
+     *  修改时间相同按文件名排，淘汰结果是确定的。清理失败只记日志，不影响检索结果。 */
+    private static void pruneCitations(Path dir, int keep) {
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, "*.json")) {
             final Map<Path, Long> written = new HashMap<Path, Long>();
-            for (Path p : stream) if (Files.isRegularFile(p)) written.put(p, Files.getLastModifiedTime(p).toMillis());
-            if (written.size() <= MAX_CITATIONS) return;
+            for (Path p : stream) {
+                String name = p.getFileName().toString();
+                if (Files.isRegularFile(p) && !CITATIONS_IN_FLIGHT.contains(name.substring(0, name.length() - ".json".length())))
+                    written.put(p, Files.getLastModifiedTime(p).toMillis());
+            }
+            if (written.size() <= keep) return;
             List<Path> ordered = new ArrayList<Path>(written.keySet());
             Collections.sort(ordered, new Comparator<Path>() {
                 @Override public int compare(Path a, Path b) {
@@ -313,7 +354,7 @@ public class KnowledgeTool implements Tool {
                     return byTime != 0 ? byTime : b.getFileName().toString().compareTo(a.getFileName().toString());
                 }
             });
-            for (int i = MAX_CITATIONS; i < ordered.size(); i++) Files.deleteIfExists(ordered.get(i));
+            for (int i = keep; i < ordered.size(); i++) Files.deleteIfExists(ordered.get(i));
         } catch (Exception e) {
             com.minion.core.diagnostics.DiagnosticLog.warn("knowledge", "引用缓存清理失败: " + e.getMessage());
         }
