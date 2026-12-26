@@ -623,7 +623,10 @@ public class BrowserActionTool implements Tool {
                 ToolResult finished = BrowserClosedLoopSupport.finish(session,earlyAction,args,current,
                         cl.postActionReadback,cl.closedLoopDiagnostics,actionEventListener,
                         "",taskRevision,reobserved[0],candidateCount[0],boundId);
-                if (cl.truthReceiptEnabled && !finished.noSideEffect && (BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction) || "fill".equals(earlyAction) || "upload".equals(earlyAction))) {
+                // 只给真正发了出去的动作核对业务回执：写前被拒的（noSideEffect）和「回执已经满足、没有再点」的（already_satisfied）这一次没有服务端调用，
+                // 游标后没有它自己的事件，不挂 businessTruth，严格模式也不为它暂停
+                if (cl.truthReceiptEnabled && !finished.noSideEffect && !alreadySatisfied(finished.output)
+                        && (BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction) || "fill".equals(earlyAction) || "upload".equals(earlyAction))) {
                     java.util.List<com.google.gson.JsonObject> dbgEvents = session.truthEventsSince(truthCursorValue);
                     System.err.println("TRUTHDBG cursor="+truthCursorValue+" current="+session.truthEventCursor()+" events="+dbgEvents.size()+" action="+earlyAction);
                     for (com.google.gson.JsonObject dbg : dbgEvents) System.err.println("TRUTHDBG ev="+dbg);
@@ -647,6 +650,15 @@ public class BrowserActionTool implements Tool {
             return BrowserClosedLoopSupport.finish(session,earlyAction,args,base,false,true,actionEventListener,"",taskRevision,false,-1,boundId);
         } finally {
         }
+    }
+
+    /** 结果是不是「回执已经满足、没有执行」（click 的 already_satisfied，actionExecuted=false）；不是 JSON 对象的结果不算 */
+    static boolean alreadySatisfied(String output) {
+        if (output == null) return false;
+        try {
+            com.google.gson.JsonElement parsed = new com.google.gson.JsonParser().parseString(output);
+            return parsed.isJsonObject() && "already_satisfied".equals(text(parsed.getAsJsonObject(), "status"));
+        } catch (RuntimeException notJson) { return false; }
     }
 
     private static long epochArg(JsonObject a,String key){
