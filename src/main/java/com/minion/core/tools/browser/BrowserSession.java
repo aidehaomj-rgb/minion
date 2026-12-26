@@ -4015,6 +4015,8 @@ public class BrowserSession {
 
     /** Bounded CDP event view used by business truth verification. */
     public List<JsonObject> truthNetworkEvents(int limit) { return client.boundedEvents(tabSession(), Math.max(1, limit)); }
+    public long truthEventCursor() { return client.eventCursor(); }
+    public List<JsonObject> truthEventsSince(long cursor) { return client.eventsSince("Network.", cursor); }
 
     private List<JsonObject> eventData(String prefix) {
         List<JsonObject> out = new java.util.ArrayList<JsonObject>();

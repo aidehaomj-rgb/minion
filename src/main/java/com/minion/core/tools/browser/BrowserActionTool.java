@@ -17,6 +17,7 @@ import java.util.*;
 
 /** 语义动作、人工接管、下载/分页可核验回执。不得把配置成功冒充业务完成。 */
 public class BrowserActionTool implements Tool {
+    private final ThreadLocal<Long> truthCursor = new ThreadLocal<Long>();
     private final BrowserSession fixed;
     private final BrowserManager manager;
     private final Workspace workspace;
@@ -593,6 +594,8 @@ public class BrowserActionTool implements Tool {
                                           ToolResult base, String actionTabId, final JsonObject[] executed) {
         final BrowserConfig cl=closedLoopConfig();
         if(!cl.closedLoopDiagnostics)return base;
+        final Long capturedTruthCursor = truthCursor.get();
+        final long truthCursorValue = capturedTruthCursor == null ? session.truthEventCursor() : capturedTruthCursor.longValue();
         final String boundId=actionTabId==null?"":actionTabId;
         final ToolResult[] holder=new ToolResult[]{base};
         final boolean[] reobserved=new boolean[]{false};
@@ -616,16 +619,15 @@ public class BrowserActionTool implements Tool {
                 ToolResult finished = BrowserClosedLoopSupport.finish(session,earlyAction,args,current,
                         cl.postActionReadback,cl.closedLoopDiagnostics,actionEventListener,
                         "",taskRevision,reobserved[0],candidateCount[0],boundId);
-                if (cl.truthReceiptEnabled && BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction)) {
-                    BusinessTruthReceipt receipt = BusinessTruthReceiptVerifier.verify(earlyAction, args,
-                            session.truthNetworkEvents(cl.truthReceiptMaxEvents));
-                    if (cl.truthReceiptStrict && receipt.status != BusinessTruthReceipt.Status.VERIFIED)
-                        session.reliability().failedUncertain("business truth receipt unresolved: " + receipt.status.name());
+                if (cl.truthReceiptEnabled && !finished.noSideEffect && (BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction) || "fill".equals(earlyAction) || "upload".equals(earlyAction))) {
+                    BusinessTruthReceipt receipt = BusinessTruthReceiptVerifier.verify(session, args,
+                            session.truthEventsSince(truthCursorValue), cl.truthReceiptMaxBodyChars);
                     try {
                         JsonObject node = new com.google.gson.JsonParser().parse(finished.output).getAsJsonObject();
                         node.add("truthReceipt", receipt.toJson());
                         finished = finished.ok ? ToolResult.success(node.toString()) : (finished.noSideEffect ? ToolResult.errorWithoutSideEffects(node.toString()) : ToolResult.error(node.toString()));
-                    } catch (RuntimeException ignored) { }
+                    } catch (RuntimeException parseFailure) { throw new IOException("truth receipt result serialization failed", parseFailure); }
+                    if (cl.truthReceiptStrict && !receipt.isSuccess()) session.reliability().failedUncertain("business truth receipt unresolved: " + receipt.truthStatus.name());
                 }
                 return finished;
             }
@@ -914,6 +916,7 @@ public class BrowserActionTool implements Tool {
                     }
                 }
                 // 写动作在站点并发锁里做（内网浏览器方案 BR10）：同一个站点上别的会话正在操作就排队，等到上限还没轮到就报错（没有执行）；读动作不排队
+                if (closedLoopConfig().truthReceiptEnabled) truthCursor.set(s.truthEventCursor());
                 if(!SiteLockManager.isWrite(pageAction))return onPage(s,a);
                 return s.onSiteLock(new BrowserSession.TabCall<ToolResult>(){
                     @Override public ToolResult run()throws IOException{

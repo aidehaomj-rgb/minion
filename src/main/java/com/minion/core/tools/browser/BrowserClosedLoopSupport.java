@@ -33,7 +33,7 @@ public final class BrowserClosedLoopSupport {
         if (action == null) return false;
         String a = action.trim().toLowerCase(java.util.Locale.ROOT);
         return "click".equals(a) || "type".equals(a) || "select".equals(a) || "select_option".equals(a)
-                || "check".equals(a) || "uncheck".equals(a) || "clear".equals(a) || "fill".equals(a) || "upload".equals(a);
+                || "check".equals(a) || "uncheck".equals(a) || "clear".equals(a);
     }
 
     /** 跨页签保护：绑定目标页签非空且与当前目标页签不一致时返回中文拒绝原因，否则返回 null。 */

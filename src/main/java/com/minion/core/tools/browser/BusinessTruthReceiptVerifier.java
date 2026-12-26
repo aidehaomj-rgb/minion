@@ -1,24 +1,11 @@
 package com.minion.core.tools.browser;
-
-import com.google.gson.JsonObject;
-import java.util.List;
-import java.util.Locale;
-/** Deterministic verifier over bounded CDP Network events. */
-public final class BusinessTruthReceiptVerifier {
-    private BusinessTruthReceiptVerifier() {}
-    public static BusinessTruthReceipt verify(String action, JsonObject args, List<JsonObject> events) {
-        String contains=text(args,"truthUrlContains"), success=text(args,"truthSuccessText"), fail=text(args,"truthFailText");
-        boolean saw=false, failed=false; int code=0; String url="", id="", evidence="";
-        if(events!=null) for(JsonObject e:events){
-            String method=text(e,"method"); JsonObject p=e.has("params")&&e.get("params").isJsonObject()?e.getAsJsonObject("params"):e;
-            if("Network.responseReceived".equals(method)||p.has("response")){ JsonObject r=p.has("response")&&p.get("response").isJsonObject()?p.getAsJsonObject("response"):p; url=text(r,"url"); code=integer(r,"status"); id=text(p,"requestId"); if(!contains.isEmpty()&&!url.contains(contains))continue; saw=true; if(code>=400)failed=true; }
-            String body=text(p,"body"); if(!fail.isEmpty()&&body.contains(fail))failed=true; if(!success.isEmpty()&&body.contains(success)) evidence=success;
-        }
-        if(failed)return new BusinessTruthReceipt(BusinessTruthReceipt.Status.FAILED,action,url,evidence,id,code);
-        if(!saw)return new BusinessTruthReceipt(BusinessTruthReceipt.Status.UI_ONLY,action,url,"no matching network response",id,code);
-        if(!success.isEmpty()&&evidence.isEmpty())return new BusinessTruthReceipt(BusinessTruthReceipt.Status.AMBIGUOUS,action,url,"success text not observed",id,code);
-        return new BusinessTruthReceipt(BusinessTruthReceipt.Status.VERIFIED,action,url,evidence,id,code);
-    }
-    private static String text(JsonObject o,String k){try{return o!=null&&o.has(k)&&o.get(k).isJsonPrimitive()?o.get(k).getAsString():"";}catch(RuntimeException e){return "";}}
-    private static int integer(JsonObject o,String k){try{return o!=null&&o.has(k)?o.get(k).getAsInt():0;}catch(RuntimeException e){return 0;}}
+import com.google.gson.*; import java.util.*;
+/** Verifies only post-action CDP responses and obtains bodies through CDP responseBody. */
+public final class BusinessTruthReceiptVerifier { private BusinessTruthReceiptVerifier(){}
+ public static BusinessTruthReceipt verify(BrowserSession s,JsonObject a,List<JsonObject> ev,int maxBody) throws java.io.IOException {
+  String action=text(a,"action"), aid=text(a,"actionId"), tid=text(a,"targetId"), contains=text(a,"truthUrlContains"), want=text(a,"truthSuccessText"), fail=text(a,"truthFailText"); int count=0; BusinessTruthReceipt hit=null;
+  for(JsonObject e:ev){ String method=text(e,"method"); if(!"Network.responseReceived".equals(method))continue; JsonObject p=obj(e,"params"), r=obj(p,"response"); String type=text(r,"type"),url=text(r,"url"),id=text(p,"requestId"); if(type.equals("Image")||type.equals("Stylesheet")||type.equals("Font")||type.equals("Media")||type.equals("Script"))continue; if(!contains.isEmpty()&&!url.contains(contains))continue; count++; int code=integer(r,"status"); String body=""; String reason=""; if(s!=null&&(!want.isEmpty()||!fail.isEmpty())){JsonObject b=JsonParser.parseString(s.responseBody(id,Math.min(Math.max(1,maxBody),16000))).getAsJsonObject(); if(bool(b,"base64Encoded")||bool(b,"bodyOmitted"))reason="bodyOmitted/base64"; else {body=text(b,"body"); if(bool(b,"truncated"))reason="truncated";}} boolean bad=code>=400||(!fail.isEmpty()&&body.contains(fail)); boolean good=code>=200&&code<400&&!want.isEmpty()&&body.contains(want); BusinessTruthReceipt.Status st=bad?BusinessTruthReceipt.Status.businessUnconfirmed:(good?BusinessTruthReceipt.Status.businessConfirmed:BusinessTruthReceipt.Status.unknown); hit=new BusinessTruthReceipt(good,st,aid,tid,action,id,text(r,"businessId"),code,text(r,"statusText"),reason,new Date().toString()); }
+  if(count>1)return new BusinessTruthReceipt(false,BusinessTruthReceipt.Status.unknown,aid,tid,action,"","",0,"","ambiguous_response",new Date().toString()); if(hit!=null)return hit; return new BusinessTruthReceipt(false,BusinessTruthReceipt.Status.uiOnly,aid,tid,action,"","",0,"","no matching post-action response",new Date().toString()); }
+ public static BusinessTruthReceipt verify(String action,JsonObject a,List<JsonObject> ev){try{if(a==null)a=new JsonObject();a.addProperty("action",action);return verify(null,a,ev,4096);}catch(Exception e){return new BusinessTruthReceipt(false,BusinessTruthReceipt.Status.unknown,text(a,"actionId"),text(a,"targetId"),action,"","",0,"",e.getMessage(),new Date().toString());}}
+ private static JsonObject obj(JsonObject o,String k){return o!=null&&o.has(k)&&o.get(k).isJsonObject()?o.getAsJsonObject(k):new JsonObject();} private static String text(JsonObject o,String k){try{return o!=null&&o.has(k)&&o.get(k).isJsonPrimitive()?o.get(k).getAsString():"";}catch(Exception e){return "";}} private static int integer(JsonObject o,String k){try{return o.get(k).getAsInt();}catch(Exception e){return 0;}} private static boolean bool(JsonObject o,String k){try{return o.has(k)&&o.get(k).getAsBoolean();}catch(Exception e){return false;}}
 }
