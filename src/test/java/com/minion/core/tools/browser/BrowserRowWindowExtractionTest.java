@@ -33,6 +33,9 @@ import static org.junit.Assert.*;
  * <p>行计数口径：每张表的行序列 = 原来 tableMarkdown 的数据行（没有单元格的行不算），第 0 行是该表的表头；
  * 所有表按文档顺序排成一个全局序列，totalRows 是它的总行数。</p>
  *
+ * <p>片段表头规则：一张表的窗口片段总以「该表第 0 行 + 分隔线」开头。窗口从这张表的开头（或更早处）起时，第 0 行本来就是
+ * 窗口里的一行，只输出一次、占片段表头的位置、照常计入 rowCount；窗口从这张表中间起时，先补该表的第 0 行和分隔线，不计入行数。</p>
+ *
  * <p>不是真实 Chrome 渲染证据。</p>
  */
 public class BrowserRowWindowExtractionTest {
@@ -167,16 +170,27 @@ public class BrowserRowWindowExtractionTest {
         return keys;
     }
 
-    /** 行窗口输出里的数据行：每段去掉自带的表头和分隔线 */
-    private static List<String> dataLines(String markdown) {
+    /**
+     * 行窗口输出里的窗口行：全局行序列里落在这一页的行，按顺序。每个片段的第一行是该表的第 0 行，第二行是分隔线，
+     * 分隔线之后的是窗口行。窗口从某张表的第 0 行起（rowOffset 不大于这张表在全局序列里的起点）时，片段以该表的第 0 行开头，
+     * 这一行只输出一次、占片段表头的位置——分隔线前的那一行也是窗口行。tableRows 是页面（或 within 范围）里各表的行数，按文档顺序。
+     */
+    private static List<String> windowLines(String markdown, int rowOffset, int... tableRows) {
         List<String> out = new ArrayList<String>();
         if (markdown.isEmpty()) return out;
+        int t = 0, base = 0;
         for (String fragment : markdown.split("\n\n")) {
+            while (t < tableRows.length && rowOffset >= base + tableRows[t]) { base += tableRows[t]; t++; }   // 整张表都在窗口之前的没有片段
+            assertTrue("片段数不超过窗口里的表数：" + markdown, t < tableRows.length);
             String[] lines = fragment.split("\n");
-            assertTrue("片段至少有表头和分隔线：" + fragment, lines.length >= 3);
+            assertTrue("片段至少有表头和分隔线：" + fragment, lines.length >= 2);
             assertTrue("片段第一行是表头：" + fragment, lines[0].startsWith("| "));
             assertTrue("片段第二行是分隔线：" + fragment, lines[1].matches("\\|( --- \\|)+"));
+            if (rowOffset <= base) out.add(lines[0]);
+            else assertTrue("从表中间起的片段至少有一行窗口行：" + fragment, lines.length >= 3);
             out.addAll(Arrays.asList(lines).subList(2, lines.length));
+            base += tableRows[t];
+            t++;
         }
         return out;
     }
@@ -269,7 +283,7 @@ public class BrowserRowWindowExtractionTest {
 
     // ==================== 行窗口模式 ====================
 
-    /** 2. 单表（表头 1 行 + 数据 60 行 = 61 行）取第一页 */
+    /** 2. 单表（表头 1 行 + 数据 60 行 = 61 行）取第一页：窗口从表头行起，表头行只输出一次、占片段表头的位置 */
     @Test public void firstWindowOfOneTableReportsTotalsAndExactlyThoseRows() throws Exception {
         JsonObject out = rows(new BrowserActionTool(new RowSession(page(tableJs("A", "sheet", ROWS, COLS)))), 0, 15);
         assertEquals(keys(true, true), out.keySet());
@@ -282,16 +296,66 @@ public class BrowserRowWindowExtractionTest {
         assertFalse(out.get("truncated").getAsBoolean());
         assertFalse(out.get("empty").getAsBoolean());
         String md = out.get("markdown").getAsString();
-        assertEquals("窗口行 = 全局序列的第 0–14 行（序列的第 0 行就是表头行，照口径作为一行出现）",
-                expectedLines("A", 0, 14, COLS, 6), dataLines(md));
-        assertEquals("片段自带的那一行表头和分隔线不计入行数",
-                line("A", 0, COLS, 6) + "\n" + separator(COLS) + "\n" + line("A", 0, COLS, 6) + "\n" + line("A", 1, COLS, 6),
-                String.join("\n", Arrays.asList(md.split("\n")).subList(0, 4)));
+        assertEquals("窗口行 = 全局序列的第 0–14 行（第 0 行就是表头行，只输出一次、占片段表头的位置）",
+                expectedLines("A", 0, 14, COLS, 6), windowLines(md, 0, ROWS));
+        assertEquals("窗口从这张表的第 0 行起：片段表头就是窗口的第 0 行，分隔线后直接接第 1 行，不再另补一行",
+                line("A", 0, COLS, 6) + "\n" + separator(COLS) + "\n" + line("A", 1, COLS, 6),
+                String.join("\n", Arrays.asList(md.split("\n")).subList(0, 3)));
         assertEquals(md.length(), intOf(out, "chars"));
         assertTrue(out.get("hint").getAsString(), out.get("hint").getAsString().contains("rowOffset=15"));
     }
 
-    /** 3. 核心验收：从 rowOffset=0、maxRows=17 起一路按 nextRowOffset 续读，拼起来与一次提取整张表的行序列逐行相等 */
+    /**
+     * 补丁：单表从 rowOffset=0 取一页，maxRows 小于总行数。窗口从这张表的第 0 行起——片段表头就是窗口的第 0 行，只输出一次：
+     * markdown 的行依次是「表头行、分隔线、后面的窗口行」，紧跟分隔线之后那一行不等于表头行，
+     * rowCount = 分隔线前的 1 行 + 分隔线后的行数。maxRows=1 时切片只有第 0 行，片段就是表头行加分隔线。
+     */
+    @Test public void aWindowStartingAtTheHeadRowPrintsTheHeadRowOnce() throws Exception {
+        String head = line("A", 0, COLS, 6);
+        BrowserActionTool tool = new BrowserActionTool(new RowSession(page(tableJs("A", "sheet", ROWS, COLS))));
+        for (int maxRows : new int[]{1, 2, 3, 60}) {
+            JsonObject out = rows(tool, 0, maxRows);
+            String md = out.get("markdown").getAsString();
+            List<String> lines = Arrays.asList(md.split("\n"));
+            List<String> expected = new ArrayList<String>();
+            expected.add(head);
+            expected.add(separator(COLS));
+            expected.addAll(expectedLines("A", 1, maxRows - 1, COLS, 6));
+            assertEquals("maxRows=" + maxRows + "：行依次是表头行、分隔线、后面的窗口行", expected, lines);
+            assertEquals("表头行只出现一次：" + md, 1, Collections.frequency(lines, head));
+            if (lines.size() > 2) assertFalse("紧跟分隔线之后那一行不等于表头行：" + md, lines.get(2).equals(head));
+            assertEquals("rowCount = 分隔线前的 1 行 + 分隔线后的行数", 1 + (lines.size() - 2), intOf(out, "rowCount"));
+            assertEquals(maxRows, intOf(out, "rowCount"));
+            assertEquals("nextRowOffset = rowOffset + rowCount", maxRows, intOf(out, "nextRowOffset"));
+            assertTrue(out.get("hasMoreRows").getAsBoolean());
+            assertFalse(out.get("truncated").getAsBoolean());
+            assertEquals(md.length(), intOf(out, "chars"));
+        }
+    }
+
+    /**
+     * 补丁：单表从 rowOffset=0 取一页，maxRows 不小于总行数。整张表都在窗口里：行窗口模式输出的 markdown 与默认模式
+     * （不传 maxRows）输出的这张表的 markdown 逐字符相同。
+     */
+    @Test public void aWindowHoldingTheWholeTableMatchesTheDefaultModeCharacterForCharacter() throws Exception {
+        String dom = page(tableJs("A", "sheet", ROWS, COLS));
+        String whole = run(new BrowserActionTool(new RowSession(dom)), args("action", "extract_content")).get("markdown").getAsString();
+        assertEquals("默认模式：表头、分隔线、其余各行", fullTable("A", ROWS, COLS, 6), whole);
+        for (int maxRows : new int[]{ROWS, ROWS + 1, 1000}) {
+            JsonObject out = rows(new BrowserActionTool(new RowSession(dom)), 0, maxRows);
+            String md = out.get("markdown").getAsString();
+            assertEquals("maxRows=" + maxRows + "：与默认模式输出的这张表逐字符相同", whole, md);
+            assertEquals(ROWS, intOf(out, "rowCount"));
+            assertEquals(md.length(), intOf(out, "chars"));
+            assertFalse(out.get("truncated").getAsBoolean());
+            assertEquals("已经读到底：没有 nextRowOffset，也没有提示", keys(false, false), out.keySet());
+        }
+    }
+
+    /**
+     * 3. 核心验收：从 rowOffset=0、maxRows=17 起一路按 nextRowOffset 续读，拼起来与一次提取整张表的行序列逐行相等，不丢不重。
+     * 第一页从表头行起：表头行只输出一次、占片段表头的位置、照常计入 rowCount；之后的页从表中间起，补的表头和分隔线不计入行数。
+     */
     @Test public void pagingWithNextRowOffsetCoversTheTableExactlyOnce() throws Exception {
         String dom = page(tableJs("A", "sheet", ROWS, COLS));
         List<String> expected = tableLines(run(new BrowserActionTool(new RowSession(dom)), args("action", "extract_content")));
@@ -306,7 +370,9 @@ public class BrowserRowWindowExtractionTest {
             assertEquals(offset, intOf(out, "rowOffset"));
             assertEquals(17, intOf(out, "maxRows"));
             assertEquals(61, intOf(out, "totalRows"));
-            paged.addAll(dataLines(out.get("markdown").getAsString()));
+            List<String> window = windowLines(out.get("markdown").getAsString(), offset, ROWS);
+            assertEquals("rowCount 就是 markdown 里的窗口行数：" + out.get("markdown"), intOf(out, "rowCount"), window.size());
+            paged.addAll(window);
             if (!out.get("hasMoreRows").getAsBoolean()) {
                 assertFalse("没有更多行时不输出 nextRowOffset：" + out, out.has("nextRowOffset"));
                 break;
@@ -318,7 +384,7 @@ public class BrowserRowWindowExtractionTest {
             assertTrue("页数失控：" + pages, pages < 20);
         }
         assertEquals("61 行按 17 行一页：17 + 17 + 17 + 10", 4, pages);
-        assertEquals("分页拼起来与一次提取整张表逐行相等（顺序和内容）", expected, paged);
+        assertEquals("分页拼起来与一次提取整张表逐行相等（顺序和内容），每一行恰好出现一次", expected, paged);
     }
 
     /** 一次提取整张表得到的行序列：markdown 里去掉分隔线的每一行（第 0 行是表头） */
@@ -329,19 +395,19 @@ public class BrowserRowWindowExtractionTest {
         return out;
     }
 
-    /** 4. 最后一页：刚好整除、最后一页不满一页——都是 hasMoreRows=false、没有 nextRowOffset、也没有提示 */
+    /** 4. 最后一页：刚好整除、最后一页不满一页——都是 hasMoreRows=false、没有 nextRowOffset、也没有提示（两页都从表中间起：补的表头和分隔线不计入行数） */
     @Test public void lastPageHasNoNextOffsetWhetherItDividesExactlyOrNot() throws Exception {
         BrowserActionTool tool = new BrowserActionTool(new RowSession(page(tableJs("A", "sheet", ROWS, COLS))));
         JsonObject exact = rows(tool, 51, 10);
         assertEquals("从第 1 行起每 10 行一页，第 6 页刚好到第 60 行", 10, intOf(exact, "rowCount"));
         assertFalse(exact.get("hasMoreRows").getAsBoolean());
         assertEquals(51, intOf(exact, "rowOffset"));
-        assertEquals(expectedLines("A", 51, 60, COLS, 6), dataLines(exact.get("markdown").getAsString()));
+        assertEquals(expectedLines("A", 51, 60, COLS, 6), windowLines(exact.get("markdown").getAsString(), 51, ROWS));
 
         JsonObject partial = rows(tool, 51, 17);
         assertEquals("最后一页只有 10 行", 10, intOf(partial, "rowCount"));
         assertFalse(partial.get("hasMoreRows").getAsBoolean());
-        assertEquals(expectedLines("A", 51, 60, COLS, 6), dataLines(partial.get("markdown").getAsString()));
+        assertEquals(expectedLines("A", 51, 60, COLS, 6), windowLines(partial.get("markdown").getAsString(), 51, ROWS));
 
         for (JsonObject out : new JsonObject[]{exact, partial}) {
             assertEquals("没有更多行时不输出 nextRowOffset，也没有提示：" + out, keys(false, false), out.keySet());
@@ -368,9 +434,13 @@ public class BrowserRowWindowExtractionTest {
         }
     }
 
-    /** 6. 宽单元格 + 小 maxChars：按字符上限停在整行边界，rowCount 与 markdown 里的行数一致，续读不丢不重 */
+    /**
+     * 6. 宽单元格 + 小 maxChars：按字符上限停在整行边界，续读不丢不重。两种片段的字符上限都把表头行和分隔线算在内：
+     * 第一页从表头行起，表头行 70 + 换行 + 分隔线 19，再加两整行（各带前面的换行，71）放得下、第三行放不下，所以是 3 行窗口行；
+     * 之后的页从表中间起，补的表头 70 + 换行 + 分隔线 19 + 换行，再加两整行放得下、第三行放不下，所以是 2 行窗口行。
+     */
     @Test public void charLimitStopsOnAWholeRowBoundaryAndPagingStillCoversEveryRow() throws Exception {
-        int maxChars = 250;   // 表头 70 + 分隔线 19 + 两行各 70 放得下，第三行放不下
+        int maxChars = 250;
         BrowserActionTool tool = new BrowserActionTool(new RowSession(page(tableJs("W", "wide", ROWS, COLS, 20, -1))));
         List<String> paged = new ArrayList<String>();
         int offset = 0, pages = 0;
@@ -379,28 +449,36 @@ public class BrowserRowWindowExtractionTest {
             String md = out.get("markdown").getAsString();
             int rowCount = intOf(out, "rowCount");
             pages++;
-            assertEquals("不输出半截行：markdown 的行数 = 表头 + 分隔线 + rowCount", rowCount + 2, md.split("\n").length);
+            List<String> window = windowLines(md, offset, ROWS);
+            assertEquals("不输出半截行：markdown 的行数 = 窗口行数 + 表头和分隔线（第一页的表头行自己就是窗口行）",
+                    (offset == 0 ? 1 : 2) + rowCount, md.split("\n").length);
+            assertEquals("rowCount 就是 markdown 里的窗口行数", rowCount, window.size());
             assertEquals(md.length(), intOf(out, "chars"));
             assertTrue("markdown 不超过 maxChars，实际 " + md.length(), md.length() <= maxChars);
-            assertEquals("每一行都是完整的行", expectedLines("W", offset, offset + rowCount - 1, COLS, 20), dataLines(md));
-            paged.addAll(dataLines(md));
+            assertEquals("每一行都是完整的行", expectedLines("W", offset, offset + rowCount - 1, COLS, 20), window);
+            paged.addAll(window);
             if (!out.get("hasMoreRows").getAsBoolean()) {
                 assertFalse("最后一页没有被字符上限截断", out.get("truncated").getAsBoolean());
                 assertFalse(out.has("nextRowOffset"));
                 break;
             }
             assertTrue("按字符上限停在整行边界：truncated=true", out.get("truncated").getAsBoolean());
-            assertEquals("每页两整行", 2, rowCount);
+            assertEquals(pages == 1 ? "第一页：片段表头就是窗口的第 0 行，再加两整行" : "之后每一页两整行", pages == 1 ? 3 : 2, rowCount);
             int next = intOf(out, "nextRowOffset");
             assertEquals(offset + rowCount, next);
             offset = next;
             assertTrue("页数失控：" + pages, pages < 40);
         }
-        assertEquals("61 行、每页两行：30 页两行 + 最后一页一行", 31, pages);
+        assertEquals("61 行：第一页 3 行，之后每页两行，共 30 页", 30, pages);
         assertEquals(expectedLines("W", 0, ROWS - 1, COLS, 20), paged);
     }
 
-    /** 连表头带第一行都放不下：0 行、如实报 truncated，提示调大 maxChars（nextRowOffset 原地不动，照着续读会原地打转） */
+    /**
+     * 连表头带第一行都放不下：0 行、如实报 truncated，提示调大 maxChars（nextRowOffset 原地不动，照着续读会原地打转）。
+     * 字符上限两种片段都把表头行和分隔线算在内：从表中间起，补的表头 70 + 换行 + 分隔线 19 + 换行 = 91，maxChars=50 放不下；
+     * 从表头行起，表头行 70 + 换行 + 分隔线 19 = 90：maxChars=89 放不下，同样是 0 行；maxChars=90 刚好放下，
+     * 窗口的第 0 行就是表头行、算一行（片段就是表头行加分隔线），第二行放不下。
+     */
     @Test public void aRowThatCannotFitReportsZeroRowsAndSaysToRaiseMaxChars() throws Exception {
         JsonObject out = run(new BrowserActionTool(new RowSession(page(tableJs("W", "wide", ROWS, COLS, 20, -1)))),
                 args("action", "extract_content", "rowOffset", 5, "maxRows", 15, "maxChars", 50));
@@ -415,6 +493,30 @@ public class BrowserRowWindowExtractionTest {
         assertEquals("", out.get("markdown").getAsString());
         String hint = out.get("hint").getAsString();
         assertTrue(hint, hint.contains("maxChars") && hint.contains("rowOffset=5"));
+
+        BrowserActionTool tool = new BrowserActionTool(new RowSession(page(tableJs("W", "wide", ROWS, COLS, 20, -1))));
+        JsonObject none = run(tool, args("action", "extract_content", "rowOffset", 0, "maxRows", 15, "maxChars", 89));
+        assertEquals(keys(true, true), none.keySet());
+        assertEquals(0, intOf(none, "rowCount"));
+        assertEquals(0, intOf(none, "nextRowOffset"));
+        assertTrue(none.get("truncated").getAsBoolean());
+        assertTrue(none.get("hasMoreRows").getAsBoolean());
+        assertTrue(none.get("empty").getAsBoolean());
+        assertEquals("", none.get("markdown").getAsString());
+        assertTrue(none.get("hint").getAsString(),
+                none.get("hint").getAsString().contains("maxChars") && none.get("hint").getAsString().contains("rowOffset=0"));
+
+        JsonObject only = run(tool, args("action", "extract_content", "rowOffset", 0, "maxRows", 15, "maxChars", 90));
+        assertEquals(keys(true, true), only.keySet());
+        assertEquals("刚好放下表头行和分隔线：窗口的第 0 行（表头行）算一行", 1, intOf(only, "rowCount"));
+        assertEquals(1, intOf(only, "nextRowOffset"));
+        assertTrue(only.get("truncated").getAsBoolean());
+        assertTrue(only.get("hasMoreRows").getAsBoolean());
+        String md = only.get("markdown").getAsString();
+        assertEquals("片段就是表头行加分隔线", line("W", 0, COLS, 20) + "\n" + separator(COLS), md);
+        assertEquals(90, md.length());
+        assertEquals(md.length(), intOf(only, "chars"));
+        assertEquals(expectedLines("W", 0, 0, COLS, 20), windowLines(md, 0, ROWS));
     }
 
     // ==================== 范围、多表、与其它正文共存 ====================
@@ -430,7 +532,7 @@ public class BrowserRowWindowExtractionTest {
         assertEquals(5, intOf(out, "rowCount"));
         assertEquals(7, intOf(out, "nextRowOffset"));
         String md = out.get("markdown").getAsString();
-        assertEquals(expectedLines("B", 2, 6, COLS, 6), dataLines(md));
+        assertEquals("从表中间起的窗口：补的表头和分隔线不计入行数", expectedLines("B", 2, 6, COLS, 6), windowLines(md, 2, 21));
         assertFalse(md, md.contains("段落正文") || md.contains("A00"));
         assertEquals("#second", out.get("within").getAsString());
         assertEquals("selector", out.get("withinKind").getAsString());
@@ -443,7 +545,7 @@ public class BrowserRowWindowExtractionTest {
                 pageFunction(session.lastExpression).startsWith("function(root,maxChars,rowOffset,maxRows){"));
     }
 
-    /** 8. 多表页面：行窗口按顺序跨表衔接，不丢表边界的行 */
+    /** 8. 多表页面：行窗口按顺序跨表衔接，不丢表边界的行；窗口从第二张表的第 0 行起时，它的表头行就是窗口行、只输出一次 */
     @Test public void windowsCrossTableBoundariesInDocumentOrder() throws Exception {
         String dom = page(tableJs("A", "first", 4, COLS) + "," + tableJs("B", "second", 6, COLS));
         JsonObject out = rows(new BrowserActionTool(new RowSession(dom)), 2, 4);
@@ -451,9 +553,9 @@ public class BrowserRowWindowExtractionTest {
         assertEquals(4, intOf(out, "rowCount"));
         assertEquals(6, intOf(out, "nextRowOffset"));
         assertTrue(out.get("hasMoreRows").getAsBoolean());
-        assertEquals("第一张表的片段：自带表头，取它剩下的第 2、3 行；第二张表的片段：自带它的表头，从它的第 0 行起取",
+        assertEquals("第一张表的片段从中间起：补 A 的表头和分隔线，取它剩下的第 2、3 行；第二张表的片段从 B 的第 0 行起：B 的表头行就是窗口行、只输出一次",
                 line("A", 0, COLS, 6) + "\n" + separator(COLS) + "\n" + line("A", 2, COLS, 6) + "\n" + line("A", 3, COLS, 6)
-                        + "\n\n" + line("B", 0, COLS, 6) + "\n" + separator(COLS) + "\n" + line("B", 0, COLS, 6) + "\n" + line("B", 1, COLS, 6),
+                        + "\n\n" + line("B", 0, COLS, 6) + "\n" + separator(COLS) + "\n" + line("B", 1, COLS, 6),
                 out.get("markdown").getAsString());
 
         BrowserActionTool fresh = new BrowserActionTool(new RowSession(dom));
@@ -461,7 +563,7 @@ public class BrowserRowWindowExtractionTest {
         int offset = 0, pages = 0;
         while (true) {
             JsonObject pageOut = rows(fresh, offset, 4);
-            all.addAll(dataLines(pageOut.get("markdown").getAsString()));
+            all.addAll(windowLines(pageOut.get("markdown").getAsString(), offset, 4, 6));
             pages++;
             if (!pageOut.get("hasMoreRows").getAsBoolean()) break;
             offset = intOf(pageOut, "nextRowOffset");
@@ -470,6 +572,59 @@ public class BrowserRowWindowExtractionTest {
         List<String> expected = expectedLines("A", 0, 3, COLS, 6);
         expected.addAll(expectedLines("B", 0, 5, COLS, 6));
         assertEquals("跨表续读：两张表的每一行恰好各出现一次", expected, all);
+    }
+
+    /**
+     * 补丁：窗口从第一张表中间跨到第二张表——第二张表的片段以它自己的第 0 行开头，这一行只输出一次。
+     * 按 nextRowOffset 从头续读到底，两张表的每一行（含各自的第 0 行）在整个序列里恰好出现一次。
+     */
+    @Test public void aWindowCrossingIntoTheNextTablePrintsThatTablesHeadRowOnce() throws Exception {
+        String dom = page(tableJs("A", "first", 5, COLS) + "," + tableJs("B", "second", 7, COLS));
+        String aHead = line("A", 0, COLS, 6), bHead = line("B", 0, COLS, 6);
+        // 全局序列的第 3–6 行：A 的第 3、4 行 + B 的第 0、1 行
+        JsonObject out = rows(new BrowserActionTool(new RowSession(dom)), 3, 4);
+        assertEquals("两张表的行排成一个序列：5 + 7", 12, intOf(out, "totalRows"));
+        assertEquals(4, intOf(out, "rowCount"));
+        assertEquals(7, intOf(out, "nextRowOffset"));
+        assertTrue(out.get("hasMoreRows").getAsBoolean());
+        String md = out.get("markdown").getAsString();
+        assertEquals("A 的片段从中间起：补 A 的表头和分隔线（不计入行数）；B 的片段从 B 的第 0 行起：B 的表头行就是窗口行、只输出一次",
+                aHead + "\n" + separator(COLS) + "\n" + line("A", 3, COLS, 6) + "\n" + line("A", 4, COLS, 6)
+                        + "\n\n" + bHead + "\n" + separator(COLS) + "\n" + line("B", 1, COLS, 6),
+                md);
+        List<String> bFragment = Arrays.asList(md.split("\n\n")[1].split("\n"));
+        assertEquals("第二张表的片段以它自己的第 0 行开头", bHead, bFragment.get(0));
+        assertEquals("紧跟分隔线之后那一行不等于表头行", line("B", 1, COLS, 6), bFragment.get(2));
+        assertEquals("表头行在它的片段里只出现一次", 1, Collections.frequency(bFragment, bHead));
+        assertEquals(Arrays.asList(line("A", 3, COLS, 6), line("A", 4, COLS, 6), bHead, line("B", 1, COLS, 6)), windowLines(md, 3, 5, 7));
+
+        // 两张表整页都在窗口里：都以各自的表头行开头、各出现一次，与默认模式下两张表的输出逐字符相同
+        assertEquals(fullTable("A", 5, COLS, 6) + "\n\n" + fullTable("B", 7, COLS, 6),
+                rows(new BrowserActionTool(new RowSession(dom)), 0, 12).get("markdown").getAsString());
+
+        // 从头每页 3 行续读到底：第二页是 A 的第 3、4 行 + B 的第 0 行，B 的切片只有第 0 行，片段就是表头行加分隔线
+        BrowserActionTool fresh = new BrowserActionTool(new RowSession(dom));
+        List<String> all = new ArrayList<String>();
+        int offset = 0, pages = 0;
+        while (true) {
+            JsonObject pageOut = rows(fresh, offset, 3);
+            pages++;
+            String pageMd = pageOut.get("markdown").getAsString();
+            if (pages == 2)
+                assertEquals("跨表的那一页", aHead + "\n" + separator(COLS) + "\n" + line("A", 3, COLS, 6) + "\n" + line("A", 4, COLS, 6)
+                        + "\n\n" + bHead + "\n" + separator(COLS), pageMd);
+            List<String> window = windowLines(pageMd, offset, 5, 7);
+            assertEquals("rowCount 就是 markdown 里的窗口行数：" + pageMd, intOf(pageOut, "rowCount"), window.size());
+            all.addAll(window);
+            if (!pageOut.get("hasMoreRows").getAsBoolean()) break;
+            offset = intOf(pageOut, "nextRowOffset");
+            assertTrue("页数失控：" + pages, pages < 10);
+        }
+        assertEquals("12 行按 3 行一页：4 页", 4, pages);
+        List<String> expected = new ArrayList<String>(expectedLines("A", 0, 4, COLS, 6));
+        expected.addAll(expectedLines("B", 0, 6, COLS, 6));
+        assertEquals("续读到底的序列 = 两张表的每一行，顺序和内容", expected, all);
+        for (String row : expected) assertEquals("每一行在整个序列里恰好出现一次：" + row, 1, Collections.frequency(all, row));
     }
 
     /** 9. 非表格的正文（标题、段落、列表、嵌在列表项里的表）与行窗口共存不抛脚本异常；噪音照原来的规则去掉（nav 里的表、hidden 的行） */
@@ -491,7 +646,7 @@ public class BrowserRowWindowExtractionTest {
             String md = out.get("markdown").getAsString();
             for (String notRow : new String[]{"报表标题", "段落正文", "项一", "项二", "影子标题", "N000C0", "A002C0"})
                 assertFalse("行窗口只输出表格行，噪音照旧去掉：" + notRow + "\n" + md, md.contains(notRow));
-            all.addAll(dataLines(md));
+            all.addAll(windowLines(md, offset, 3, 3, 3));   // 列表项里的表 3 行 + 主表去掉 hidden 行后 3 行 + 影子里的表 3 行
             pages++;
             if (!out.get("hasMoreRows").getAsBoolean()) break;
             offset = intOf(out, "nextRowOffset");
@@ -537,7 +692,7 @@ public class BrowserRowWindowExtractionTest {
         assertEquals("ref", byRef.get("withinKind").getAsString());
         assertEquals("@e1", byRef.get("within").getAsString());
         assertEquals(61, intOf(byRef, "totalRows"));
-        assertEquals(expectedLines("A", 20, 25, COLS, 6), dataLines(byRef.get("markdown").getAsString()));
+        assertEquals(expectedLines("A", 20, 25, COLS, 6), windowLines(byRef.get("markdown").getAsString(), 20, ROWS));
         assertFalse(byRef.get("markdown").getAsString().contains("范围外正文"));
 
         RowSession selectorSession = new RowSession(dom);

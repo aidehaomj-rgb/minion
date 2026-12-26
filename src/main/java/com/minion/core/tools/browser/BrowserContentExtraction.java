@@ -126,12 +126,17 @@ final class BrowserContentExtraction {
     /**
      * 行窗口模式的页面规则（rowOffset / maxRows；maxRows>0 才用，纯 ES5）。<b>先切行、再格式化</b>：每张表只用 rowsOf 收集
      * TR 节点的引用数组，按行窗口切出目标行之后，才对切片内的行调 cellsOf / collectText 拼 Markdown——被跳过的行不做任何
-     * 字符串构建，这是省内存的核心。去噪、取行、取单元格的规则与 {@link #EXTRACT_FN} 逐字符相同。
+     * 字符串构建，这是省内存的核心。去噪、取行、取单元格的规则与 {@link #EXTRACT_FN} 逐字符相同。行窗口模式只输出表格。
      *
      * <p>行计数口径：每张表的行序列 = 原 tableMarkdown 的数据行（没有单元格的行不算），第 0 行是该表的表头；表按文档顺序
-     * 排成一个全局序列（与原脚本 walk / list 走到表的顺序相同），totalRows 只数 DOM 节点、不读单元格文字。字符上限按整行
-     * 生效：某一行加进去会超过 maxChars 就停，剩下的行留给下一页（charClipped）。每张表的片段自带它的第 0 行表头和分隔线，
-     * 表头不计入行数。</p>
+     * 排成一个全局序列（与原脚本 walk / list 走到表的顺序相同），totalRows 只数 DOM 节点、不读单元格文字；
+     * {@code hasMore = rowOffset + emittedRows < totalRows}，{@code nextRowOffset = rowOffset + rowCount}。</p>
+     *
+     * <p>片段表头规则：一张表的窗口片段总以「该表第 0 行 + 分隔线」开头。这张表的切片从它的第 0 行开始时（窗口从这张表
+     * 开头或更早处起），第 0 行本来就是窗口里的一行：只输出一次，占片段表头的位置，照常计入 emittedRows；分隔线紧跟在它
+     * 后面，接切片里其余的行，不再另补一行（切片只有第 0 行时，片段就是表头行加分隔线）。切片从这张表中间开始时，补上的
+     * 第 0 行和分隔线不计入行数，后面接切片里的行。两种情况下字符上限都把表头行和分隔线算在内：字符上限按整行生效，
+     * 某一行加进去会超过 maxChars 就停，剩下的行留给下一页（charClipped）。</p>
      */
     static final String EXTRACT_ROWS_FN =
             "function(root,maxChars,rowOffset,maxRows){"
@@ -200,7 +205,9 @@ final class BrowserContentExtraction {
             + "while(row.length<cols)row.push('');return '| '+row.join(' | ')+' |';}"
             + "var emitted=0,size=0,charClipped=false,segs=[];"
             + "for(var i=0;i<per.length&&emitted<cap&&!charClipped;i++){var table=per[i],start=Math.max(0,offset-table.base),end=Math.min(table.rows.length,offset+cap-table.base),opened=false;"
-            + "for(var k=start;k<end;k++){var pre=opened?'\\n':(size>0?'\\n\\n':'')+rowLine(table.rows[0],table.cols)+'\\n'+sepLine(table.cols)+'\\n';var text=rowLine(table.rows[k],table.cols);"
+            + "for(var k=start;k<end;k++){var ownHead=start===0&&k===0;"
+            + "var pre=opened?'\\n':(size>0?'\\n\\n':'')+rowLine(table.rows[0],table.cols)+'\\n'+sepLine(table.cols)+(ownHead?'':'\\n');"
+            + "var text=ownHead?'':rowLine(table.rows[k],table.cols);"
             + "if(size+pre.length+text.length>limit){charClipped=true;break;}"
             + "segs.push(pre,text);size+=pre.length+text.length;emitted++;opened=true;}}"
             + "var markdown=segs.join('');"
