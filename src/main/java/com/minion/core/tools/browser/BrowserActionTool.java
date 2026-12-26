@@ -460,7 +460,7 @@ public class BrowserActionTool implements Tool {
      * 2026-12-25：补上代码一直在读、Schema 里却没声明的 reobserve / expectTargetId / expectedObservationEpoch，和新增的 appendNote / quickNote / precheckAll
      */
     @Override public JsonObject schema() {
-        JsonObject s=SchemaGenerator.objectSchema("浏览器语义动作",new String[]{"action","selector","within","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format","siteId","flowId","observationId","x","y","x2","y2","deltaX","deltaY","diff","mode","submit","expectTargetId","appendNote"},new String[]{"action"});
+        JsonObject s=SchemaGenerator.objectSchema("浏览器语义动作",new String[]{"action","selector","within","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","truthUrlContains","truthSuccessText","truthFailText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format","siteId","flowId","observationId","x","y","x2","y2","deltaX","deltaY","diff","mode","submit","expectTargetId","appendNote"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties");
         p.getAsJsonObject("action").addProperty("description","动作名；见 help");
         JsonObject helpTopic=new JsonObject();helpTopic.addProperty("type","string");
@@ -613,9 +613,21 @@ public class BrowserActionTool implements Tool {
                         current=holder[0];reobserved[0]=false;
                     }
                 }
-                return BrowserClosedLoopSupport.finish(session,earlyAction,args,current,
+                ToolResult finished = BrowserClosedLoopSupport.finish(session,earlyAction,args,current,
                         cl.postActionReadback,cl.closedLoopDiagnostics,actionEventListener,
                         "",taskRevision,reobserved[0],candidateCount[0],boundId);
+                if (cl.truthReceiptEnabled && BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction)) {
+                    BusinessTruthReceipt receipt = BusinessTruthReceiptVerifier.verify(earlyAction, args,
+                            session.truthNetworkEvents(cl.truthReceiptMaxEvents));
+                    if (cl.truthReceiptStrict && receipt.status != BusinessTruthReceipt.Status.VERIFIED)
+                        session.reliability().failedUncertain("business truth receipt unresolved: " + receipt.status.name());
+                    try {
+                        JsonObject node = new com.google.gson.JsonParser().parse(finished.output).getAsJsonObject();
+                        node.add("truthReceipt", receipt.toJson());
+                        finished = finished.ok ? ToolResult.success(node.toString()) : (finished.noSideEffect ? ToolResult.errorWithoutSideEffects(node.toString()) : ToolResult.error(node.toString()));
+                    } catch (RuntimeException ignored) { }
+                }
+                return finished;
             }
         };
         try{

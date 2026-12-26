@@ -69,6 +69,13 @@ public class BrowserConfig {
     public int batchRetries = 0;
     /** 写动作后业务读回（tools.json browser 段，默认开）：在回执 closedLoop 块标注 verified/uncertain/not_sent；false 恢复基线动作路径 */
     public boolean postActionReadback = true;
+    /** Business truth receipt is opt-in. */
+    public boolean truthReceiptEnabled = false;
+    /** Strict mode pauses the session when business truth cannot be verified. */
+    public boolean truthReceiptStrict = false;
+    public int truthReceiptTimeoutMs = 3000;
+    public int truthReceiptMaxEvents = 128;
+    public int truthReceiptMaxBodyChars = 4096;
     /** 浏览器闭环诊断、跨页签绑定保护与 ActionEvent 事件（默认开）：false 关闭新诊断与重观察，审批与接管门禁照常生效 */
     public boolean closedLoopDiagnostics = true;
     /**
@@ -209,6 +216,11 @@ public class BrowserConfig {
         c.batchRetries = batchRetries;
         c.agentCursorEnabled = agentCursorEnabled;
         c.postActionReadback = postActionReadback;
+        c.truthReceiptEnabled = truthReceiptEnabled;
+        c.truthReceiptStrict = truthReceiptStrict;
+        c.truthReceiptTimeoutMs = truthReceiptTimeoutMs;
+        c.truthReceiptMaxEvents = truthReceiptMaxEvents;
+        c.truthReceiptMaxBodyChars = truthReceiptMaxBodyChars;
         c.closedLoopDiagnostics = closedLoopDiagnostics;
         c.mirrorFollowModel = mirrorFollowModel;
         c.mirrorFallbackFirstTab = mirrorFallbackFirstTab;
@@ -270,6 +282,11 @@ public class BrowserConfig {
         this.batchRetries = other.batchRetries;
         this.agentCursorEnabled = other.agentCursorEnabled;
         this.postActionReadback = other.postActionReadback;
+        this.truthReceiptEnabled = other.truthReceiptEnabled;
+        this.truthReceiptStrict = other.truthReceiptStrict;
+        this.truthReceiptTimeoutMs = other.truthReceiptTimeoutMs;
+        this.truthReceiptMaxEvents = other.truthReceiptMaxEvents;
+        this.truthReceiptMaxBodyChars = other.truthReceiptMaxBodyChars;
         this.closedLoopDiagnostics = other.closedLoopDiagnostics;
         this.mirrorFollowModel = other.mirrorFollowModel;
         this.mirrorFallbackFirstTab = other.mirrorFallbackFirstTab;
