@@ -25,6 +25,14 @@ final class BrowserReliability {
     static final String PAUSE_LOGIN = "login", PAUSE_INTERRUPTED = "interrupted";
     /** 上一次「已执行、回执未核实」的点击（软降级留下的）：同一个目标在一点没变的页面上不重放 */
     private volatile String unverifiedSelector = "", unverifiedPageVersion = "";
+    /** 最近一次真正发出去的点击：目标、回执条件、那时页面的比对键（{@link #noteClickDispatched}；严格模式的业务回执没确认时靠它认出页面上那条回执是哪一下留下的） */
+    private volatile String[] dispatchedClick = null;
+    /**
+     * 严格模式为它暂停的那一次点击（{@link #failedUncertainOnReceipt}）：发是发出去了，业务回执却没确认。页面上那条回执是它留下的，
+     * 证明不了下一次要做的提交已经做过：人工核对恢复（resume / 面板「继续」）之后，同一个目标、同一个回执条件、页面和目标一点没变时的点击
+     * 照常发出一次（{@link #leftByUnconfirmedClick}）；用过，或者再点时回执已经不在了，就作废。别的暂停（登录、弹窗、结果不确定）不记它
+     */
+    private volatile String[] unconfirmedClick = null;
     /** 这一次暂停是为了登录时记下的锚点（登录成功后才有的元素，ensure_login 给的）：resume 不带 selector 就用它（内网浏览器方案 BR9） */
     private String loginAnchor = "";
     private final JsonArray receipts = new JsonArray();
@@ -108,6 +116,7 @@ final class BrowserReliability {
         receipt.addProperty("uncertainAction", uncertain); receipt.addProperty("resolution", text(args, "resolution"));
         receipt.add("page", scene); addReceipt(receipt);
         pauseReason = ""; uncertain = ""; token = ""; loginAnchor = ""; pauseKind = ""; unverifiedSelector = "";
+        // unconfirmedClick 不在这里清：人核对的就是那一下业务没确认的点击，恢复之后正要靠它让下一下发得出去（leftByUnconfirmedClick）
         JsonObject out = state(); out.add("page", scene); return out;
     }
 
@@ -167,6 +176,7 @@ final class BrowserReliability {
         receipt.addProperty("uncertainAction", uncertain); receipt.add("page", scene);
         addReceipt(receipt);
         pauseReason = ""; uncertain = ""; token = ""; loginAnchor = ""; pauseKind = ""; unverifiedSelector = "";
+        // unconfirmedClick 不在这里清：同 resume——那一下业务没确认的点击留下的回执，不能再挡住下一下
     }
 
     /** 当前页的一次探测；正在跳转时（文档换了之类）有上限地再探，到上限还探不到就报「页面正在跳转」 */
@@ -388,11 +398,15 @@ final class BrowserReliability {
                     + "。选择器 click 是脚本点击，带不动新窗口；未执行。请改用 ax_snapshot + ax_click（原生点击）");
             if (receiptSelector.isEmpty()) throw new BrowserSession.NotDispatched("click 必须指定动作后 receiptSelector，禁止无回执提交");
             JsonObject prior = probe(receiptSelector, frame, false);
-            if (matches(prior, text(args, "receiptText"))) {
+            boolean holds = matches(prior, text(args, "receiptText"));
+            // 回执还在，但它可能是严格模式那次业务没确认的点击留下的（unconfirmedClick）：人核对恢复之后，同一个目标、同一个回执条件、
+            // 页面和目标一点没变时，这一下照常发出；回执已经不在了，那一次的机会也就作废
+            if (holds && !leftByUnconfirmedClick(selector, "", frame, receiptSelector, text(args, "receiptText"), before)) {
                 unverifiedSelector = "";
                 JsonObject out = new JsonObject(); out.addProperty("status", "already_satisfied");
                 out.addProperty("actionExecuted", false); out.add("receipt", prior); return out;
             }
+            if (!holds) leftByUnconfirmedClick(selector, "", frame, receiptSelector, text(args, "receiptText"), before);
             // 上一次点击已经执行、回执还没核实，而页面和目标一点没变：同一下不重放（回执出来过、页面变过就不算重放）
             if (selector.equals(unverifiedSelector) && unverifiedVersionKey(before).equals(unverifiedPageVersion))
                 throw new BrowserSession.NotDispatched("上一次对 " + selector + " 的点击已经执行、回执还没有核实（executed_receipt_unverified）；"
@@ -414,6 +428,7 @@ final class BrowserReliability {
         else throw new IOException("未知语义动作");
         // 在发送前上锁，即使 CDP 响应丢失，也绝不自动再次提交。
         uncertain = UUID.randomUUID().toString() + ":" + action + ":" + selector;
+        if ("click".equals(action)) noteClickDispatched(selector, "", frame, receiptSelector, text(args, "receiptText"), before);
         int dialogMark = session.dialogMark();
         BrowserSession.PopupWatch popupWatch = "click".equals(action) ? session.beforeClick() : null;   // 之后据此认出新窗口 / 被拦的 window.open
         BrowserAgentActionHub.Action cursorWas = session.cursorBegin(action);
@@ -768,6 +783,36 @@ final class BrowserReliability {
     void beginUncertain(String action) throws IOException { assertAutomaticAllowed(); uncertain = action + ":" + UUID.randomUUID(); }
     void finishUncertain() { uncertain = ""; }
     void failedUncertain(String reason) { pause(reason); }
+    /** 点击马上要发出去了（写前预检都过了）：记下目标、回执条件和那时页面的比对键（{@link #dispatchedClick}） */
+    void noteClickDispatched(String selector, String ref, String frame, String receiptSelector, String receiptText, JsonObject before) {
+        dispatchedClick = new String[]{selector, ref, frame, receiptSelector, receiptText, unverifiedVersionKey(before)};
+    }
+
+    /**
+     * 严格模式的业务回执没确认（BrowserActionTool）：按 failedUncertain 暂停；刚发出去的是点击的话，记下它留下的回执条件
+     * （{@link #unconfirmedClick}）。选择器点击和 ref 点击各按各的目标认
+     */
+    void failedUncertainOnReceipt(String reason, String selector, String ref, String frame, String receiptSelector, String receiptText) {
+        pause(reason);
+        String[] d = dispatchedClick;
+        if (d != null && sameClick(d, selector, ref, frame, receiptSelector, receiptText)) unconfirmedClick = d;
+    }
+
+    /**
+     * 页面上现在成立的那条回执，是不是严格模式那次业务没确认的点击留下的、而且人已经核对恢复过（能走到这里的点击都没被暂停挡着）：
+     * 是的话这一次不按「回执已满足」挡下。只对同一个目标、同一个回执条件、页面和目标一点没变的点击成立；
+     * 只要点的还是那个目标和回执条件，这次机会问过就没了（回执已经不在了的情形由调用方再问一次，把它作废）
+     */
+    boolean leftByUnconfirmedClick(String selector, String ref, String frame, String receiptSelector, String receiptText, JsonObject before) {
+        String[] u = unconfirmedClick;
+        if (u == null || !sameClick(u, selector, ref, frame, receiptSelector, receiptText)) return false;
+        unconfirmedClick = null;
+        return unverifiedVersionKey(before).equals(u[5]);
+    }
+
+    private static boolean sameClick(String[] k, String selector, String ref, String frame, String receiptSelector, String receiptText) {
+        return k[0].equals(selector) && k[1].equals(ref) && k[2].equals(frame) && k[3].equals(receiptSelector) && k[4].equals(receiptText);
+    }
     /** 没暂停、也没有结果不确定的动作 */
     boolean idle() { return pauseReason.isEmpty() && uncertain.isEmpty(); }
     void addReceipt(JsonObject r) { if (receipts.size() >= 50) receipts.remove(0); receipts.add(r); }

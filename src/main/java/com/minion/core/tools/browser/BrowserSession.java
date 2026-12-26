@@ -4516,7 +4516,10 @@ public class BrowserSession {
             if (receiptSelector.isEmpty())
                 throw new NotDispatched("click 必须指定动作后 receiptSelector，禁止无回执提交");
             JsonObject prior = receiptProbe(args, receiptSelector, false);
-            if (BrowserReliability.matches(prior, text(args, "receiptText"))) {
+            // 回执还在，但它可能是严格模式那次业务没确认的点击留下的（BrowserReliability.unconfirmedClick）：人核对恢复之后，同一个引用、
+            // 同一个回执条件、页面一点没变时这一下照常发出；回执已经不在了，那一次的机会也就作废（选择器点击是同一条规矩）
+            boolean holds = BrowserReliability.matches(prior, text(args, "receiptText"));
+            if (holds && !reliability().leftByUnconfirmedClick("", target.ref, "", receiptSelector, text(args, "receiptText"), beforePage)) {
                 JsonObject out = new JsonObject();
                 out.addProperty("status", "already_satisfied");
                 out.addProperty("actionExecuted", false);
@@ -4524,6 +4527,7 @@ public class BrowserSession {
                 out.add("receipt", prior);
                 return out;
             }
+            if (!holds) reliability().leftByUnconfirmedClick("", target.ref, "", receiptSelector, text(args, "receiptText"), beforePage);
         }
         if ("upload".equals(action) && files(args).isEmpty())
             throw new IOException("upload 需要上传的文件路径；未执行");
@@ -4567,7 +4571,10 @@ public class BrowserSession {
                 reliability().beginUncertain("ax_" + action + ":" + target.ref);
                 uncertainStarted = true;
             }
-            if ("click".equals(action)) popupWatch = beforeClick(tab);
+            if ("click".equals(action)) {
+                popupWatch = beforeClick(tab);
+                reliability().noteClickDispatched("", target.ref, "", receiptSelector, text(args, "receiptText"), beforePage);
+            }
             JsonObject observed = executeRef(tab, target, objectGroup, plan, action, value, files(args), appending);
             if (!"true".equals(value(observed, "executed"))) {
                 if (uncertainStarted) {

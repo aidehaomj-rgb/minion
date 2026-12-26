@@ -644,7 +644,13 @@ public class BrowserActionTool implements Tool {
                         node.add("businessTruth", receipt.toJson());
                         finished = finished.ok ? ToolResult.success(node.toString()) : (finished.noSideEffect ? ToolResult.errorWithoutSideEffects(node.toString()) : ToolResult.error(node.toString()));
                     } catch (RuntimeException parseFailure) { throw new IOException("truth receipt result serialization failed", parseFailure); }
-                    if (cl.truthReceiptStrict && !receipt.isSuccess()) session.reliability().failedUncertain("business truth receipt unresolved: " + receipt.truthStatus.name());
+                    if (cl.truthReceiptStrict && !receipt.isSuccess()) {
+                        // 记下刚发出去的这一下（选择器点击 / ref 点击）：它的业务回执没确认，页面上那条回执不能再挡住人工核对恢复之后的下一下
+                        JsonObject done = executed[0] == null ? args : executed[0];
+                        String ref = text(done, "ref");
+                        session.reliability().failedUncertainOnReceipt("business truth receipt unresolved: " + receipt.truthStatus.name(),
+                                text(done, "selector"), ref, ref.isEmpty() ? text(done, "frameSelector") : "", text(done, "receiptSelector"), text(done, "receiptText"));
+                    }
                 }
                 return finished;
             }
