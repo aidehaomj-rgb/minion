@@ -543,10 +543,8 @@ public class BrowserActionTool implements Tool {
         // 动作真正落在哪个页签上、那时那个页签的地址：在页签上下文里记下来（会话切回原来的页签之前）
         final String[] actual={"",""};
         ToolResult out;
-        System.err.println("TRUTHDBG before run cursor="+truthCursor+" action="+earlyAction+" args="+args);
         try{out=BrowserTabHandle.around(handle,BrowserTabHandle.safeLabel(text(args,"action")),()->session.asToolOwner(handle==null?"":handle.ownerKey(),()->run(session,args,actual)));}
         catch(Exception e){out=errorResult(e);}
-        System.err.println("TRUTHDBG after run out="+out.output+" ok="+out.ok+" noSE="+out.noSideEffect);
         if(BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction) || truthOn && "upload".equals(earlyAction))
             out=closedLoopAfterRun(session,args,earlyAction,out,actionTabId,executed,truthCursor);
         boolean actualTarget=cfg().auditActualTargetUrlEnabled();
@@ -630,16 +628,14 @@ public class BrowserActionTool implements Tool {
                 // 游标后没有它自己的事件，不挂 businessTruth，严格模式也不为它暂停
                 if (cl.truthReceiptEnabled && !finished.noSideEffect && !alreadySatisfied(finished.output)
                         && (BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction) || "upload".equals(earlyAction))) {
-                    java.util.List<com.google.gson.JsonObject> dbgEvents = session.truthEventsSince(truthCursorValue);
-                    System.err.println("TRUTHDBG cursor="+truthCursorValue+" current="+session.truthEventCursor()+" events="+dbgEvents.size()+" action="+earlyAction);
-                    for (com.google.gson.JsonObject dbg : dbgEvents) System.err.println("TRUTHDBG ev="+dbg);
+                    // 只认这次动作发出之后、本页签上的事件（游标是发出之前取的那一个）
                     BusinessTruthReceipt receipt = BusinessTruthReceiptVerifier.verify(session, args,
-                            dbgEvents, cl.truthReceiptMaxBodyChars, truthCursorValue);
+                            session.truthEventsSince(truthCursorValue), cl.truthReceiptMaxBodyChars, truthCursorValue);
                     try {
                         // 结果本来就是 JSON 对象的原样带上；不是的（发出之后的文字报错）把原文留在 message 里，不丢
                         JsonObject node = new JsonObject();
                         String raw = finished.output == null ? "" : finished.output.trim();
-                        if (raw.startsWith("{")) node = new com.google.gson.JsonParser().parse(raw).getAsJsonObject();
+                        if (raw.startsWith("{")) node = new JsonParser().parse(raw).getAsJsonObject();
                         else if (!raw.isEmpty()) node.addProperty("message", finished.output);
                         node.add("businessTruth", receipt.toJson());
                         finished = finished.ok ? ToolResult.success(node.toString()) : (finished.noSideEffect ? ToolResult.errorWithoutSideEffects(node.toString()) : ToolResult.error(node.toString()));
@@ -661,7 +657,6 @@ public class BrowserActionTool implements Tool {
         }catch(Exception failedOnTab){
             if(started[0])return holder[0];
             return BrowserClosedLoopSupport.finish(session,earlyAction,args,base,false,true,actionEventListener,"",taskRevision,false,-1,boundId);
-        } finally {
         }
     }
 
