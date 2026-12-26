@@ -30,26 +30,32 @@ public final class BusinessTruthReceiptVerifier {
                 continue;
             n++;
             int code = integer(r, "status");
-            String body = "", reason = "";
+            // 模型要求核对正文时才读；bodyComplete = 正文确实完整读到（没被省略、也没被截断）
+            boolean needBody = !want.isEmpty() || !fail.isEmpty();
+            String body = "";
+            boolean bodyComplete = false;
             try {
-                if (s != null && (want.length() > 0 || fail.length() > 0)) {
+                if (s != null && needBody) {
                     JsonObject b = JsonParser.parseString(s.responseBody(id, Math.min(Math.max(1, maxBody), 16000))).getAsJsonObject();
-                    if (bool(b, "base64Encoded") || bool(b, "bodyOmitted")) reason = "body_omitted_or_truncated";
-                    else {
+                    if (!bool(b, "base64Encoded") && !bool(b, "bodyOmitted")) {
                         body = text(b, "body");
-                        if (bool(b, "truncated")) reason = "body_omitted_or_truncated";
+                        bodyComplete = !bool(b, "truncated");
                     }
                 }
             } catch (Exception ex) {
                 return new BusinessTruthReceipt(false, BusinessTruthReceipt.Status.uiOnly, aid, tid, act, id, "", code, "unsupported", ex.getMessage(), System.currentTimeMillis());
             }
+            // 可读的那一段里命中了失败字样 = 确凿的否定（正文被截断时也认）
             boolean failHit = !fail.isEmpty() && body.contains(fail);
             boolean bad = code >= 400 || failHit;
-            boolean good = code >= 200 && code < 300 && (want.isEmpty() || body.contains(want));
-            BusinessTruthReceipt.Status st = bad ? BusinessTruthReceipt.Status.businessUnconfirmed : good ? BusinessTruthReceipt.Status.businessConfirmed : BusinessTruthReceipt.Status.businessUnconfirmed;
-            if (!bad && !good && !reason.isEmpty()) reason = "body_omitted_or_truncated";
-            else if (!bad && !good && want.length() > 0) reason = "no_success_marker";
-            String state = code >= 400 ? "http_error" : failHit ? "biz_rejected" : "ok";
+            boolean ok2xx = code >= 200 && code < 300;
+            // 要求核对正文而正文没完整读到的，不许判成功：没读到的后段里可能就有失败字样
+            boolean good = ok2xx && (!needBody || bodyComplete && !failHit && (want.isEmpty() || body.contains(want)));
+            // 不是确凿的否定、又因为正文没读全而确认不了：unknown
+            BusinessTruthReceipt.Status st = bad ? BusinessTruthReceipt.Status.businessUnconfirmed : good ? BusinessTruthReceipt.Status.businessConfirmed
+                    : needBody && !bodyComplete ? BusinessTruthReceipt.Status.unknown : BusinessTruthReceipt.Status.businessUnconfirmed;
+            String reason = needBody && !bodyComplete ? "body_omitted_or_truncated" : !bad && !good && !want.isEmpty() ? "no_success_marker" : "";
+            String state = code >= 400 ? "http_error" : failHit ? "biz_rejected" : good ? "ok" : ok2xx ? "unverified" : "http_unexpected";
             hit = new BusinessTruthReceipt(good, st, aid, tid, act, id, "", code, state, reason, System.currentTimeMillis());
         }
         if (n > 1)
