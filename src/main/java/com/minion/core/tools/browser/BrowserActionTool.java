@@ -84,7 +84,10 @@ public class BrowserActionTool implements Tool {
             + "type 对 contenteditable 是整段替换，日期框只认 yyyy-mm-dd（datetime-local 是 yyyy-mm-ddThh:mm），别的写法会被拒绝；"
             + "mode=append 接在已有内容后面（光标放到末尾，日期框不支持）；submit=true 始终算高危（输完按一次回车，可能提交表单或发送内容，必须确认）。"
             + "这些动作都回读 value / checked / 显示文字，和预期对不上就明确报错，不会报成成功。级联、树选择、多选标签这类复合控件不在这里硬编码：click 展开 → ax_snapshot 取选项 → click 目标。"
-            + "可选闭环参数：reobserve=true 时旧 ref/观察过期会先做一次受控重观察、同 frame 唯一候选才换绑执行，歧义拒写不盲点；expectTargetId 绑定目标页签、expectedObservationEpoch 绑定观察代数（探测 / 回执里给的 observationEpoch），对不上就不发；回执 closedLoop 块给出 verified/uncertain/not_sent（tools.json browser.postActionReadback / closedLoopDiagnostics 默认开，关掉恢复基线路径）。";
+            + "可选闭环参数：reobserve=true 时旧 ref/观察过期会先做一次受控重观察、同 frame 唯一候选才换绑执行，歧义拒写不盲点；expectTargetId 绑定目标页签、expectedObservationEpoch 绑定观察代数（探测 / 回执里给的 observationEpoch），对不上就不发；回执 closedLoop 块给出 verified/uncertain/not_sent（tools.json browser.postActionReadback / closedLoopDiagnostics 默认开，关掉恢复基线路径）。"
+            + "业务回执（tools.json browser.truthReceiptEnabled，默认关）：开着时真正发了出去的写动作，结果里多一个 businessTruth 块，只按这次动作发出之后、本页签上的服务端响应判 businessConfirmed / businessUnconfirmed / unknown（页面回执出来了不等于业务成功）；"
+            + "truthUrlContains=响应地址要包含的字样，同地址的请求分不清时必带，候选不止一条判 unknown；truthSuccessText=响应正文必须包含的字样，不带就只看状态码；truthFailText=正文里出现即算业务拒绝。"
+            + "truthReceiptStrict=true 时没确认的会让会话暂停（waiting_user），人工核对后带 resumeToken 调 resume，之后同一个目标的点击照常发出。";
     /** 快照（2026-12-20 对标优化）：说明单独放着 */
     static final String SNAPSHOT_HELP = "快照：ax_snapshot 的每一行带 focused（页面焦点在它上）、in-viewport，能滚的节点带 scrollable up/down（还能滚多少 CSS 像素），树后面列出文档和没有引用的滚动容器；"
             + "页面没跳转时带 diff=true 只取相对上一份的增量（+ 新增、~ 变化、- 消失，没变的 @no_change 只报个数），引用和上一份一样、照常可用，省上下文；"
@@ -458,9 +461,10 @@ public class BrowserActionTool implements Tool {
     /**
      * 参数名、类型、默认值见各主题的 help；这里的说明只留一句话（R2 的 Schema 预算很紧，加参数要在同一份里省出来）。
      * 2026-12-25：补上代码一直在读、Schema 里却没声明的 reobserve / expectTargetId / expectedObservationEpoch，和新增的 appendNote / quickNote / precheckAll
+     * 业务回执的 truthUrlContains / truthSuccessText / truthFailText 不进常驻 Schema（加进来会顶破 R2 的预算），代码照旧从 args 读，说明在 help topic=form
      */
     @Override public JsonObject schema() {
-        JsonObject s=SchemaGenerator.objectSchema("浏览器语义动作",new String[]{"action","selector","within","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","truthUrlContains","truthSuccessText","truthFailText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format","siteId","flowId","observationId","x","y","x2","y2","deltaX","deltaY","diff","mode","submit","expectTargetId","appendNote"},new String[]{"action"});
+        JsonObject s=SchemaGenerator.objectSchema("浏览器语义动作",new String[]{"action","selector","within","ref","frameSelector","nextSelector","rowSelector","keySelector","keyAttribute","pageSelector","expectedVersion","receiptSelector","receiptText","value","path","outputPath","targetId","guid","resumeToken","resolution","receiptFrame","promptText","opener","key","modifiers","state","format","siteId","flowId","observationId","x","y","x2","y2","deltaX","deltaY","diff","mode","submit","expectTargetId","appendNote"},new String[]{"action"});
         JsonObject p=s.getAsJsonObject("properties");
         p.getAsJsonObject("action").addProperty("description","动作名；见 help");
         JsonObject helpTopic=new JsonObject();helpTopic.addProperty("type","string");
