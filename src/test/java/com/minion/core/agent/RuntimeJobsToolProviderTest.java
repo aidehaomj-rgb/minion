@@ -274,6 +274,18 @@ public class RuntimeJobsToolProviderTest {
                 assertEquals("failed",check.get("providerState").getAsString());
             }
             assertEquals(2,provider.hits.get());
+            String noExternalId;
+            try(RuntimeJobRegistry jobs=new RuntimeJobRegistry(seeded.ledger)){
+                RuntimeJobRegistry.Handle h=jobs.register("task2",1,1,"sql","no external id",null,false);
+                jobs.publish(h,RuntimeJobRegistry.Status.RUNNING,null,null,null,"accepted not completed");noExternalId=h.jobId;
+            }
+            try(RuntimeJobRegistry jobs=new RuntimeJobRegistry(seeded.ledger)){
+                JsonObject out=object(seeded.tool(jobs).withExternalJobProbe(probe).execute(call("action","reconcile","jobId",noExternalId)));
+                assertEquals("unverifiable",out.getAsJsonObject("providerCheck").get("state").getAsString());
+                assertEquals("missing_external_id",out.getAsJsonObject("providerCheck").get("reason").getAsString());
+                assertEquals("no_result_path",out.getAsJsonObject("file").get("state").getAsString());
+            }
+            assertEquals("账本里没有外部实例号：经真实装配也不向提供方发请求",2,provider.hits.get());
         }
     }
 

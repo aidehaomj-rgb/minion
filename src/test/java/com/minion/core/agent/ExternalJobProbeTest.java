@@ -188,7 +188,7 @@ public class ExternalJobProbeTest {
         }
         for(String body:new String[]{"","not json at all","<html><body>oops</body></html>","[]","\"success\"","null",
                 "42","{\"status\":}","{\"result\":\"success\"}","{\"status\":null}","{\"status\":\"\"}","{\"status\":\"   \"}",
-                "{\"status\":{\"code\":0}}","{\"status\":[\"success\"]}","{\"status\":true}"}){
+                "{\"status\":{\"code\":0}}","{\"status\":[\"success\"]}","{\"status\":true}","{\"status\":\"success\"}{\"status\":\"failed\"}","{\"status\":\"success\"} trailing"}){
             server.responder.set(reply(200,body));
             ExternalJobProbe.Result r=probe.probe("external-42","sql");
             assertEquals(body,r.state,"unverifiable");
@@ -196,7 +196,7 @@ public class ExternalJobProbeTest {
         }
         server.responder.set(reply(200,"{\"result\":\"success\"}"));
         unverifiable(probe.probe("external-42","sql"),"provider_state_unmapped");
-        assertEquals(10+15+1,server.hits.get());
+        assertEquals(10+17+1,server.hits.get());
     }
 
     @Test public void aProviderSlowerThanTheTimeoutIsUnverifiable() throws Exception {
