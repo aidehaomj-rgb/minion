@@ -16,6 +16,7 @@ public class BrowserTruthReceiptProductionTest {
  @Test public void httpStatus(){assertEquals(500,new BusinessTruthReceipt(false,BusinessTruthReceipt.Status.businessUnconfirmed,"","","","","",500,"","",1).httpStatus);}
  @Test public void receiptFields(){assertTrue(new BusinessTruthReceipt(false,BusinessTruthReceipt.Status.uiOnly,"a","t","upload","r","b",0,"unsupported","x",1).toJson().has("serverState"));}
  @Test public void actionIdNonempty(){assertFalse(java.util.UUID.randomUUID().toString().isEmpty());}
+ @Test public void noMatchingResponseIsUnknownWithReason(){ com.google.gson.JsonObject a=new com.google.gson.JsonObject(); a.addProperty("action","click"); a.addProperty("truthUrlContains","/business/save"); BusinessTruthReceipt r=BusinessTruthReceiptVerifier.verify(null,a,java.util.Collections.<com.google.gson.JsonObject>emptyList(),4096); assertEquals(BusinessTruthReceipt.Status.unknown,r.truthStatus); assertEquals("no_matching_response",r.degradeReason); assertFalse(r.isSuccess()); }
 
 }
 
