@@ -537,7 +537,9 @@ public class BrowserActionTool implements Tool {
         if(actionTabId.isEmpty())actionTabId=session.currentTabId();
         // 实际拿去执行的那一份参数：模型给的这一份；reobserve 换绑之后换成重绑的那一份（带新 ref / expectedVersion 和重观察标记）
         final JsonObject[] executed={args};
-        final long truthCursor = session.truthEventCursor();
+        // 业务回执开着，才在动作发出之前取事件游标（关着时不为它碰会话，结果与基线一致）
+        final boolean truthOn=cfg().truthReceiptEnabled;
+        final long truthCursor = truthOn ? session.truthEventCursor() : 0L;
         // 动作真正落在哪个页签上、那时那个页签的地址：在页签上下文里记下来（会话切回原来的页签之前）
         final String[] actual={"",""};
         ToolResult out;
@@ -545,11 +547,12 @@ public class BrowserActionTool implements Tool {
         try{out=BrowserTabHandle.around(handle,BrowserTabHandle.safeLabel(text(args,"action")),()->session.asToolOwner(handle==null?"":handle.ownerKey(),()->run(session,args,actual)));}
         catch(Exception e){out=errorResult(e);}
         System.err.println("TRUTHDBG after run out="+out.output+" ok="+out.ok+" noSE="+out.noSideEffect);
-        if(BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction) || cfg().truthReceiptEnabled && ("fill".equals(earlyAction)||"upload".equals(earlyAction)))
+        if(BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction) || truthOn && "upload".equals(earlyAction))
             out=closedLoopAfterRun(session,args,earlyAction,out,actionTabId,executed,truthCursor);
         boolean actualTarget=cfg().auditActualTargetUrlEnabled();
         if(actualTarget&&!"new_tab".equals(earlyAction))out=withTarget(out,actual[0]);
-        if (out != null && out.noSideEffect && out.output != null && !out.output.trim().startsWith("{")) {
+        // 业务回执开着时，写前被拒的文字结果包成 JSON 对象（开着它的调用方按 JSON 对象读结果）；关着时原样返回，与基线一致
+        if (truthOn && out != null && out.noSideEffect && out.output != null && !out.output.trim().startsWith("{")) {
             JsonObject safe = new JsonObject(); safe.addProperty("status", "not_executed"); safe.addProperty("message", out.output);
             out = ToolResult.errorWithoutSideEffects(safe.toString());
         }
@@ -626,14 +629,18 @@ public class BrowserActionTool implements Tool {
                 // 只给真正发了出去的动作核对业务回执：写前被拒的（noSideEffect）和「回执已经满足、没有再点」的（already_satisfied）这一次没有服务端调用，
                 // 游标后没有它自己的事件，不挂 businessTruth，严格模式也不为它暂停
                 if (cl.truthReceiptEnabled && !finished.noSideEffect && !alreadySatisfied(finished.output)
-                        && (BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction) || "fill".equals(earlyAction) || "upload".equals(earlyAction))) {
+                        && (BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction) || "upload".equals(earlyAction))) {
                     java.util.List<com.google.gson.JsonObject> dbgEvents = session.truthEventsSince(truthCursorValue);
                     System.err.println("TRUTHDBG cursor="+truthCursorValue+" current="+session.truthEventCursor()+" events="+dbgEvents.size()+" action="+earlyAction);
                     for (com.google.gson.JsonObject dbg : dbgEvents) System.err.println("TRUTHDBG ev="+dbg);
                     BusinessTruthReceipt receipt = BusinessTruthReceiptVerifier.verify(session, args,
                             dbgEvents, cl.truthReceiptMaxBodyChars, truthCursorValue);
                     try {
-                        JsonObject node = finished.output != null && finished.output.trim().startsWith("{") ? new com.google.gson.JsonParser().parse(finished.output).getAsJsonObject() : new JsonObject();
+                        // 结果本来就是 JSON 对象的原样带上；不是的（发出之后的文字报错）把原文留在 message 里，不丢
+                        JsonObject node = new JsonObject();
+                        String raw = finished.output == null ? "" : finished.output.trim();
+                        if (raw.startsWith("{")) node = new com.google.gson.JsonParser().parse(raw).getAsJsonObject();
+                        else if (!raw.isEmpty()) node.addProperty("message", finished.output);
                         node.add("businessTruth", receipt.toJson());
                         finished = finished.ok ? ToolResult.success(node.toString()) : (finished.noSideEffect ? ToolResult.errorWithoutSideEffects(node.toString()) : ToolResult.error(node.toString()));
                     } catch (RuntimeException parseFailure) { throw new IOException("truth receipt result serialization failed", parseFailure); }
