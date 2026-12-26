@@ -159,6 +159,8 @@ public final class BrowserMirror implements AutoCloseable {
     /** 上一张超大帧交给监听者的时间，和它是哪个页面会话的（换了页面会话就重新算：新连接的第一张超大帧不用等） */
     private volatile long lastOversizedAt;
     private volatile String oversizedSession = "";
+    /** 上一张超大帧的时间「读、判断间隔、更新」只许一个线程同时做：两个线程同时进到超大帧分支时，一个间隔里最多放一张 */
+    private final Object byteBudgetLock = new Object();
     /** 被预算跳过的帧数（累计） */
     private final AtomicLong skippedByByteBudget = new AtomicLong();
     /** 预算量间隔用的时间（测试换成假时钟）；只在开关打开时读 */
@@ -763,12 +765,14 @@ public final class BrowserMirror implements AutoCloseable {
         // 单帧字节预算（开关关着时到这里只是看一眼开关，下面的路和原来一样）：保底间隔里到的超大帧只回执过、不交给面板
         if (byteBudgetEnabled.getAsBoolean() && jpeg.length > effectiveByteBudget()) {
             long now = byteBudgetClock.getAsLong();
-            if (sid != null && sid.equals(oversizedSession) && lastOversizedAt != 0 && now - lastOversizedAt < effectiveByteBudgetIntervalMs()) {
-                skippedByByteBudget.incrementAndGet();
-                return;
+            synchronized (byteBudgetLock) {
+                if (sid != null && sid.equals(oversizedSession) && lastOversizedAt != 0 && now - lastOversizedAt < effectiveByteBudgetIntervalMs()) {
+                    skippedByByteBudget.incrementAndGet();
+                    return;
+                }
+                lastOversizedAt = now;
+                oversizedSession = sid == null ? "" : sid;
             }
-            lastOversizedAt = now;
-            oversizedSession = sid == null ? "" : sid;
         }
         // 元数据（ScreencastFrameMetadata）：offsetX / offsetY 是这一帧在页面上的位置，deviceWidth / deviceHeight 是视口大小；兜底截图没有这些
         lastDeliveredAt = System.currentTimeMillis();
