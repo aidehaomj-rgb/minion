@@ -4,10 +4,13 @@ import java.util.*;
 
 /** 业务回执的判定（BrowserActionTool 的收尾阶段调用）：只看这次动作发出之后、本页签上的 Network.responseReceived 事件 */
 public final class BusinessTruthReceiptVerifier {
+    /** 不算业务响应的类型：静态资源，和 CORS 预检 */
+    private static final List<String> SKIP_TYPES = Arrays.asList("Image", "Stylesheet", "Font", "Media", "Script", "Preflight");
+
     private BusinessTruthReceiptVerifier() {
     }
 
-    /** {@code ev} 是游标之后的事件；cursor 大于 0 时再按事件序号筛一遍，只留序号大于 cursor 的 */
+    /** {@code ev} 是游标之后的事件；cursor 大于 0 时再按事件序号筛一遍，只留序号大于 cursor 的；cursor 为负 = 没取到游标 */
     public static BusinessTruthReceipt verify(BrowserSession s, JsonObject a, List<JsonObject> ev, int maxBody, long cursor) {
         if (cursor > 0 && ev != null) {
             List<JsonObject> filtered = new ArrayList<JsonObject>();
@@ -20,13 +23,19 @@ public final class BusinessTruthReceiptVerifier {
         String tid = text(a, "targetId");
         if (tid.isEmpty() && s != null) tid = s.currentTabId();
         String want = text(a, "truthSuccessText"), fail = text(a, "truthFailText"), contains = text(a, "truthUrlContains");
+        // 没取到游标：不拿 0 去读整个缓冲
+        if (cursor < 0)
+            return new BusinessTruthReceipt(false, BusinessTruthReceipt.Status.unknown, aid, tid, act, "", "", 0, "", "cursor_not_captured", System.currentTimeMillis());
+        // 游标之后环形缓冲淘汰过事件（整条调试连接共用、上限 500 条）：留下的事件不完整，不拿它判
+        if (s != null && s.truthEventGap(cursor))
+            return new BusinessTruthReceipt(false, BusinessTruthReceipt.Status.unknown, aid, tid, act, "", "", 0, "", "event_buffer_overflow", System.currentTimeMillis());
         int n = 0;
         BusinessTruthReceipt hit = null;
         for (JsonObject e : ev) {
             if (!"Network.responseReceived".equals(text(e, "method"))) continue;
             JsonObject p = obj(e, "params"), r = obj(p, "response");
             String type = text(p, "type"), url = text(r, "url"), id = text(p, "requestId");
-            if (Arrays.asList("Image", "Stylesheet", "Font", "Media", "Script").contains(type) || !contains.isEmpty() && !url.contains(contains))
+            if (SKIP_TYPES.contains(type) || !contains.isEmpty() && !url.contains(contains))
                 continue;
             n++;
             int code = integer(r, "status");

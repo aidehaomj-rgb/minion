@@ -544,13 +544,14 @@ public class BrowserActionTool implements Tool {
         if(actionTabId.isEmpty())actionTabId=session.currentTabId();
         // 实际拿去执行的那一份参数：模型给的这一份；reobserve 换绑之后换成重绑的那一份（带新 ref / expectedVersion 和重观察标记）
         final JsonObject[] executed={args};
-        // 业务回执开着，才在动作发出之前取事件游标（关着时不为它碰会话，结果与基线一致）
         final boolean truthOn=cfg().truthReceiptEnabled;
-        final long truthCursor = truthOn ? session.truthEventCursor() : 0L;
+        // 业务回执开着才有这个游标：在动作发出前一刻取（站点锁排队、危险点击确认都排在它前面），重观察换绑后重新发出的那一次再取一次；
+        // -1 = 还没取到。回执关着时是 null，不为它碰会话，结果与基线一致
+        final long[] truthCursor = truthOn ? new long[]{-1L} : null;
         // 动作真正落在哪个页签上、那时那个页签的地址：在页签上下文里记下来（会话切回原来的页签之前）
         final String[] actual={"",""};
         ToolResult out;
-        try{out=BrowserTabHandle.around(handle,BrowserTabHandle.safeLabel(text(args,"action")),()->session.asToolOwner(handle==null?"":handle.ownerKey(),()->run(session,args,actual)));}
+        try{out=BrowserTabHandle.around(handle,BrowserTabHandle.safeLabel(text(args,"action")),()->session.asToolOwner(handle==null?"":handle.ownerKey(),()->run(session,args,actual,truthCursor)));}
         catch(Exception e){out=errorResult(e);}
         if(BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction) || truthOn && "upload".equals(earlyAction))
             out=closedLoopAfterRun(session,args,earlyAction,out,actionTabId,executed,truthCursor);
@@ -605,7 +606,7 @@ public class BrowserActionTool implements Tool {
      * {@code executed[0]} 是实际拿去执行的那一份参数，换绑之后由重观察换成重绑的那一份（审计按它记）。
      */
     private ToolResult closedLoopAfterRun(final BrowserSession session, final JsonObject args, final String earlyAction,
-                                          ToolResult base, String actionTabId, final JsonObject[] executed, final long truthCursorValue) {
+                                          ToolResult base, String actionTabId, final JsonObject[] executed, final long[] truthCursor) {
         final BrowserConfig cl=closedLoopConfig();
         if(!cl.closedLoopDiagnostics && !cl.truthReceiptEnabled)return base;
         final String boundId=actionTabId==null?"":actionTabId;
@@ -619,7 +620,7 @@ public class BrowserActionTool implements Tool {
                 ToolResult current=holder[0];
                 if(!current.ok&&ToolArguments.bool(args,"reobserve",false)){
                     try{
-                        ToolResult ro=reobserveOnStale(args,session,earlyAction,current,candidateCount,executed);
+                        ToolResult ro=reobserveOnStale(args,session,earlyAction,current,candidateCount,executed,truthCursor);
                         if(ro!=null){current=ro;holder[0]=ro;reobserved[0]=ro.ok;}
                     }catch(Exception re){
                         // 走到这里只做过只读的重观察（拉快照 / 探测），换绑后的那一次动作在受控入口里自己转结果、不往外抛；
@@ -635,9 +636,10 @@ public class BrowserActionTool implements Tool {
                 // 游标后没有它自己的事件，不挂 businessTruth，严格模式也不为它暂停
                 if (cl.truthReceiptEnabled && !finished.noSideEffect && !alreadySatisfied(finished.output)
                         && (BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction) || "upload".equals(earlyAction))) {
-                    // 只认这次动作发出之后、本页签上的事件（游标是发出之前取的那一个）
+                    // 只认这次动作发出之后、本页签上的事件（游标是发出前一刻取的那一个；没取到时不拿 0 去读整个缓冲）
+                    long truthCursorValue = truthCursor == null ? 0L : truthCursor[0];
                     BusinessTruthReceipt receipt = BusinessTruthReceiptVerifier.verify(session, args,
-                            session.truthEventsSince(truthCursorValue), cl.truthReceiptMaxBodyChars, truthCursorValue);
+                            truthCursorValue < 0 ? new ArrayList<JsonObject>() : session.truthEventsSince(truthCursorValue), cl.truthReceiptMaxBodyChars, truthCursorValue);
                     try {
                         // 结果本来就是 JSON 对象的原样带上；不是的（发出之后的文字报错）把原文留在 message 里，不丢
                         JsonObject node = new JsonObject();
@@ -689,7 +691,7 @@ public class BrowserActionTool implements Tool {
      * 站点写锁、危险点击确认、下载动作跟踪一个不少（2026-12-22 审查返工 P1-2）；{@code executed[0]} 换成实际执行的那一份参数（审计用）。
      */
     private ToolResult reobserveOnStale(JsonObject a,BrowserSession s,String action,ToolResult first,int[] candidates,
-                                        JsonObject[] executed)throws Exception{
+                                        JsonObject[] executed,long[] truthCursor)throws Exception{
         if(first==null||first.ok)return null;
         if(!first.noSideEffect||!staleObservationRefused())return null;
         s.assertAutomaticAllowed();
@@ -727,7 +729,7 @@ public class BrowserActionTool implements Tool {
             if(!"reobserve".equals(rebound.getKey()))audited.add(rebound.getKey(),rebound.getValue());
         audited.addProperty("reobserved",true);
         executed[0]=audited;
-        ToolResult out=pageAction(s,next,action,new String[]{"",""});
+        ToolResult out=pageAction(s,next,action,new String[]{"",""},truthCursor);
         if(out.ok)out=markReobserved(out,target);
         return out;
     }
@@ -762,10 +764,16 @@ public class BrowserActionTool implements Tool {
         boolean[] seen = STALE_OBSERVATION.get();
         return seen != null && seen[0];
     }
+    /** 业务回执开着时，在动作发出前一刻记下事件游标（重观察换绑后重新发出的那一次会再记一次，取最后一次）；回执关着时数组是 null，不碰会话。
+     *  游标读不出来不算动作的错：留成 -1，收尾时回执按 cursor_not_captured 报 */
+    private static void markTruthCursor(BrowserSession s, long[] truthCursor) {
+        if (truthCursor == null) return;
+        try { truthCursor[0] = s.truthEventCursor(); } catch (RuntimeException unreadable) { truthCursor[0] = -1L; }
+    }
     /** 审计里记哪个地址（2.4.40 的取法，actionAuditActualTargetUrl 关着时用）：new_tab 是要去的那个，其余是调用结束时当前页面的 */
     private static String auditedUrl(BrowserSession s,JsonObject a){return "new_tab".equals(text(a,"action"))?text(a,"value"):s.currentPageUrl();}
     /** {@code actual}：动作真正落在的页签和那时它的地址，执行中记进去（审计和回执用，见 {@link #onSession}） */
-    private ToolResult run(BrowserSession s,JsonObject a,final String[] actual)throws Exception {
+    private ToolResult run(BrowserSession s,JsonObject a,final String[] actual,final long[] truthCursor)throws Exception {
         String action=text(a,"action").toLowerCase(Locale.ROOT),selector=text(a,"selector"),frame=text(a,"frameSelector");
         // 一次性短批次与持久流程共用同一个逐步执行器；里面每一步仍过原工具与嵌套门禁。
         if("batch".equals(action))return batch(s,a);
@@ -913,7 +921,7 @@ public class BrowserActionTool implements Tool {
         }
         // 其余动作都落在本会话绑定的页签上；别的会话切页签不会把这里带走。
         // 带了 targetId 时先确认那个页签还在，才把绑定改过去；不存在就报错，原来的绑定不动
-        return pageAction(s,args,pageAction,actual);
+        return pageAction(s,args,pageAction,actual,truthCursor);
     }
 
     /**
@@ -925,7 +933,7 @@ public class BrowserActionTool implements Tool {
      * → ⑥ {@link #onPage}（危险点击确认在它里面）。
      * 这里的任何异常都转成结果往外回（不抛）：写前预检拒绝带 noSideEffect，发出去了之后的失败不带。
      */
-    private ToolResult pageAction(final BrowserSession s, final JsonObject a, final String pageAction, final String[] actual) {
+    private ToolResult pageAction(final BrowserSession s, final JsonObject a, final String pageAction, final String[] actual, final long[] truthCursor) {
         if (pageAction.contains("click") || "press_key".equals(pageAction))
             s.noteDownloadAction(pageAction, text(a, "targetId").isEmpty() && handle != null && handle.bound() ? handle.targetId() : text(a, "targetId"));
         return onBoundTab(s,a,new BrowserSession.TabCall<ToolResult>(){
@@ -951,10 +959,10 @@ public class BrowserActionTool implements Tool {
                     }
                 }
                 // 写动作在站点并发锁里做（内网浏览器方案 BR10）：同一个站点上别的会话正在操作就排队，等到上限还没轮到就报错（没有执行）；读动作不排队
-                if(!SiteLockManager.isWrite(pageAction))return onPage(s,a);
+                if(!SiteLockManager.isWrite(pageAction))return onPage(s,a,truthCursor);
                 return s.onSiteLock(new BrowserSession.TabCall<ToolResult>(){
                     @Override public ToolResult run()throws IOException{
-                        try{return onPage(s,a);}
+                        try{return onPage(s,a,truthCursor);}
                         catch(IOException e){throw e;}
                         catch(Exception e){return errorResult(e);}
                     }
@@ -967,7 +975,7 @@ public class BrowserActionTool implements Tool {
         try{return s.withHandle(handle,text(a,"targetId"),call);}
         catch(Exception e){return errorResult(e);}
     }
-    private ToolResult onPage(BrowserSession s,JsonObject a)throws Exception {
+    private ToolResult onPage(BrowserSession s,JsonObject a,final long[] truthCursor)throws Exception {
         String action=text(a,"action").toLowerCase(Locale.ROOT),selector=text(a,"selector"),frame=text(a,"frameSelector");
         BrowserReliability r=s.reliability();
         if("network_idle".equals(action))return ToolResult.success(s.waitForNetworkIdle(siteOrLegacy(a,action,s,15000),800));
@@ -979,7 +987,7 @@ public class BrowserActionTool implements Tool {
             return outcome(s.visualAction(action,a));
         }
         if("download_setup".equals(action)){Path p=downloadPath(s,a);Files.createDirectories(p);return ToolResult.success(s.configureDownloads(p.toString()));}
-        if("upload".equals(action))return upload(s,a);
+        if("upload".equals(action))return upload(s,a,truthCursor);
         if("paginate".equals(action))return paginate(s,a);
         if("form".equals(action))return ToolResult.error("form批量副作用已禁用；请逐字段type/select并核对，提交单独click+回执");
         if("snapshot".equals(action))return ok(r.probe(selector,frame,false));
@@ -1017,9 +1025,10 @@ public class BrowserActionTool implements Tool {
         if(!text(a,"ref").isEmpty()) {
             if(Arrays.asList("click","type","select","hover","scroll_into_view").contains(action)) {
                 if("click".equals(action))guardDangerousClick(s,a,true);   // 内网浏览器方案 BR8：命中危险动作的要用户确认
+                markTruthCursor(s,truthCursor);
                 return outcome(follow(s,a,s.accessibilityAction(action,a)));
             }
-            if(BrowserSession.FORM_ACTIONS.contains(action))return outcome(s.accessibilityAction(action,a));
+            if(BrowserSession.FORM_ACTIONS.contains(action)){markTruthCursor(s,truthCursor);return outcome(s.accessibilityAction(action,a));}
             return ToolResult.errorWithoutSideEffects("ref 仅支持 click/type/select/hover/scroll_into_view/upload，以及 select_option/check/uncheck/clear/press_key");
         }
         if(selector.isEmpty()){
@@ -1030,8 +1039,8 @@ public class BrowserActionTool implements Tool {
         if("wait_gone".equals(action))return ok(r.waitAction(action,timed(a,action,s)));
         // 定位预算（显式 timeoutMs 在 act 内优先；否则站点 timeouts 优先、再快超时默认）直接传给 act 的定位段，回执仍按 10000ms 等
         int locateBudget=defaultTimeout(action,s.currentSite(),cfg());
-        if(BrowserSession.FORM_ACTIONS.contains(action))return outcome(r.act(action,a,locateBudget));
-        if(Arrays.asList("click","type","select").contains(action)){if("click".equals(action))guardDangerousClick(s,a,false);return outcome(follow(s,a,r.act(action,a,locateBudget)));}
+        if(BrowserSession.FORM_ACTIONS.contains(action)){markTruthCursor(s,truthCursor);return outcome(r.act(action,a,locateBudget));}
+        if(Arrays.asList("click","type","select").contains(action)){if("click".equals(action))guardDangerousClick(s,a,false);markTruthCursor(s,truthCursor);return outcome(follow(s,a,r.act(action,a,locateBudget)));}
         if("text".equals(action))return ok(r.waitFor(selector,frame,false,waitTimeout(a,action,s)));
         if("table".equals(action)||"table_export".equals(action)){
             r.waitFor(selector,frame,false,waitTimeout(a,action,s));
@@ -1530,7 +1539,7 @@ public class BrowserActionTool implements Tool {
         return csv.toString();
     }
     /** 上传：selector（可配 frameSelector 指明控件在同源 frame 里）或 ax_snapshot 给的 ref（跨进程 iframe 也行）。 */
-    private ToolResult upload(BrowserSession s,JsonObject a)throws Exception {
+    private ToolResult upload(BrowserSession s,JsonObject a,long[] truthCursor)throws Exception {
         String selector=text(a,"selector"),ref=text(a,"ref");
         if(selector.isEmpty()&&ref.isEmpty())return ToolResult.error("upload需要selector或ref");
         if(text(a,"path").isEmpty())return ToolResult.error("upload需要path");
@@ -1543,10 +1552,12 @@ public class BrowserActionTool implements Tool {
         if(!ref.isEmpty()){
             // 版本/登录/页面版本校验与不确定闩锁都在 accessibilityAction 里
             JsonObject args=a.deepCopy();JsonArray list=new JsonArray();for(String file:files)list.add(file);args.add("files",list);
+            markTruthCursor(s,truthCursor);
             s.accessibilityAction("upload",args);
             selected="已选择 "+files.size()+" 个文件（尚未验证上传成功，必须核对服务端页面回执）";
         }else{
             s.reliability().beginUncertain("upload");
+            markTruthCursor(s,truthCursor);
             try{selected=s.uploadUnchecked(selector,frame,files);}
             catch(Exception e){s.reliability().failedUncertain("上传结果不确定，人工核对后恢复");throw e;}
         }

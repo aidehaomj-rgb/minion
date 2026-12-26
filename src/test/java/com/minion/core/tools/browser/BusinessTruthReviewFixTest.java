@@ -333,4 +333,184 @@ public class BusinessTruthReviewFixTest {
         assertTrue(asObject(s, a, bt).isSuccess());
     }
     // ===== END P1-1 =====
+
+    // ===== P1-2 游标在动作发出前一刻取、查环形缓冲的缺口、排除 Preflight =====
+
+    /** 站点锁排队时页面自己轮询了一次（旧取点之后、新取点之前）：游标要排在站点锁之后，轮询响应不混进来 */
+    @Test public void cursorTakenAfterSiteLockQueue() {
+        ReviewSession s = new ReviewSession(); s.lockBump = 300L;
+        ToolResult r = tool(s, cfg(true, false)).execute(clickArgs());
+        assertTrue(r.output, r.ok);
+        JsonObject bt = truth(r);
+        assertEquals(300L, s.lastCursorArg);
+        assertEquals(300L, s.cursorReadAt);
+        assertEquals(1, s.cursorReads);
+        assertEquals("businessConfirmed", str(bt, "truthStatus"));
+        assertEquals("req-301", str(bt, "requestId"));
+        assertReady(s);
+    }
+
+    /** 选择器路径的危险点击探测（确认卡在它后面）时来了轮询：游标排在确认之前发生的响应之后 */
+    @Test public void cursorTakenAfterDangerousClickProbe() {
+        ReviewSession s = new ReviewSession(); s.selectorProbeBump = 300L;
+        ToolResult r = tool(s, cfg(true, false)).execute(clickArgs());
+        assertTrue(r.output, r.ok);
+        JsonObject bt = truth(r);
+        assertEquals(300L, s.lastCursorArg);
+        assertEquals(1, s.cursorReads);
+        assertEquals("businessConfirmed", str(bt, "truthStatus"));
+        assertEquals("req-301", str(bt, "requestId"));
+    }
+
+    /** 引用路径的 click：取点在危险点击探测之后、accessibilityAction 之前 */
+    @Test public void cursorTakenAfterDangerProbeOnRefPath() {
+        ReviewSession s = new ReviewSession(); s.refProbeBump = 300L;
+        BrowserConfig c = cfg(true, false); c.closedLoopDiagnostics = false;
+        ToolResult r = tool(s, c).execute(args("{action:'click',ref:'@e5',truthUrlContains:'/api/save'}"));
+        assertTrue(r.output, r.ok);
+        JsonObject bt = truth(r);
+        assertEquals(300L, s.lastCursorArg);
+        assertEquals(1, s.cursorReads);
+        assertEquals("businessConfirmed", str(bt, "truthStatus"));
+        assertEquals("req-301", str(bt, "requestId"));
+        assertEquals(1, s.axActions);
+        assertEquals(0, s.actions);
+    }
+
+    @Test public void cursorCapturedOnRefFormAction() {
+        ReviewSession s = new ReviewSession();
+        BrowserConfig c = cfg(true, false); c.closedLoopDiagnostics = false;
+        ToolResult r = tool(s, c).execute(args("{action:'clear',ref:'@e9',truthUrlContains:'/api/save'}"));
+        assertTrue(r.output, r.ok);
+        JsonObject bt = truth(r);
+        assertEquals(100L, s.lastCursorArg);
+        assertEquals(1, s.cursorReads);
+        assertEquals("businessConfirmed", str(bt, "truthStatus"));
+        assertEquals("req-101", str(bt, "requestId"));
+        assertEquals(1, s.axActions);
+    }
+
+    @Test public void cursorCapturedOnSelectorFormAction() {
+        ReviewSession s = new ReviewSession();
+        BrowserConfig c = cfg(true, false); c.closedLoopDiagnostics = false;
+        ToolResult r = tool(s, c).execute(args("{action:'clear',selector:'#note',truthUrlContains:'/api/save',timeoutMs:200}"));
+        assertTrue(r.output, r.ok);
+        JsonObject bt = truth(r);
+        assertEquals(100L, s.lastCursorArg);
+        assertEquals(1, s.cursorReads);
+        assertEquals("businessConfirmed", str(bt, "truthStatus"));
+        assertEquals(1, s.actions);
+    }
+
+    /** upload（选择器路径）开着业务回执时也取游标：漏了会是 cursor_not_captured */
+    @Test public void cursorCapturedOnUploadViaSelector() throws IOException {
+        ReviewSession s = new ReviewSession();
+        ToolResult r = uploadTool(s, cfg(true, false)).execute(args("{action:'upload',selector:'#file',path:'a.txt',truthUrlContains:'/api/save'}"));
+        assertTrue(r.output, r.ok);
+        JsonObject bt = truth(r);
+        assertEquals(100L, s.lastCursorArg);
+        assertEquals(1, s.cursorReads);
+        assertEquals("businessConfirmed", str(bt, "truthStatus"));
+        assertEquals("req-101", str(bt, "requestId"));
+        assertEquals(1, s.uploads);
+        assertReady(s);
+    }
+
+    /** upload（引用路径） */
+    @Test public void cursorCapturedOnUploadViaRef() throws IOException {
+        ReviewSession s = new ReviewSession();
+        ToolResult r = uploadTool(s, cfg(true, false)).execute(args("{action:'upload',ref:'@e7',path:'a.txt',truthUrlContains:'/api/save'}"));
+        assertTrue(r.output, r.ok);
+        JsonObject bt = truth(r);
+        assertEquals(100L, s.lastCursorArg);
+        assertEquals(1, s.cursorReads);
+        assertEquals("businessConfirmed", str(bt, "truthStatus"));
+        assertEquals(1, s.uploads);
+        assertEquals(0, s.axActions);
+    }
+
+    /** 重观察换绑之后重新发出的那一次：用的是它自己发出前一刻的游标（重观察探测时的轮询不算） */
+    @Test public void reobservedActionUsesCursorTakenBeforeRedispatch() {
+        ReviewSession s = new ReviewSession(); s.epochOverride = 7L; s.pollAtProbe = 1;
+        JsonObject a = clickArgs(); a.addProperty("expectedObservationEpoch", 999); a.addProperty("reobserve", true);
+        ToolResult r = tool(s, cfg(true, false)).execute(a);
+        assertTrue(r.output, r.ok);
+        assertTrue(s.probes >= 1);
+        JsonObject o = JsonParser.parseString(r.output).getAsJsonObject();
+        assertTrue(r.output, o.get("reobserved").getAsBoolean());
+        JsonObject bt = truth(r);
+        assertEquals(101L, s.lastCursorArg);
+        assertEquals(1, s.cursorReads);
+        assertEquals("businessConfirmed", str(bt, "truthStatus"));
+        assertEquals("req-102", str(bt, "requestId"));
+        assertEquals(1, s.actions);
+    }
+
+    /** 游标之后环形缓冲淘汰过事件：留下的不完整，一律 unknown，不读正文 */
+    @Test public void eventBufferGapIsUnknownNeverConfirmed() {
+        ReviewSession s = new ReviewSession(); s.gap = true;
+        ToolResult r = tool(s, cfg(true, false)).execute(clickArgs());
+        assertTrue("缺口只影响回执，不影响已完成的动作: " + r.output, r.ok);
+        JsonObject bt = truth(r);
+        assertEquals("unknown", str(bt, "truthStatus"));
+        assertEquals("event_buffer_overflow", str(bt, "degradeReason"));
+        assertEquals(0, bt.get("httpStatus").getAsInt());
+        assertEquals(0, s.responseBodyCalls);
+        BusinessTruthReceipt o = asObject(s, clickArgs(), bt);
+        assertFalse(o.confirmed);
+        assertFalse(o.isSuccess());
+        assertReady(s);
+    }
+
+    /** 真实实现：500 条上限的环形缓冲，第 501 条进来时最旧的一条被挤掉 */
+    @Test public void truthEventGapFollowsRealRingBuffer() {
+        CdpClient client = new CdpClient(100, 100);
+        BrowserSession s = new BrowserSession(null, client) {
+            @Override public BrowserSite currentSite() { return null; }
+        };
+        assertFalse("空连接上没有缺口", s.truthEventGap(100));
+        for (int i = 1; i <= 501; i++)
+            client.onMessage(null, "{\"method\":\"Network.responseReceived\",\"params\":{\"requestId\":\"r" + i + "\"}}");
+        assertTrue("第 1 条已经被挤掉：从 0 起看有缺口", s.truthEventGap(0));
+        assertFalse("第 2 条还在：从 1 起看没有缺口", s.truthEventGap(1));
+        assertFalse(s.truthEventGap(501));
+    }
+
+    /** 额外一条 type=Preflight 的响应：不是业务候选，只有 1 个候选，正文只读 1 次 */
+    @Test public void preflightResponseIsNotACandidate() {
+        ReviewSession s = new ReviewSession(); s.alsoEmitPreflightOnAction = true;
+        JsonObject a = clickArgs(); a.addProperty("truthSuccessText", "B123");
+        ToolResult r = tool(s, cfg(true, false)).execute(a);
+        JsonObject bt = truth(r);
+        assertEquals("businessConfirmed", str(bt, "truthStatus"));
+        assertEquals("req-102", str(bt, "requestId"));
+        assertEquals(1, s.responseBodyCalls);
+    }
+
+    /** 保险：动作发出去了、游标却没取到（负数）：不拿 0 去读整个缓冲，按 unknown 报 */
+    @Test public void negativeCursorIsUnknownWithoutReadingBuffer() {
+        ReviewSession s = new ReviewSession(); s.invalidCursor = true;
+        ToolResult r = tool(s, cfg(true, false)).execute(clickArgs());
+        assertTrue(r.output, r.ok);
+        JsonObject bt = truth(r);
+        assertEquals("unknown", str(bt, "truthStatus"));
+        assertEquals("cursor_not_captured", str(bt, "degradeReason"));
+        assertEquals(0, bt.get("httpStatus").getAsInt());
+        assertEquals(-1L, s.lastCursorArg);
+        assertEquals(0, s.responseBodyCalls);
+    }
+
+    /** 业务回执关着时不为游标碰会话 */
+    @Test public void truthOffNeverReadsCursor() {
+        ReviewSession s = new ReviewSession();
+        JsonObject a = clickArgs(); a.addProperty("truthSuccessText", "B123");
+        ToolResult r = tool(s, cfg(false, false)).execute(a);
+        assertTrue(r.output, r.ok);
+        assertFalse(JsonParser.parseString(r.output).getAsJsonObject().has("businessTruth"));
+        assertEquals(0, s.cursorReads);
+        assertEquals(-1L, s.lastCursorArg);
+        assertEquals(0, s.responseBodyCalls);
+        assertEquals(1, s.actions);
+    }
+    // ===== END P1-2 =====
 }
