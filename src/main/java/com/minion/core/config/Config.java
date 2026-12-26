@@ -759,4 +759,10 @@ public class Config {
     public String jobProbeDoneValues() { return get("job.probe.doneValues", "success,succeeded,completed,done,finished").trim(); }
     public String jobProbeRunningValues() { return get("job.probe.runningValues", "running,pending,queued,processing").trim(); }
     public String jobProbeNotStartedValues() { return get("job.probe.notStartedValues", "not_started").trim(); }
+
+    // P0-3 功能 B：会话短时审批窗口（默认关闭、名单默认空；开关和名单只来自配置，模型在工具参数里给不了）
+    public boolean permissionWindowEnabled() { return Boolean.parseBoolean(get("permission.window.enabled", "false")); }
+    public String permissionWindowTools() { String v = get("permission.window.tools", ""); return v == null ? "" : v.trim(); }
+    public long permissionWindowTtlMs() { return clampLong(get("permission.window.ttlMs", "300000"), 300000L, 100L, 1800000L); }
+    public int permissionWindowMaxUses() { return clampInt(get("permission.window.maxUses", "20"), 20, 1, 200); }
 }

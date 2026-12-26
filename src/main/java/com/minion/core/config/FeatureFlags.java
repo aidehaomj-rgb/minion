@@ -183,6 +183,12 @@ public final class FeatureFlags {
             {"job.probe.doneValues", "success,succeeded,completed,done,finished", "P0-3A", "新会话", false},
             {"job.probe.runningValues", "running,pending,queued,processing", "P0-3A", "新会话", false},
             {"job.probe.notStartedValues", "not_started", "P0-3A", "新会话", false},
+            // ===== 2026-12-27 P0-3 功能 B：会话短时审批窗口（默认关闭、名单默认空） =====
+            // 每次用户批准默认询问时现读配置，所以是「立即」；名单只能写在配置里，模型在工具参数里给不了
+            {"permission.window.enabled", "false", "P0-3B", "立即", false},
+            {"permission.window.tools", "", "P0-3B", "立即", false},
+            {"permission.window.ttlMs", "300000", "P0-3B", "立即", false},
+            {"permission.window.maxUses", "20", "P0-3B", "立即", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

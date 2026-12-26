@@ -9,11 +9,16 @@ import java.util.List;
  * <p>任何一层要求继续时携带明确步骤号进入下一层；deny 全部先于 ask/allow/bypass，
  * 内容级 deny（第 2 步）对一切工具生效，免疫 bypass、整工具 allow 与用户误确认。
  * 工具自检 PASSTHROUGH 只表示"本工具无额外决定"，不产生 allow（第 10 步才认 ALLOW）。
+ * 会话短时审批窗口（P0-3 功能 B）排在普通放行规则之后、默认询问之前：只接管本来要落到第 13 步的调用，
+ * 所以任何 deny、强制询问、敏感路径、普通放行规则都先于它生效；引擎只查不扣，次数由确认门在真正放行时扣。
  *
  * <p>纯函数：无 IO、无状态，规则集由 {@link RuleStore} 构建后传入；fail-closed——
  * 任何匹配异常按更保守分支处理（不命中 deny/ask 即落到 ask，绝不静默放行）。
  */
 public final class PermissionEngine {
+
+    /** 第 12 步窗口放行的 reason 前缀：确认门靠它把窗口裁决和同在第 12 步的内容级放行规则区分开 */
+    public static final String WINDOW_ALLOW_PREFIX = "会话短时窗口 allow";
 
     /** 裁决结果；step 为命中的 13 步序号（审计与 UI 提示用） */
     public static final class Verdict {
@@ -99,6 +104,9 @@ public final class PermissionEngine {
         // 12. 内容级 allow
         PermissionRule w = rules.contentRule(toolLower, content, ctx, PermissionRule.Behavior.ALLOW);
         if (w != null) return allow(12, "内容级 allow 规则: " + w);
+        // 12b. 会话短时审批窗口：没有窗口键（只评估的路径、空参数的调用）或受限模式下不认
+        if (!restricted && ctx.windowKey != null && !ctx.windowKey.isEmpty() && rules.windowAllows(toolLower, ctx.windowKey))
+            return allow(12, WINDOW_ALLOW_PREFIX + ": " + toolLower);
         // 13. 默认 ask
         return ask(13, "默认询问");
     }

@@ -409,7 +409,8 @@ public class ConfirmGate {
                 && !rules().has(tool.name().toLowerCase(java.util.Locale.ROOT), null, PermissionRule.Behavior.DENY)) {
             return PermissionEngine.Verdict.allow(6, "mcp-server allow 规则");
         }
-        return evaluateTargets(tool.name(), content, targets, tc, isBash(tool) && content != null);
+        // 只评估、不执行：不带给窗口键，窗口放行在这条路径上不会出现，也就不会扣次数
+        return evaluateTargets(tool.name(), content, targets, tc, isBash(tool) && content != null, null);
     }
 
     /**
@@ -419,27 +420,35 @@ public class ConfirmGate {
      * 调用方持有锁（读会话模式与规则库）。
      *
      * <p>shell = 这是 Bash 的一条命令：内容级规则按 {@link #evaluateBash} 的口径判。
+     *
+     * <p>windowKey = 会话短时审批窗口的键（P0-3 功能 B），只有本地确认路径传、只评估的路径传 null。
+     * 返回之后 {@link #verdictReliesOnWindow} 说明这次放行有没有用到窗口：只要有一个目标靠窗口放行就算用到，由调用方扣一次。
      */
     private PermissionEngine.Verdict evaluateTargets(String toolName, String content, java.util.List<Path> targets,
-                                                     PermissionContext.ToolCheck tc, boolean shell) {
+                                                     PermissionContext.ToolCheck tc, boolean shell, String windowKey) {
         if (targets.isEmpty()) targets = java.util.Collections.<Path>singletonList(null);
         boolean sensitive = false;
         for (Path candidate : targets) sensitive |= sensitiveTarget(candidate, toReal(candidate));
         PermissionEngine engine = new PermissionEngine();
         PermissionEngine.Verdict allowed = null, ask = null;
+        boolean windowUsed = false;
         for (Path target : targets) {
             // acceptEdits / workspace-write 只对“全部目标都在同一个根里”的工具调用生效（与原先对首个目标的判定一致）
             Path contextRoot = target == null ? workspaceRoot() : effectiveWorkspaceRoot(target);
             if (contextRoot != null)
                 for (Path candidate : targets)
                     if (candidate != null && !canonicalOrNormalized(candidate).startsWith(contextRoot)) { contextRoot = null; break; }
-            PermissionContext ctx = new PermissionContext(effectiveMode(), tc, false, sensitive, target, toReal(target), contextRoot);
+            PermissionContext ctx = new PermissionContext(effectiveMode(), tc, false, sensitive, target, toReal(target), contextRoot, windowKey);
             PermissionEngine.Verdict v = shell ? evaluateBash(engine, toolName, content, rules(), ctx)
                     : engine.evaluate(toolName, content, rules(), ctx);
-            if (v.denied()) return v;
-            if (v.allowed()) { if (allowed == null) allowed = v; }
+            if (v.denied()) { verdictReliesOnWindow = false; return v; }
+            if (v.allowed()) {
+                if (isWindowAllow(v)) windowUsed = true;
+                if (allowed == null) allowed = v;
+            }
             else if (ask == null) ask = v;
         }
+        verdictReliesOnWindow = windowUsed;
         return ask != null ? ask : allowed;
     }
 
@@ -551,12 +560,20 @@ public class ConfirmGate {
     private static final class PendingAsk {
         final PermissionExplainer.Explanation explanation;
         final String detail, content;
+        /** 产生这次询问的裁决步号：只有第 13 步默认询问才可能开审批窗口 */
+        final int step;
+        /** 这次调用的参数规范形式（参数为空时是 null）：开窗口时用的就是裁决时那一个值 */
+        final String windowKey;
         /** 用户在确认卡上编辑的规则文本（「允许并写规则」）：还在询问锁里就读出来，见 askInTurn */
         String editedRule;
-        PendingAsk(PermissionExplainer.Explanation explanation, String detail, String content) {
+        PendingAsk(PermissionExplainer.Explanation explanation, String detail, String content, int step, String windowKey) {
             this.explanation = explanation; this.detail = detail; this.content = content;
+            this.step = step; this.windowKey = windowKey;
         }
     }
+
+    /** 最近一次 evaluateTargets 的放行是否用到了任何一个目标上的审批窗口（多目标也只记一个「用到了」）；持锁读写 */
+    private boolean verdictReliesOnWindow;
 
     /** 等用户回答期间串行化询问：同一时刻只有一个询问在等回答；不与裁决阶段共用 ConfirmGate 自己的监视器。
      *  全项目一把（会话视图用的是项目门的）：不同对话的确认卡照样排队，不会叠在一起 */
@@ -609,10 +626,22 @@ public class ConfirmGate {
             DiagnosticLog.info("permission", "ALLOW v2 mcp-server " + tool.name());
             return Boolean.TRUE;
         }
-        PermissionEngine.Verdict v = evaluateTargets(tool.name(), content, targets, tc, isBash(tool) && content != null);
+        boolean shell = isBash(tool) && content != null;
+        // P0-3 功能 B：审批窗口的键是整份参数的规范形式，空参数（各种人工确认卡）为 null，不开窗也不被窗口放行。
+        // 只在这条本地确认路径上传给引擎；evaluatePolicy 那条只评估的路径传 null。开关关着时连键都不算：
+        // 每次高危调用不必白做一遍参数规范化，运行中把开关关掉之后已开的窗口也立刻不再生效（关着就是每次都问）
+        String windowKey = config.permissionWindowEnabled() ? RuleStore.windowKey(args) : null;
+        PermissionEngine.Verdict v = evaluateTargets(tool.name(), content, targets, tc, shell, windowKey);
         if (v.allowed()) {
-            DiagnosticLog.info("permission", "ALLOW v2 step" + v.step + " " + tool.name() + " " + v.reason);
-            return Boolean.TRUE;
+            // 唯一的真实放行点：放行用到了窗口，就在这里扣一次名额（多目标也只扣一次）
+            if (verdictReliesOnWindow && !rules().consumeWindow(tool.name().toLowerCase(java.util.Locale.ROOT), windowKey)) {
+                // 要用窗口却扣不到名额（刚过期、被清掉、并发下刚用完）：不放行也不拒绝，按没有窗口重新裁决，走原来的默认询问
+                DiagnosticLog.info("permission", "ASK v2 window-unavailable " + tool.name());
+                v = evaluateTargets(tool.name(), content, targets, tc, shell, null);
+            } else {
+                DiagnosticLog.info("permission", "ALLOW v2 step" + v.step + " " + tool.name() + " " + v.reason);
+                return Boolean.TRUE;
+            }
         }
         if (v.denied()) {
             DiagnosticLog.info("permission", "DENY v2 step" + v.step + " " + tool.name() + " " + v.reason);
@@ -630,7 +659,11 @@ public class ConfirmGate {
         // §10.3 结构化解释（来源/风险/diff/可编辑规则建议）；默认实现回落纯文本询问
         PermissionExplainer.Explanation ex =
                 PermissionExplainer.explain(v, tool, args, content);
-        return new PendingAsk(ex, detail, content);
+        return new PendingAsk(ex, detail, content, v.step, windowKey);
+    }
+
+    private static boolean isWindowAllow(PermissionEngine.Verdict v) {
+        return v.step == 12 && v.reason != null && v.reason.startsWith(PermissionEngine.WINDOW_ALLOW_PREFIX);
     }
 
     /** 用户回答之后（持锁调用）：按回答放行 / 拒绝 / 记规则 */
@@ -638,6 +671,7 @@ public class ConfirmGate {
         String detail = pending.detail;
         if (d == ConfirmUi.Decision.APPROVE) {
             DiagnosticLog.info("permission", "ALLOW once(v2) " + detail);
+            openApprovalWindow(tool, pending);
             return true;
         }
         if (d == ConfirmUi.Decision.REJECT) {
@@ -655,6 +689,31 @@ public class ConfirmGate {
         }
         return false;
     }
+
+    /**
+     * P0-3 功能 B：用户在确认卡上点了「允许一次」之后，给本会话开一条短时审批窗口。开关、名单、时限、次数只来自
+     * 宿主的 Config，工具参数里写什么都不算。五条全满足才开，缺一条就什么都不做、行为与没有这个功能时一样：
+     * 开关打开；名单里有这个工具；这次询问是第 13 步默认询问；不是 Bash；参数非空（各种人工确认卡都是空参数）。
+     */
+    private void openApprovalWindow(Tool tool, PendingAsk pending) {
+        if (!config.permissionWindowEnabled()) return;
+        if (!approvalWindowLists(tool.name())) return;
+        if (pending.step != 13) return;
+        if (isBash(tool)) return;
+        if (pending.windowKey == null) return;
+        rules().addSessionApprovalWindow(tool.name(), pending.windowKey,
+                config.permissionWindowTtlMs(), config.permissionWindowMaxUses());
+    }
+
+    /** 名单按逗号拆开、每项 trim、不分大小写；名单为空时谁都不在其中 */
+    private boolean approvalWindowLists(String toolName) {
+        for (String item : config.permissionWindowTools().split(","))
+            if (item.trim().equalsIgnoreCase(toolName)) return true;
+        return false;
+    }
+
+    /** P0-3 功能 B：清掉本会话视图的审批窗口（会话结束时调）；在项目门上调就是清项目门自己那一份 */
+    public void clearSessionApprovalWindows() { rules().clearSessionApprovalWindows(); }
 
     /**
      * 用户选择「允许并写规则」（§10.3）：会话规则立即生效 + 按作用域落盘 settings.json

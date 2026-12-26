@@ -33,9 +33,19 @@ public final class PermissionContext {
     public final Path targetPath, realTargetPath;
     /** 工作区根；acceptEdits 仅在目标位于其内时自动放行 */
     public final Path workspaceRoot;
+    /**
+     * 会话短时审批窗口的键（P0-3 功能 B）：整份参数的规范 JSON；可空。只有本地确认路径（ConfirmGate.check）设置，
+     * evaluatePolicy 这类只评估、不执行的路径保持 null——窗口放行只在真正要执行的那一次裁决里出现。
+     */
+    public final String windowKey;
 
     public PermissionContext(Mode mode, ToolCheck toolCheck, boolean requiresUserInteraction,
             boolean safetyCheckHit, Path targetPath, Path realTargetPath, Path workspaceRoot) {
+        this(mode, toolCheck, requiresUserInteraction, safetyCheckHit, targetPath, realTargetPath, workspaceRoot, null);
+    }
+
+    public PermissionContext(Mode mode, ToolCheck toolCheck, boolean requiresUserInteraction,
+            boolean safetyCheckHit, Path targetPath, Path realTargetPath, Path workspaceRoot, String windowKey) {
         this.mode = mode;
         this.toolCheck = toolCheck;
         this.requiresUserInteraction = requiresUserInteraction;
@@ -43,6 +53,7 @@ public final class PermissionContext {
         this.targetPath = targetPath;
         this.realTargetPath = realTargetPath;
         this.workspaceRoot = workspaceRoot;
+        this.windowKey = windowKey;
     }
 
     /** 最小上下文：指定模式，其余全保守（无自检/无敏感命中/无路径） */
