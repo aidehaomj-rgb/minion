@@ -593,7 +593,7 @@ public class BrowserActionTool implements Tool {
     private ToolResult closedLoopAfterRun(final BrowserSession session, final JsonObject args, final String earlyAction,
                                           ToolResult base, String actionTabId, final JsonObject[] executed) {
         final BrowserConfig cl=closedLoopConfig();
-        if(!cl.closedLoopDiagnostics)return base;
+        if(!cl.closedLoopDiagnostics && !cl.truthReceiptEnabled)return base;
         final Long capturedTruthCursor = truthCursor.get();
         final long truthCursorValue = capturedTruthCursor == null ? session.truthEventCursor() : capturedTruthCursor.longValue();
         final String boundId=actionTabId==null?"":actionTabId;
@@ -638,6 +638,8 @@ public class BrowserActionTool implements Tool {
         }catch(Exception failedOnTab){
             if(started[0])return holder[0];
             return BrowserClosedLoopSupport.finish(session,earlyAction,args,base,false,true,actionEventListener,"",taskRevision,false,-1,boundId);
+        } finally {
+            truthCursor.remove();
         }
     }
 

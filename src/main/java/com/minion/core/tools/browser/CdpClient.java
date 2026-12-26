@@ -37,17 +37,6 @@ public class CdpClient extends WebSocketListener {
     private final Map<String,java.util.LinkedHashSet<String>> inflightRequests=new ConcurrentHashMap<String,java.util.LinkedHashSet<String>>();
     private static final int MAX_INFLIGHT_PER_SESSION=4096;
     public long networkActivitySequence(){return networkActivitySeq.get();}
-    /** Bounded copy of current CDP events, isolated to the attached session. */
-    public List<JsonObject> boundedEvents(String sessionId, int limit) {
-        List<JsonObject> out = new ArrayList<JsonObject>();
-        int start = Math.max(0, events.size() - Math.max(1, limit));
-        for (int i = start; i < events.size(); i++) {
-            JsonObject e = events.get(i);
-            String sid = value(e, "sessionId");
-            if (sessionId == null || sessionId.equals(sid) || (sessionId.isEmpty() && sid.isEmpty())) out.add(e.deepCopy());
-        }
-        return out;
-    }
     public int inflightCount(String sessionId){
         String sid=sessionId==null?String.valueOf(defaultSessionId):sessionId;
         java.util.LinkedHashSet<String> requests=inflightRequests.get(sid);
