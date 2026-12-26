@@ -623,7 +623,7 @@ public class BrowserActionTool implements Tool {
                         "",taskRevision,reobserved[0],candidateCount[0],boundId);
                 if (cl.truthReceiptEnabled && !finished.noSideEffect && (BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction) || "fill".equals(earlyAction) || "upload".equals(earlyAction))) {
                     BusinessTruthReceipt receipt = BusinessTruthReceiptVerifier.verify(session, args,
-                            session.truthEventsSince(truthCursorValue), cl.truthReceiptMaxBodyChars);
+                            session.truthEventsSince(truthCursorValue), cl.truthReceiptMaxBodyChars, truthCursorValue);
                     try {
                         JsonObject node = finished.output != null && finished.output.trim().startsWith("{") ? new com.google.gson.JsonParser().parse(finished.output).getAsJsonObject() : new JsonObject();
                         node.add("businessTruth", receipt.toJson());
