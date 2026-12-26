@@ -247,10 +247,11 @@ public class BrowserMirrorReuseTest {
 
         where.target = "T2";
         mirror.poke();
-        eventually("退回断开重连，画面照样换到 T2", () -> made.size() == 2 && made.get(1).commands.contains("S-T2|Page.startScreencast"));
+        eventually("退回断开重连，画面照样换到 T2 且状态回调到位", () -> made.size() == 2
+                && made.get(1).commands.contains("S-T2|Page.startScreencast")
+                && !recorder.targets.isEmpty() && "T2".equals(recorder.targets.get(recorder.targets.size() - 1))
+                && "已连接".equals(recorder.lastStatus()));
         assertEquals("旧连接断开", 1, first.disconnects.get());
-        assertEquals("T2", recorder.targets.get(recorder.targets.size() - 1));
-        assertEquals("不会一直报连接失败", "已连接", recorder.lastStatus());
         int frames = recorder.frames.get();
         made.get(1).push("S-T2", 1);
         eventually("新连接上的帧照常交出去", () -> recorder.frames.get() == frames + 1);
