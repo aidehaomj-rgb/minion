@@ -1,18 +1,22 @@
 package com.minion.core.tools;
 
 import com.google.gson.*;
+import com.minion.core.agent.ExternalJobProbe;
 import com.minion.core.agent.RuntimeJobRecovery;
 
 /** Host registers on MAIN agent only. No write/retry/cancel/acknowledge action is exposed. */
 public final class RuntimeJobsTool implements Tool {
     public interface Factory { RuntimeJobRecovery create() throws Exception; }
     private final Factory factory;
+    /** Read-only provider check for reconcile; null (the default) leaves every output byte-identical. */
+    private volatile ExternalJobProbe externalJobProbe;
     /** Compatibility constructor. This tool never closes the host-owned registry. */
     public RuntimeJobsTool(RuntimeJobRecovery recovery){
         java.util.Objects.requireNonNull(recovery,"recovery");this.factory=()->recovery;
     }
     /** Construction, schema and discovery do not invoke factory or access the ledger. */
     public RuntimeJobsTool(Factory factory){this.factory=java.util.Objects.requireNonNull(factory,"factory");}
+    public RuntimeJobsTool withExternalJobProbe(ExternalJobProbe probe){this.externalJobProbe=probe;return this;}
     public static void registerForMainAgent(ToolRegistry registry,RuntimeJobRecovery recovery){
         registry.register(new RuntimeJobsTool(recovery));
     }
@@ -56,12 +60,24 @@ public final class RuntimeJobsTool implements Tool {
                 RuntimeJobRecovery.Report report="inspect".equals(action)?recovery.inspect(id):recovery.reconcile(id,previous,external);
                 com.minion.core.agent.RuntimeJobRegistry.JobRecord job=report.job;report.job=null;
                 out=new Gson().toJsonTree(report).getAsJsonObject();out.add("job",summary(job));
+            if("reconcile".equals(action)&&externalJobProbe!=null)out.add("providerCheck",providerCheck(externalJobProbe,job));
             }
             return ToolResult.success(out.toString());
         }catch(Exception e){
             // Host lazy initialization may itself persist restart fences; do not claim no side effects.
             return ToolResult.error("RuntimeJobs unavailable: "+e.getMessage());
         }
+    }
+    /** Advisory only: whatever the probe does, the local evidence in the same output stays intact. */
+    private static JsonObject providerCheck(ExternalJobProbe probe,com.minion.core.agent.RuntimeJobRegistry.JobRecord job){
+        ExternalJobProbe.Result result=null;
+        try{result=probe.probe(job.externalInstanceId,job.kind);}
+        catch(RuntimeException probeFailure){ }
+        if(result==null)result=ExternalJobProbe.Result.unverifiable("probe_error",System.currentTimeMillis());
+        JsonObject check=new JsonObject();
+        check.addProperty("state",result.state);check.addProperty("providerState",result.providerState);
+        check.addProperty("reason",result.reason);check.addProperty("observedAt",result.observedAt);
+        return check;
     }
     private static JsonObject summary(com.minion.core.agent.RuntimeJobRegistry.JobRecord r){
         com.minion.core.agent.RuntimeJobRegistry.JobRecord v=new com.minion.core.agent.RuntimeJobRegistry.JobRecord();

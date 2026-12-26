@@ -722,7 +722,7 @@ public class AgentLoop {
         // 路线图 T16：计划回合里唯一允许写的文件就是它；不设置的话只读守卫会把“写计划”也拦掉
         executionGuard.setPlanFile(com.minion.core.tools.PlanModeTools.planFile(workspace.workDir(), session.id));
         registry.register(new com.minion.core.tools.dev.CodeIndexTool(workspace,()->interrupted));
-        registry.register(new com.minion.core.tools.RuntimeJobsTool(()->{
+        com.minion.core.tools.RuntimeJobsTool runtimeJobsTool=new com.minion.core.tools.RuntimeJobsTool(()->{
             java.nio.file.Path root=java.nio.file.Paths.get(workspace.workDir()).toAbsolutePath().normalize();
             java.nio.file.Path expected=root.resolve(".minion/runtime-jobs/"+session.id+".json");
             RuntimeJobRegistry existing=runtimeJobs;
@@ -734,7 +734,11 @@ public class AgentLoop {
             RuntimeJobRegistry jobs=runtimeJobs();
             if(!expected.equals(jobs.ledgerPath().toAbsolutePath().normalize()))throw new java.io.IOException("作业账本归属已改变，未核查文件");
             return new RuntimeJobRecovery(jobs,allowed,root);
-        }));
+        });
+        // P0-3 功能 A：对账时向外部任务提供方做一次只读核验；配置不满足时 fromConfig 返回 null，工具保持原样
+        ExternalJobProbe providerProbe=HttpExternalJobProbe.fromConfig(this.confirmGate!=null?this.confirmGate.config():null);
+        if(providerProbe!=null)runtimeJobsTool.withExternalJobProbe(providerProbe);
+        registry.register(runtimeJobsTool);
         registry.register(new com.minion.core.tools.DiscoverToolsTool(registry,schemaRouter,this));
         // 模型热切换回归修复：lambda 写在构造器内，简单名 llm 会按作用域规则捕获「构造器形参」
         // （创建会话时的旧客户端引用），导致 setLlm 切模型后主 agent 用新模型、子 agent 仍用旧模型
