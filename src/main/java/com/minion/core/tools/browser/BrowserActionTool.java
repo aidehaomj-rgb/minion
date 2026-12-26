@@ -547,6 +547,10 @@ public class BrowserActionTool implements Tool {
             out=closedLoopAfterRun(session,args,earlyAction,out,actionTabId,executed,truthCursor);
         boolean actualTarget=cfg().auditActualTargetUrlEnabled();
         if(actualTarget&&!"new_tab".equals(earlyAction))out=withTarget(out,actual[0]);
+        if (out != null && out.noSideEffect && out.output != null && !out.output.trim().startsWith("{")) {
+            JsonObject safe = new JsonObject(); safe.addProperty("status", "not_executed"); safe.addProperty("message", out.output);
+            out = ToolResult.errorWithoutSideEffects(safe.toString());
+        }
         // 审计（内网浏览器方案 BR8）：一次调用一行摘要；被站点策略 / 危险动作挡下的也记（ok=false）。记的是实际执行的那一份参数
         BrowserAudit.note(manager,confirmGate,actualTarget?auditUrl(args,actual,session):auditedUrl(session,args),name(),executed[0],out.ok);
         return out;
