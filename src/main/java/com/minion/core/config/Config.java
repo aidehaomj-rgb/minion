@@ -750,4 +750,13 @@ public class Config {
     public boolean stopgateCapabilityRoutingEnabled() { return Boolean.parseBoolean(get("stopgate.capability.routing.enabled", "true")); }
     public String stopgateCapabilityIsolatedReview() { return get("stopgate.capability.isolatedReview", "auto"); }
     public String stopgateCapabilitySfmIsolatedUrl() { return get("stopgate.capability.sfmIsolatedUrl", ""); }
+
+    // P0-3 功能 A：对账时向外部任务提供方做一次只读核验（默认关闭；地址模板只来自配置，模型给不了）
+    public boolean jobProbeEnabled() { return Boolean.parseBoolean(get("job.probe.enabled", "false")); }
+    public String jobProbeUrlTemplate() { String v = get("job.probe.urlTemplate", ""); return v == null ? "" : v.trim(); }
+    public int jobProbeTimeoutMs() { return (int) clampLong(get("job.probe.timeoutMs", "5000"), 5000L, 500L, 10000L); }
+    public String jobProbeStatusField() { String v = get("job.probe.statusField", "status"); return v == null ? "" : v.trim(); }
+    public String jobProbeDoneValues() { return get("job.probe.doneValues", "success,succeeded,completed,done,finished").trim(); }
+    public String jobProbeRunningValues() { return get("job.probe.runningValues", "running,pending,queued,processing").trim(); }
+    public String jobProbeNotStartedValues() { return get("job.probe.notStartedValues", "not_started").trim(); }
 }

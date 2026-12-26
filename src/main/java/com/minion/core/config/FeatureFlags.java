@@ -174,6 +174,15 @@ public final class FeatureFlags {
             {"agent.childNotice.mode", "batch_boundary", "P1-C", "下一轮", false},
             // ===== 2.4.38 运行中引导直接送达：每次用到时现读配置，所以是「立即」 =====
             {"steer.immediateDelivery", "true", "2.4.38", "立即", false},
+            // ===== 2026-12-27 P0-3 功能 A：对账时向外部任务提供方做一次只读核验（默认关闭） =====
+            // 建会话装配 RuntimeJobs 工具时读一次，所以是「新会话」；地址模板只能写在配置里，模型给不了
+            {"job.probe.enabled", "false", "P0-3A", "新会话", false},
+            {"job.probe.urlTemplate", "", "P0-3A", "新会话", false},
+            {"job.probe.timeoutMs", "5000", "P0-3A", "新会话", false},
+            {"job.probe.statusField", "status", "P0-3A", "新会话", false},
+            {"job.probe.doneValues", "success,succeeded,completed,done,finished", "P0-3A", "新会话", false},
+            {"job.probe.runningValues", "running,pending,queued,processing", "P0-3A", "新会话", false},
+            {"job.probe.notStartedValues", "not_started", "P0-3A", "新会话", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));
