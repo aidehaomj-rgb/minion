@@ -4,6 +4,7 @@ import com.minion.core.config.Config;
 
 import java.nio.file.Path;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -56,5 +57,5 @@ public final class BrowserFlowStore extends BrowserJsonStore<BrowserFlow> {
 
     @Override protected BrowserFlow parse(String text) { return PRETTY.fromJson(text, BrowserFlow.class); }
 
-    @Override protected void touch(BrowserFlow clean) { clean.updatedAt = LocalDateTime.now().withNano(0).toString(); }
+    @Override protected void touch(BrowserFlow clean) { clean.updatedAt = LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")); }
 }
