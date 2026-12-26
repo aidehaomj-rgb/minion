@@ -207,6 +207,7 @@ public class BrowserConfig {
         c.batchMaxRows = batchMaxRows;
         c.batchRowTimeoutMs = batchRowTimeoutMs;
         c.batchRetries = batchRetries;
+        c.agentCursorEnabled = agentCursorEnabled;
         c.postActionReadback = postActionReadback;
         c.closedLoopDiagnostics = closedLoopDiagnostics;
         c.mirrorFollowModel = mirrorFollowModel;
@@ -267,6 +268,7 @@ public class BrowserConfig {
         this.batchMaxRows = other.batchMaxRows;
         this.batchRowTimeoutMs = other.batchRowTimeoutMs;
         this.batchRetries = other.batchRetries;
+        this.agentCursorEnabled = other.agentCursorEnabled;
         this.postActionReadback = other.postActionReadback;
         this.closedLoopDiagnostics = other.closedLoopDiagnostics;
         this.mirrorFollowModel = other.mirrorFollowModel;
