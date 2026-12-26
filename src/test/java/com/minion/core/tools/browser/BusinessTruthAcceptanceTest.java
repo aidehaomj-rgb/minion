@@ -245,6 +245,7 @@ public class BusinessTruthAcceptanceTest {
         ToolResult r1 = t.execute(clickArgs());
         String aid1 = truth(r1).get("actionId").getAsString();
         s.nextStatus = 500; s.nextBody = "server failed";
+        s.clicked = false;
         ToolResult r2 = t.execute(clickArgs());
         JsonObject bt2 = truth(r2);
         assertEquals("businessUnconfirmed", bt2.get("truthStatus").getAsString());
