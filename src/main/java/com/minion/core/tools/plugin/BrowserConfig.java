@@ -113,6 +113,16 @@ public class BrowserConfig {
      * （少一次握手，画面切得快）。软切换中途失败会自动退回断开重连。false 恢复 2.4.40 的旧行为：每次换页签都断开重连。
      */
     public boolean mirrorReuseConnection = true;
+    /**
+     * 右侧「浏览器」面板实时画面的单帧字节预算（P0-4，2026-12-27）：默认关，每帧照常交给面板，和 2.4.41 一样。
+     * true = 超过 {@link #mirrorFrameByteBudget} 的超大帧最多每 {@link #mirrorByteBudgetIntervalMs} 毫秒交给面板一张，间隔里到的只回执、
+     * 不交付（回执照发，Chrome 的推流不会卡住）；没超过预算的帧不受影响。
+     */
+    public boolean mirrorByteBudgetEnabled = false;
+    /** 单帧 JPEG 的字节预算阈值（字节）：配合 {@link #mirrorByteBudgetEnabled}；手改得太小按 65536 生效 */
+    public int mirrorFrameByteBudget = 262144;
+    /** 超大帧慢刷保底的最小间隔（毫秒）：两张超大帧之间至少隔这么久；手改得太小按 200 生效 */
+    public int mirrorByteBudgetIntervalMs = 2000;
 
     // ==================== 浏览器对标优化 B 组（2026-12-25）：工具面的开关 ====================
     /**
@@ -223,6 +233,9 @@ public class BrowserConfig {
         c.takeoverPanelUnifiedResume = takeoverPanelUnifiedResume;
         c.auditUrlRedact = auditUrlRedact;
         c.mirrorReuseConnection = mirrorReuseConnection;
+        c.mirrorByteBudgetEnabled = mirrorByteBudgetEnabled;
+        c.mirrorFrameByteBudget = mirrorFrameByteBudget;
+        c.mirrorByteBudgetIntervalMs = mirrorByteBudgetIntervalMs;
         c.newTabSwitchDefault = newTabSwitchDefault;
         c.tabMonitorNarrowing = tabMonitorNarrowing;
         c.actionAuditActualTargetUrl = actionAuditActualTargetUrl;
@@ -287,6 +300,9 @@ public class BrowserConfig {
         this.takeoverPanelUnifiedResume = other.takeoverPanelUnifiedResume;
         this.auditUrlRedact = other.auditUrlRedact;
         this.mirrorReuseConnection = other.mirrorReuseConnection;
+        this.mirrorByteBudgetEnabled = other.mirrorByteBudgetEnabled;
+        this.mirrorFrameByteBudget = other.mirrorFrameByteBudget;
+        this.mirrorByteBudgetIntervalMs = other.mirrorByteBudgetIntervalMs;
         this.newTabSwitchDefault = other.newTabSwitchDefault;
         this.tabMonitorNarrowing = other.tabMonitorNarrowing;
         this.actionAuditActualTargetUrl = other.actionAuditActualTargetUrl;

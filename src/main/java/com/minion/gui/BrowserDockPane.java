@@ -333,6 +333,11 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
                 m.setChromeVersionSupplier(() -> { BrowserManager manager = managers.get(); return manager == null ? null : manager.mirrorVersion(); });
                 // 换页签时留不留这条调试连接：tools.json 的 browser.mirrorReuseConnection，每次换页签现看
                 m.setReuseConnectionSupplier(() -> { BrowserManager manager = managers.get(); return manager == null || manager.config().mirrorReuseConnection; });
+                // 实时画面的单帧字节预算：tools.json 的 browser.mirrorByteBudgetEnabled / mirrorFrameByteBudget / mirrorByteBudgetIntervalMs，每帧现看；
+                // 浏览器管理器还没有（没配置浏览器）时按关
+                m.setByteBudgetSuppliers(() -> { BrowserManager manager = managers.get(); return manager != null && manager.config().mirrorByteBudgetEnabled; },
+                        () -> { BrowserManager manager = managers.get(); return manager == null ? 0 : manager.config().mirrorFrameByteBudget; },
+                        () -> { BrowserManager manager = managers.get(); return manager == null ? 0L : manager.config().mirrorByteBudgetIntervalMs; });
                 return m; });
     }
 

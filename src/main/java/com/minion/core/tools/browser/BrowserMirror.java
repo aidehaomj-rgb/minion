@@ -6,6 +6,7 @@ import com.minion.core.diagnostics.DiagnosticLog;
 import java.io.IOException;
 import java.util.Base64;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
 import java.util.function.LongSupplier;
@@ -31,6 +32,11 @@ import java.util.function.Supplier;
  * 就不再整条断开重连——在同一条连接上停掉旧页签的推流、把它解附着（{@code Target.detachFromTarget}），再附着新的
  * （{@code Target.attachToTarget}）、开页面域和推流；少一次握手，画面切得快。中途任何一步不成自动退回原来的断开重连，
  * 画面不会卡住。tools.json 的 {@code browser.mirrorReuseConnection=false} 恢复每次换页签都断开重连。</p>
+ *
+ * <p>单帧字节预算（P0-4，2026-12-27，默认关）：开着时超过预算的超大帧最多每隔 {@code browser.mirrorByteBudgetIntervalMs}
+ * 毫秒交给面板一张，间隔里到的只回执、不交付（省面板解码和内存，推流不会卡住）；没超过预算的帧照常。
+ * 面板经 {@link #setByteBudgetSuppliers} 接 tools.json 的 {@code browser.mirrorByteBudgetEnabled} /
+ * {@code mirrorFrameByteBudget} / {@code mirrorByteBudgetIntervalMs}，每帧现看；没接就按关，和没有这个功能时一样。</p>
  */
 public final class BrowserMirror implements AutoCloseable {
 
@@ -89,6 +95,12 @@ public final class BrowserMirror implements AutoCloseable {
     /** 页面看不见时的兜底截图卡住过之后，隔这么久再试一次（也许只是那一下没回来） */
     static final long HIDDEN_RETRY_MS = 15000;
     static final int FRAME_QUALITY = 60, SHOT_QUALITY = 50, MAX_WIDTH = 1100, MAX_HEIGHT = 700, EVERY_NTH = 2;
+    /** 单帧字节预算的出厂阈值（字节）和超大帧慢刷保底的出厂间隔（毫秒）：tools.json 的 browser.mirrorFrameByteBudget / mirrorByteBudgetIntervalMs */
+    static final int DEFAULT_FRAME_BYTE_BUDGET = 262144;
+    static final long DEFAULT_BYTE_BUDGET_INTERVAL_MS = 2000L;
+    /** 预算和间隔的下限：再小就起不到保护作用 */
+    static final int MIN_FRAME_BYTE_BUDGET = 65536;
+    static final long MIN_BYTE_BUDGET_INTERVAL_MS = 200L;
 
     static final String MINIMIZED_TEXT = "浏览器窗口最小化了，收不到画面：Chrome 不给最小化的窗口出画面，点「显示窗口」把它还原";
     static final String HIDDEN_TEXT = "浏览器窗口被挡住了、或者这个页签不在最前面，收不到画面：点「显示窗口」，或者让开挡住它的窗口";
@@ -139,6 +151,18 @@ public final class BrowserMirror implements AutoCloseable {
     private volatile Clients clients = () -> new CdpClient(5000, 10000);
     /** 换页签时这条连接留不留：面板接 tools.json 的 browser.mirrorReuseConnection，每次换页签现看；没接就按留 */
     private volatile BooleanSupplier reuseConnection = () -> true;
+    /** 单帧字节预算开不开（tools.json 的 browser.mirrorByteBudgetEnabled）：每帧现看；没接就按关，和没有这个功能时一样 */
+    private volatile BooleanSupplier byteBudgetEnabled = () -> false;
+    /** 单帧 JPEG 超过多少字节算超大帧、两张超大帧之间最少隔多久（毫秒）：tools.json 的 browser.mirrorFrameByteBudget / mirrorByteBudgetIntervalMs */
+    private volatile IntSupplier byteBudgetBytes = () -> DEFAULT_FRAME_BYTE_BUDGET;
+    private volatile LongSupplier byteBudgetInterval = () -> DEFAULT_BYTE_BUDGET_INTERVAL_MS;
+    /** 上一张超大帧交给监听者的时间，和它是哪个页面会话的（换了页面会话就重新算：新连接的第一张超大帧不用等） */
+    private volatile long lastOversizedAt;
+    private volatile String oversizedSession = "";
+    /** 被预算跳过的帧数（累计） */
+    private final AtomicLong skippedByByteBudget = new AtomicLong();
+    /** 预算量间隔用的时间（测试换成假时钟）；只在开关打开时读 */
+    private volatile LongSupplier byteBudgetClock = System::currentTimeMillis;
     /** Chrome 报过「附着断了」的最近一个页签：同连接换页签时它那一边不用再发解附着（对已经没了的页面会话发会报错） */
     private volatile String lastDetachedTargetId = "";
     private final CdpClient.SessionListener detachNotes = new CdpClient.SessionListener() {
@@ -209,6 +233,25 @@ public final class BrowserMirror implements AutoCloseable {
         if (target != null) adaptiveTargetFps = target;
         if (hold != null) adaptiveHoldMs = hold;
     }
+
+    /**
+     * 单帧字节预算（tools.json 的 browser.mirrorByteBudgetEnabled / mirrorFrameByteBudget / mirrorByteBudgetIntervalMs）：
+     * 开着时超过预算的超大帧最多每隔一段间隔交给监听者一张，其余只回执、不交付；没接就按关。
+     * 每帧现看这几个来源，改了配置不用重建镜像。预算最小按 64KB、间隔最小按 200 毫秒生效。
+     */
+    public void setByteBudgetSuppliers(BooleanSupplier enabled, IntSupplier budgetBytes, LongSupplier intervalMs) {
+        if (enabled != null) byteBudgetEnabled = enabled;
+        if (budgetBytes != null) byteBudgetBytes = budgetBytes;
+        if (intervalMs != null) byteBudgetInterval = intervalMs;
+    }
+    /** 被单帧字节预算跳过的帧数（累计）：测试和诊断读 */
+    public long framesSkippedByByteBudget() { return skippedByByteBudget.get(); }
+    /** 预算量间隔用的时间（测试换成假时钟） */
+    void setByteBudgetClock(LongSupplier clock) { if (clock != null) byteBudgetClock = clock; }
+    /** 生效的单帧预算（字节）：不低于 64KB */
+    int effectiveByteBudget() { return Math.max(MIN_FRAME_BYTE_BUDGET, byteBudgetBytes.getAsInt()); }
+    /** 生效的超大帧间隔（毫秒）：不低于 200 */
+    long effectiveByteBudgetIntervalMs() { return Math.max(MIN_BYTE_BUDGET_INTERVAL_MS, byteBudgetInterval.getAsLong()); }
 
     public void setChromeVersionSupplier(Supplier<String> supplier) {
         if (supplier != null) chromeVersionSupplier = supplier;
@@ -717,6 +760,16 @@ public final class BrowserMirror implements AutoCloseable {
         double timestamp = decimal(meta, "timestamp");
         if (pushed && timestamp > 0 && timestamp <= lastFrameTimestamp) return;
         if (timestamp > 0) lastFrameTimestamp = timestamp;
+        // 单帧字节预算（开关关着时到这里只是看一眼开关，下面的路和原来一样）：保底间隔里到的超大帧只回执过、不交给面板
+        if (byteBudgetEnabled.getAsBoolean() && jpeg.length > effectiveByteBudget()) {
+            long now = byteBudgetClock.getAsLong();
+            if (sid != null && sid.equals(oversizedSession) && lastOversizedAt != 0 && now - lastOversizedAt < effectiveByteBudgetIntervalMs()) {
+                skippedByByteBudget.incrementAndGet();
+                return;
+            }
+            lastOversizedAt = now;
+            oversizedSession = sid == null ? "" : sid;
+        }
         // 元数据（ScreencastFrameMetadata）：offsetX / offsetY 是这一帧在页面上的位置，deviceWidth / deviceHeight 是视口大小；兜底截图没有这些
         lastDeliveredAt = System.currentTimeMillis();
         diagnostics.recordDelivered(lastDeliveredAt);
