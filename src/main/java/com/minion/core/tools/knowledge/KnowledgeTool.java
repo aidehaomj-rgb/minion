@@ -36,7 +36,7 @@ public class KnowledgeTool implements Tool {
     public KnowledgeTool(Workspace workspace) { this(workspace, null); }
     public KnowledgeTool(Workspace workspace, Config config) { this.workspace=workspace; this.config=config; }
     @Override public String name(){return "Knowledge";}
-    @Override public String description(){return "查询知识库用search（默认BM25索引检索，异常自动回退全量扫描）。import/sync可批量导入工作区文件/目录（含OFD、PDF及可读GD；原生GD需本地转换配置或提供导出副本）。connect连接外部Markdown供所有项目只读共用，disconnect取消；search/list同时查询项目和共享目录；read使用shared/相对路径读取共享条目；增删只修改项目知识库";}
+    @Override public String description(){return "search默认BM25索引检索，异常回退扫描，传withCitation=true返回带citationId/hash/scopeId的JSON引用；import/sync导入工作区文件/目录（含OFD/PDF/可读GD）；connect/disconnect外部Markdown供所有项目只读共用；read用shared/相对路径读共享条目，传citationId核验来源未变与归属，过期报staleCitation；增删只修改项目知识库";}
     @Override public JsonObject schema(){return SchemaGenerator.objectSchema("本地知识库工具",
             new String[]{"action","title","content","source","query","name","limit","path","recursive"},new String[]{"action"});}
     @Override public boolean isHighRisk(JsonObject args){String action=text(args,"action");return "delete".equalsIgnoreCase(action)||"connect".equalsIgnoreCase(action);}

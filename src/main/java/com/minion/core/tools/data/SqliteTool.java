@@ -21,7 +21,7 @@ public class SqliteTool implements Tool {
     private final Workspace workspace; private final PythonRuntime python;
     public SqliteTool(Workspace workspace, PythonRuntime python) { this.workspace=workspace; this.python=python; }
     @Override public String name() { return "SQLite"; }
-    @Override public String description() { return "操作工作区 SQLite 数据库：schema 查看结构，query 单条只读 SQL 查询，execute 执行建表/增删改（需确认）；PRAGMA 请勿用于 query"; }
+    @Override public String description() { return "工作区SQLite：schema 查看结构，query 单条只读 SQL，传withReceipt=true另返回returnedRows/truncated/schemaHash/sqlHash等真值回执；execute 执行建表/增删改（需确认）；PRAGMA 请勿用于 query"; }
     @Override public JsonObject schema() {
         return SchemaGenerator.objectSchema("SQLite 数据库工具",
                 new String[]{"action","database","sql","limit"}, new String[]{"action","database"});
