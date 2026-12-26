@@ -513,4 +513,76 @@ public class BusinessTruthReviewFixTest {
         assertEquals(1, s.actions);
     }
     // ===== END P1-2 =====
+
+    // ===== P2-3 两遍式判定：候选数不是 1 时不读正文；serverState 按优先级 =====
+
+    @Test public void ambiguousCandidatesNeverReadBody() {
+        ReviewSession s = new ReviewSession(); s.extraResponseOnAction = true;
+        JsonObject a = clickArgs(); a.addProperty("truthSuccessText", "B123");
+        ToolResult r = tool(s, cfg(true, false)).execute(a);
+        JsonObject bt = truth(r);
+        assertEquals("unknown", str(bt, "truthStatus"));
+        assertEquals("ambiguous_response", str(bt, "degradeReason"));
+        assertEquals("", str(bt, "serverState"));
+        assertEquals(0, s.responseBodyCalls);
+    }
+
+    @Test public void noCandidateNeverReadsBody() {
+        ReviewSession s = new ReviewSession();
+        JsonObject a = clickArgs(); a.addProperty("truthUrlContains", "/nonexistent-api"); a.addProperty("truthSuccessText", "B123");
+        ToolResult r = tool(s, cfg(true, false)).execute(a);
+        JsonObject bt = truth(r);
+        assertEquals("unknown", str(bt, "truthStatus"));
+        assertEquals("no_matching_response", str(bt, "degradeReason"));
+        assertEquals("", str(bt, "serverState"));
+        assertEquals(0, s.responseBodyCalls);
+    }
+
+    @Test public void singleCandidateReadsBodyOnce() {
+        ReviewSession s = new ReviewSession();
+        JsonObject a = clickArgs(); a.addProperty("truthSuccessText", "B123"); a.addProperty("truthFailText", "FAIL");
+        ToolResult r = tool(s, cfg(true, false)).execute(a);
+        JsonObject bt = truth(r);
+        assertEquals("businessConfirmed", str(bt, "truthStatus"));
+        assertEquals("ok", str(bt, "serverState"));
+        assertEquals(1, s.responseBodyCalls);
+    }
+
+    @Test public void serverStateIsOkWhenConfirmed() {
+        ReviewSession s = new ReviewSession(); s.nextStatus = 204;
+        JsonObject bt = truth(tool(s, cfg(true, false)).execute(clickArgs()));
+        assertEquals("businessConfirmed", str(bt, "truthStatus"));
+        assertEquals("ok", str(bt, "serverState"));
+    }
+
+    @Test public void serverStateIsHttpErrorOn500() {
+        ReviewSession s = new ReviewSession(); s.nextStatus = 500;
+        JsonObject bt = truth(tool(s, cfg(true, false)).execute(clickArgs()));
+        assertEquals("http_error", str(bt, "serverState"));
+    }
+
+    @Test public void serverStateIsBizRejectedWhenFailTextHits() {
+        ReviewSession s = new ReviewSession(); s.nextBody = "{\"ok\":false,\"msg\":\"BIZ_FAIL\"}";
+        JsonObject a = clickArgs(); a.addProperty("truthFailText", "BIZ_FAIL");
+        JsonObject bt = truth(tool(s, cfg(true, false)).execute(a));
+        assertEquals("biz_rejected", str(bt, "serverState"));
+    }
+
+    /** HTTP 200 但成功标记没命中：没有确认成功，不能写成 ok */
+    @Test public void serverStateIsUnverifiedWhenSuccessMarkerMissing() {
+        ReviewSession s = new ReviewSession();
+        JsonObject a = clickArgs(); a.addProperty("truthSuccessText", "NOT_IN_BODY");
+        JsonObject bt = truth(tool(s, cfg(true, false)).execute(a));
+        assertEquals("businessUnconfirmed", str(bt, "truthStatus"));
+        assertEquals("unverified", str(bt, "serverState"));
+        assertEquals("no_success_marker", str(bt, "degradeReason"));
+    }
+
+    @Test public void serverStateIsHttpUnexpectedOn302() {
+        ReviewSession s = new ReviewSession(); s.nextStatus = 302;
+        JsonObject bt = truth(tool(s, cfg(true, false)).execute(clickArgs()));
+        assertEquals("businessUnconfirmed", str(bt, "truthStatus"));
+        assertEquals("http_unexpected", str(bt, "serverState"));
+    }
+    // ===== END P2-3 =====
 }

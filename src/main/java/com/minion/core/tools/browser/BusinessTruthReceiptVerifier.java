@@ -29,48 +29,50 @@ public final class BusinessTruthReceiptVerifier {
         // 游标之后环形缓冲淘汰过事件（整条调试连接共用、上限 500 条）：留下的事件不完整，不拿它判
         if (s != null && s.truthEventGap(cursor))
             return new BusinessTruthReceipt(false, BusinessTruthReceipt.Status.unknown, aid, tid, act, "", "", 0, "", "event_buffer_overflow", System.currentTimeMillis());
-        int n = 0;
-        BusinessTruthReceipt hit = null;
+        // 第一遍只从事件参数里收集候选，不发任何 CDP 调用
+        List<JsonObject> candidates = new ArrayList<JsonObject>();
         for (JsonObject e : ev) {
             if (!"Network.responseReceived".equals(text(e, "method"))) continue;
-            JsonObject p = obj(e, "params"), r = obj(p, "response");
-            String type = text(p, "type"), url = text(r, "url"), id = text(p, "requestId");
+            JsonObject p = obj(e, "params");
+            String type = text(p, "type"), url = text(obj(p, "response"), "url");
             if (SKIP_TYPES.contains(type) || !contains.isEmpty() && !url.contains(contains))
                 continue;
-            n++;
-            int code = integer(r, "status");
-            // 模型要求核对正文时才读；bodyComplete = 正文确实完整读到（没被省略、也没被截断）
-            boolean needBody = !want.isEmpty() || !fail.isEmpty();
-            String body = "";
-            boolean bodyComplete = false;
-            try {
-                if (s != null && needBody) {
-                    JsonObject b = JsonParser.parseString(s.responseBody(id, Math.min(Math.max(1, maxBody), 16000))).getAsJsonObject();
-                    if (!bool(b, "base64Encoded") && !bool(b, "bodyOmitted")) {
-                        body = text(b, "body");
-                        bodyComplete = !bool(b, "truncated");
-                    }
-                }
-            } catch (Exception ex) {
-                return new BusinessTruthReceipt(false, BusinessTruthReceipt.Status.uiOnly, aid, tid, act, id, "", code, "unsupported", ex.getMessage(), System.currentTimeMillis());
-            }
-            // 可读的那一段里命中了失败字样 = 确凿的否定（正文被截断时也认）
-            boolean failHit = !fail.isEmpty() && body.contains(fail);
-            boolean bad = code >= 400 || failHit;
-            boolean ok2xx = code >= 200 && code < 300;
-            // 要求核对正文而正文没完整读到的，不许判成功：没读到的后段里可能就有失败字样
-            boolean good = ok2xx && (!needBody || bodyComplete && !failHit && (want.isEmpty() || body.contains(want)));
-            // 不是确凿的否定、又因为正文没读全而确认不了：unknown
-            BusinessTruthReceipt.Status st = bad ? BusinessTruthReceipt.Status.businessUnconfirmed : good ? BusinessTruthReceipt.Status.businessConfirmed
-                    : needBody && !bodyComplete ? BusinessTruthReceipt.Status.unknown : BusinessTruthReceipt.Status.businessUnconfirmed;
-            String reason = needBody && !bodyComplete ? "body_omitted_or_truncated" : !bad && !good && !want.isEmpty() ? "no_success_marker" : "";
-            String state = code >= 400 ? "http_error" : failHit ? "biz_rejected" : good ? "ok" : ok2xx ? "unverified" : "http_unexpected";
-            hit = new BusinessTruthReceipt(good, st, aid, tid, act, id, "", code, state, reason, System.currentTimeMillis());
+            candidates.add(p);
         }
-        if (n > 1)
-            return new BusinessTruthReceipt(false, BusinessTruthReceipt.Status.unknown, aid, tid, act, "", "", 0, "", "ambiguous_response", System.currentTimeMillis());
-        if (hit != null) return hit;
-        return new BusinessTruthReceipt(false, BusinessTruthReceipt.Status.unknown, aid, tid, act, "", "", 0, "", "no_matching_response", System.currentTimeMillis());
+        // 候选数不是 1 的，读了正文也判不出来：一次都不读
+        if (candidates.size() != 1)
+            return new BusinessTruthReceipt(false, BusinessTruthReceipt.Status.unknown, aid, tid, act, "", "", 0, "",
+                    candidates.size() > 1 ? "ambiguous_response" : "no_matching_response", System.currentTimeMillis());
+        JsonObject p = candidates.get(0), r = obj(p, "response");
+        String id = text(p, "requestId");
+        int code = integer(r, "status");
+        // 模型要求核对正文时才读；bodyComplete = 正文确实完整读到（没被省略、也没被截断）
+        boolean needBody = !want.isEmpty() || !fail.isEmpty();
+        String body = "";
+        boolean bodyComplete = false;
+        try {
+            if (s != null && needBody) {
+                JsonObject b = JsonParser.parseString(s.responseBody(id, Math.min(Math.max(1, maxBody), 16000))).getAsJsonObject();
+                if (!bool(b, "base64Encoded") && !bool(b, "bodyOmitted")) {
+                    body = text(b, "body");
+                    bodyComplete = !bool(b, "truncated");
+                }
+            }
+        } catch (Exception ex) {
+            return new BusinessTruthReceipt(false, BusinessTruthReceipt.Status.uiOnly, aid, tid, act, id, "", code, "unsupported", ex.getMessage(), System.currentTimeMillis());
+        }
+        // 可读的那一段里命中了失败字样 = 确凿的否定（正文被截断时也认）
+        boolean failHit = !fail.isEmpty() && body.contains(fail);
+        boolean bad = code >= 400 || failHit;
+        boolean ok2xx = code >= 200 && code < 300;
+        // 要求核对正文而正文没完整读到的，不许判成功：没读到的后段里可能就有失败字样
+        boolean good = ok2xx && (!needBody || bodyComplete && !failHit && (want.isEmpty() || body.contains(want)));
+        // 不是确凿的否定、又因为正文没读全而确认不了：unknown
+        BusinessTruthReceipt.Status st = bad ? BusinessTruthReceipt.Status.businessUnconfirmed : good ? BusinessTruthReceipt.Status.businessConfirmed
+                : needBody && !bodyComplete ? BusinessTruthReceipt.Status.unknown : BusinessTruthReceipt.Status.businessUnconfirmed;
+        String reason = needBody && !bodyComplete ? "body_omitted_or_truncated" : !bad && !good && !want.isEmpty() ? "no_success_marker" : "";
+        String state = code >= 400 ? "http_error" : failHit ? "biz_rejected" : good ? "ok" : ok2xx ? "unverified" : "http_unexpected";
+        return new BusinessTruthReceipt(good, st, aid, tid, act, id, "", code, state, reason, System.currentTimeMillis());
     }
 
     private static long seq(JsonObject o) {
