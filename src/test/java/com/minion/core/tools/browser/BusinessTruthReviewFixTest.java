@@ -585,4 +585,33 @@ public class BusinessTruthReviewFixTest {
         assertEquals("http_unexpected", str(bt, "serverState"));
     }
     // ===== END P2-3 =====
+
+    // ===== P2-5 closedLoopDiagnostics=false 时不重观察 =====
+
+    /** 只开业务回执、关着闭环诊断、reobserve=true、绑定的是过期观察：不重观察，结果还是原来那条写前拒绝 */
+    @Test public void noReobserveWhenClosedLoopDiagnosticsOff() {
+        ReviewSession s = new ReviewSession(); s.version = "v2";
+        BrowserConfig c = cfg(true, false); c.closedLoopDiagnostics = false;
+        JsonObject a = clickArgs(); a.addProperty("reobserve", true);
+        ToolResult r = tool(s, c).execute(a);
+        assertFalse(r.output, r.ok);
+        assertEquals(0, s.actions);
+        JsonObject o = JsonParser.parseString(r.output).getAsJsonObject();
+        assertEquals("not_executed", str(o, "status"));
+        assertFalse(o.has("businessTruth"));
+        assertEquals(0, s.responseBodyCalls);
+        assertReady(s);
+    }
+
+    /** 同一组配置下发一个正常会执行的动作：照常出 businessTruth */
+    @Test public void truthReceiptStillAttachedWithReobserveWhenClosedLoopDiagnosticsOff() {
+        ReviewSession s = new ReviewSession();
+        BrowserConfig c = cfg(true, false); c.closedLoopDiagnostics = false;
+        JsonObject a = clickArgs(); a.addProperty("reobserve", true);
+        ToolResult r = tool(s, c).execute(a);
+        assertTrue(r.output, r.ok);
+        assertEquals(1, s.actions);
+        assertEquals("businessConfirmed", str(truth(r), "truthStatus"));
+    }
+    // ===== END P2-5 =====
 }

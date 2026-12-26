@@ -602,7 +602,8 @@ public class BrowserActionTool implements Tool {
     }
 
     /**
-     * 闭环收尾：失败之后按 reobserve 参数做一次受控重观察（{@link #reobserveOnStale}），再交给 {@link BrowserClosedLoopSupport#finish}。
+     * 闭环收尾：失败之后按 reobserve 参数做一次受控重观察（{@link #reobserveOnStale}，只在 closedLoopDiagnostics 开着时），
+     * 再交给 {@link BrowserClosedLoopSupport#finish}。
      * {@code executed[0]} 是实际拿去执行的那一份参数，换绑之后由重观察换成重绑的那一份（审计按它记）。
      */
     private ToolResult closedLoopAfterRun(final BrowserSession session, final JsonObject args, final String earlyAction,
@@ -618,7 +619,8 @@ public class BrowserActionTool implements Tool {
             @Override public ToolResult run()throws IOException{
                 started[0]=true;
                 ToolResult current=holder[0];
-                if(!current.ok&&ToolArguments.bool(args,"reobserve",false)){
+                // 受控重观察归闭环诊断管：closedLoopDiagnostics=false 时不重观察（只开业务回执也一样）
+                if(!current.ok&&ToolArguments.bool(args,"reobserve",false)&&cl.closedLoopDiagnostics){
                     try{
                         ToolResult ro=reobserveOnStale(args,session,earlyAction,current,candidateCount,executed,truthCursor);
                         if(ro!=null){current=ro;holder[0]=ro;reobserved[0]=ro.ok;}
