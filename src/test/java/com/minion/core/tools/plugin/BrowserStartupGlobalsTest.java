@@ -72,10 +72,15 @@ public class BrowserStartupGlobalsTest {
     }
 
     @Test public void copyAndCopyFromCoverEveryPublicField() throws Exception {
+        verifyCopyFieldsWithBooleanValue(true);
+        verifyCopyFieldsWithBooleanValue(false);
+    }
+
+    private static void verifyCopyFieldsWithBooleanValue(boolean flagValue) throws Exception {
         BrowserConfig src = new BrowserConfig();
         int i = 1;
         for (Field f : BrowserConfig.class.getFields()) {
-            if (f.getType() == boolean.class) f.setBoolean(src, i % 2 == 0);
+            if (f.getType() == boolean.class) f.setBoolean(src, flagValue);
             else if (f.getType() == int.class) f.setInt(src, 100 + i);
             else if (f.getType() == String.class) f.set(src, "v" + i);
             i++;
@@ -85,8 +90,8 @@ public class BrowserStartupGlobalsTest {
         from.copyFrom(src);
         for (Field f : BrowserConfig.class.getFields()) {
             Object expected = f.get(src);
-            assertEquals("copy 覆盖字段 " + f.getName(), expected, f.get(copied));
-            assertEquals("copyFrom 覆盖字段 " + f.getName(), expected, f.get(from));
+            assertEquals("copy 覆盖字段 " + f.getName() + " (boolean=" + flagValue + ")", expected, f.get(copied));
+            assertEquals("copyFrom 覆盖字段 " + f.getName() + " (boolean=" + flagValue + ")", expected, f.get(from));
         }
     }
 

@@ -4,6 +4,7 @@ import com.minion.core.config.Config;
 
 import java.nio.file.Path;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 
 /**
@@ -44,5 +45,5 @@ public final class BrowserSiteStore extends BrowserJsonStore<BrowserSite> {
 
     @Override protected BrowserSite parse(String text) { return PRETTY.fromJson(text, BrowserSite.class); }
 
-    @Override protected void touch(BrowserSite clean) { clean.updatedAt = LocalDateTime.now().withNano(0).toString(); }
+    @Override protected void touch(BrowserSite clean) { clean.updatedAt = LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")); }
 }
