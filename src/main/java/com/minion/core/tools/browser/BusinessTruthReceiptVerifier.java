@@ -7,10 +7,6 @@ public final class BusinessTruthReceiptVerifier {
     private BusinessTruthReceiptVerifier() {
     }
 
-    public static BusinessTruthReceipt verify(BrowserSession s, JsonObject a, List<JsonObject> ev, int maxBody) {
-        return verify(s, a, ev, maxBody, 0);
-    }
-
     /** {@code ev} 是游标之后的事件；cursor 大于 0 时再按事件序号筛一遍，只留序号大于 cursor 的 */
     public static BusinessTruthReceipt verify(BrowserSession s, JsonObject a, List<JsonObject> ev, int maxBody, long cursor) {
         if (cursor > 0 && ev != null) {
@@ -60,12 +56,6 @@ public final class BusinessTruthReceiptVerifier {
             return new BusinessTruthReceipt(false, BusinessTruthReceipt.Status.unknown, aid, tid, act, "", "", 0, "", "ambiguous_response", System.currentTimeMillis());
         if (hit != null) return hit;
         return new BusinessTruthReceipt(false, BusinessTruthReceipt.Status.unknown, aid, tid, act, "", "", 0, "", "no_matching_response", System.currentTimeMillis());
-    }
-
-    public static BusinessTruthReceipt verify(String action, JsonObject a, List<JsonObject> ev) {
-        if (a == null) a = new JsonObject();
-        a.addProperty("action", action);
-        return verify(null, a, ev, 4096);
     }
 
     private static long seq(JsonObject o) {

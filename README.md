@@ -390,8 +390,6 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
     closedLoopDiagnostics=true   # 浏览器闭环诊断与跨页签保护（P0-B）：默认开，核验页签绑定并产出三态事件；false 关闭新诊断与重观察，审批与接管门禁不变
     truthReceiptEnabled=false   # Business truth receipt, disabled by default
     truthReceiptStrict=false   # Pause for human reconciliation when unresolved
-    truthReceiptTimeoutMs=3000   # Receipt wait limit in milliseconds
-    truthReceiptMaxEvents=128   # Bounded CDP events per verification
     truthReceiptMaxBodyChars=4096   # Receipt body character limit
     agentCursorEnabled=true   # 右侧「浏览器」面板的工作区可视化指针（纯显示开关）：把模型正在做的动作（移动、按下、松开、滚动、输入）画成面板上的一个指针；不动真实鼠标、不改动作本身。false = 关掉，动作事件不再发射、订阅也不启动，指针不画、面板也不再自动切过来；tools.json 只在启动时读，改完要重启 Minion 才生效
     mirrorFollowModel=true   # 面板下拉/跟随：true=手动下拉只改画面显示不改模型句柄并切手动查看模式；false=回 2.4.40 下拉会改绑句柄的旧逻辑
