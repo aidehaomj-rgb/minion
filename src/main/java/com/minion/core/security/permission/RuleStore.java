@@ -1,6 +1,8 @@
 package com.minion.core.security.permission;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.minion.core.config.Config;
@@ -11,10 +13,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.LongSupplier;
 
 /**
  * 权限规则存储：分层来源加载 + 并集合并 + 会话内存态追加（开发说明 v2.4 §4.1）。
@@ -37,6 +43,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * <p>W14 会话视图：{@link #sessionView()} 返回一份只承载本会话临时规则（{@code Source.SESSION}）的视图，
  * 查询先看自己、再落到它的上级（项目规则库）。同一项目里各个对话的“本会话允许”、宿主下发的会话规则互不可见，
  * 落盘的规则仍然是全项目共享的。
+ *
+ * <p>P0-3 功能 B 会话短时审批窗口：每个视图（项目规则库、每个会话视图）自己持有一张只在内存里的窗口表
+ * （{@link #addSessionApprovalWindow}），记「用户在本会话里批准过的同工具、同参数」。它不是规则：不落盘、不进
+ * {@link #snapshot()}；{@link PermissionEngine} 只在普通规则都没放行、本来要落到默认询问时才认它，次数由确认门在真正放行时扣。
  */
 public final class RuleStore {
 
@@ -236,6 +246,111 @@ public final class RuleStore {
         List<PermissionRule> only = new ArrayList<PermissionRule>();
         for (PermissionRule r : rules) if (r.source == PermissionRule.Source.POLICY) only.add(r);
         return only;
+    }
+
+    // ==================== P0-3 功能 B：会话短时审批窗口（只在内存里） ====================
+
+    /** 每个视图最多保留的活跃窗口数，超出淘汰最早插入的 */
+    static final int MAX_APPROVAL_WINDOWS = 32;
+
+    /** 一条窗口：expiresAtMs 之前，同工具同 windowKey 最多放行 maxUses 次 */
+    private static final class ApprovalWindow {
+        final String toolLower, windowKey;
+        final long expiresAtMs;
+        final int maxUses;
+        int usedCount;
+        ApprovalWindow(String toolLower, String windowKey, long expiresAtMs, int maxUses) {
+            this.toolLower = toolLower; this.windowKey = windowKey;
+            this.expiresAtMs = expiresAtMs; this.maxUses = maxUses;
+        }
+    }
+
+    /** 本视图自己的窗口表：sessionView() 每次新建对象，和别的会话、和项目规则库都不共享 */
+    private final List<ApprovalWindow> approvalWindows = new ArrayList<ApprovalWindow>();
+    /** 时间源：默认取系统时钟；测试换成可控的时钟（包内可见） */
+    private LongSupplier approvalClock = System::currentTimeMillis;
+
+    void approvalWindowClock(LongSupplier clock) { approvalClock = java.util.Objects.requireNonNull(clock, "clock"); }
+
+    /**
+     * 窗口键 = 整份参数的规范形式：所有层级的对象按键名排序，紧凑输出，字符串值原样保留（不折叠空白）。
+     * 参数为 null 或空对象时返回 null：空参数的调用（人工确认卡都是）不开窗，也不被窗口放行。
+     */
+    public static String windowKey(JsonObject args) {
+        if (args == null || args.entrySet().isEmpty()) return null;
+        return canonical(args).toString();
+    }
+
+    private static JsonElement canonical(JsonElement element) {
+        if (element == null || element.isJsonNull()) return JsonNull.INSTANCE;
+        if (element.isJsonArray()) {
+            JsonArray out = new JsonArray();
+            for (JsonElement item : element.getAsJsonArray()) out.add(canonical(item));
+            return out;
+        }
+        if (element.isJsonObject()) {
+            JsonObject out = new JsonObject();
+            Map<String, JsonElement> sorted = new TreeMap<String, JsonElement>();
+            for (Map.Entry<String, JsonElement> entry : element.getAsJsonObject().entrySet())
+                sorted.put(entry.getKey(), entry.getValue());
+            for (Map.Entry<String, JsonElement> entry : sorted.entrySet())
+                out.add(entry.getKey(), canonical(entry.getValue()));
+            return out;
+        }
+        return element;
+    }
+
+    /** 记一条窗口：先清掉过期和已用完的，再写入；活跃窗口到了上限就淘汰最早插入的。空工具名或空键不写 */
+    public synchronized void addSessionApprovalWindow(String toolName, String windowKey, long ttlMs, int maxUses) {
+        long now = approvalClock.getAsLong();
+        purgeSpentWindows(now);
+        if (toolName == null || toolName.trim().isEmpty() || windowKey == null || windowKey.isEmpty()) return;
+        if (approvalWindows.size() >= MAX_APPROVAL_WINDOWS) approvalWindows.remove(0);
+        approvalWindows.add(new ApprovalWindow(toolName.trim().toLowerCase(Locale.ROOT), windowKey, now + ttlMs, maxUses));
+    }
+
+    /** 纯查询，不扣次数：受限模式下恒为 false；要有未过期、工具相等、键精确相等且次数没用完的窗口 */
+    public synchronized boolean windowAllows(String toolLower, String windowKey) {
+        if (restricted() || toolLower == null || windowKey == null || windowKey.isEmpty()) return false;
+        return firstUsable(toolLower, windowKey, approvalClock.getAsLong()) >= 0;
+    }
+
+    /** 确认门真正放行时扣一次：先清掉过期和已用完的；命中且次数没用完才 usedCount++ 并返回 true */
+    public synchronized boolean consumeWindow(String toolLower, String windowKey) {
+        long now = approvalClock.getAsLong();
+        purgeSpentWindows(now);
+        int at = firstUsable(toolLower, windowKey, now);
+        if (at < 0) return false;
+        approvalWindows.get(at).usedCount++;
+        return true;
+    }
+
+    /** 清空本视图的窗口（会话结束时调）；别的会话的不受影响 */
+    public synchronized void clearSessionApprovalWindows() { approvalWindows.clear(); }
+
+    /** 测试与诊断：本视图窗口表的原始快照，每条「工具|键|到期时刻|已用/上限」；过期、用完而尚未清理的也在 */
+    synchronized List<String> sessionApprovalWindowsDebug() {
+        List<String> out = new ArrayList<String>();
+        for (ApprovalWindow w : approvalWindows)
+            out.add(w.toolLower + "|" + w.windowKey + "|" + w.expiresAtMs + "|" + w.usedCount + "/" + w.maxUses);
+        return out;
+    }
+
+    private int firstUsable(String toolLower, String windowKey, long now) {
+        for (int i = 0; i < approvalWindows.size(); i++) {
+            ApprovalWindow w = approvalWindows.get(i);
+            if (w.expiresAtMs > now && w.toolLower.equals(toolLower) && w.windowKey.equals(windowKey)
+                    && w.usedCount < w.maxUses) return i;
+        }
+        return -1;
+    }
+
+    private void purgeSpentWindows(long now) {
+        Iterator<ApprovalWindow> it = approvalWindows.iterator();
+        while (it.hasNext()) {
+            ApprovalWindow w = it.next();
+            if (w.expiresAtMs <= now || w.usedCount >= w.maxUses) it.remove();
+        }
     }
 
     /** 规则总数（诊断/测试用；会话视图含上级的） */
