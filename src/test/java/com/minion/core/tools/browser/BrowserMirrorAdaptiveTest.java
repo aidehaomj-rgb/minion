@@ -100,7 +100,7 @@ public class BrowserMirrorAdaptiveTest {
         eventually("active screencast", 4000L, () -> fake.count("Page.startScreencast") >= 2);
         eventually("baseline screencast", 4000L, () -> {
             JsonObject latest = latestStart();
-            return fake.count("Page.startScreencast") >= 3 && latest.getAsJsonObject("params").get("everyNthFrame").getAsInt() == 2;
+            return fake.count("Page.startScreencast") >= 3 && latest.getAsJsonObject("params").get("everyNthFrame").getAsInt() == 2 && mirror.appliedEveryNth() == 2;
         });
         assertEquals(2, mirror.appliedEveryNth());
         assertEquals(2, mirror.appliedMaxFps());

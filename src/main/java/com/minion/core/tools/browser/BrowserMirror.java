@@ -639,11 +639,11 @@ public final class BrowserMirror implements AutoCloseable {
         }
         try {
             link.command(sid, "Page.stopScreencast", new JsonObject());
+            appliedEveryNth = nth;
+            appliedMaxFps = fps;
             link.command(sid, "Page.startScreencast", castParameters(nth));
             liveCastEveryNth = nth;
             liveCastMaxFps = fps;
-            appliedEveryNth = nth;
-            appliedMaxFps = fps;
         } catch (IOException | RuntimeException problem) {
             DiagnosticLog.warn("browser", "自适应推流重配失败，回退旧参数并重连: " + problem.getMessage());
             appliedEveryNth = liveCastEveryNth;
