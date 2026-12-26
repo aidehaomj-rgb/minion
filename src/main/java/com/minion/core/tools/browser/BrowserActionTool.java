@@ -17,7 +17,6 @@ import java.util.*;
 
 /** 语义动作、人工接管、下载/分页可核验回执。不得把配置成功冒充业务完成。 */
 public class BrowserActionTool implements Tool {
-    private final ThreadLocal<Long> truthCursor = new ThreadLocal<Long>();
     private final BrowserSession fixed;
     private final BrowserManager manager;
     private final Workspace workspace;
@@ -538,13 +537,14 @@ public class BrowserActionTool implements Tool {
         if(actionTabId.isEmpty())actionTabId=session.currentTabId();
         // 实际拿去执行的那一份参数：模型给的这一份；reobserve 换绑之后换成重绑的那一份（带新 ref / expectedVersion 和重观察标记）
         final JsonObject[] executed={args};
+        final long truthCursor = session.truthEventCursor();
         // 动作真正落在哪个页签上、那时那个页签的地址：在页签上下文里记下来（会话切回原来的页签之前）
         final String[] actual={"",""};
         ToolResult out;
         try{out=BrowserTabHandle.around(handle,BrowserTabHandle.safeLabel(text(args,"action")),()->session.asToolOwner(handle==null?"":handle.ownerKey(),()->run(session,args,actual)));}
         catch(Exception e){out=errorResult(e);}
-        if(BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction))
-            out=closedLoopAfterRun(session,args,earlyAction,out,actionTabId,executed);
+        if(BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction) || cfg().truthReceiptEnabled && ("fill".equals(earlyAction)||"upload".equals(earlyAction)))
+            out=closedLoopAfterRun(session,args,earlyAction,out,actionTabId,executed,truthCursor);
         boolean actualTarget=cfg().auditActualTargetUrlEnabled();
         if(actualTarget&&!"new_tab".equals(earlyAction))out=withTarget(out,actual[0]);
         // 审计（内网浏览器方案 BR8）：一次调用一行摘要；被站点策略 / 危险动作挡下的也记（ok=false）。记的是实际执行的那一份参数
@@ -591,11 +591,9 @@ public class BrowserActionTool implements Tool {
      * {@code executed[0]} 是实际拿去执行的那一份参数，换绑之后由重观察换成重绑的那一份（审计按它记）。
      */
     private ToolResult closedLoopAfterRun(final BrowserSession session, final JsonObject args, final String earlyAction,
-                                          ToolResult base, String actionTabId, final JsonObject[] executed) {
+                                          ToolResult base, String actionTabId, final JsonObject[] executed, final long truthCursorValue) {
         final BrowserConfig cl=closedLoopConfig();
         if(!cl.closedLoopDiagnostics && !cl.truthReceiptEnabled)return base;
-        final Long capturedTruthCursor = truthCursor.get();
-        final long truthCursorValue = capturedTruthCursor == null ? session.truthEventCursor() : capturedTruthCursor.longValue();
         final String boundId=actionTabId==null?"":actionTabId;
         final ToolResult[] holder=new ToolResult[]{base};
         final boolean[] reobserved=new boolean[]{false};
@@ -623,8 +621,8 @@ public class BrowserActionTool implements Tool {
                     BusinessTruthReceipt receipt = BusinessTruthReceiptVerifier.verify(session, args,
                             session.truthEventsSince(truthCursorValue), cl.truthReceiptMaxBodyChars);
                     try {
-                        JsonObject node = new com.google.gson.JsonParser().parse(finished.output).getAsJsonObject();
-                        node.add("truthReceipt", receipt.toJson());
+                        JsonObject node = finished.output != null && finished.output.trim().startsWith("{") ? new com.google.gson.JsonParser().parse(finished.output).getAsJsonObject() : new JsonObject();
+                        node.add("businessTruth", receipt.toJson());
                         finished = finished.ok ? ToolResult.success(node.toString()) : (finished.noSideEffect ? ToolResult.errorWithoutSideEffects(node.toString()) : ToolResult.error(node.toString()));
                     } catch (RuntimeException parseFailure) { throw new IOException("truth receipt result serialization failed", parseFailure); }
                     if (cl.truthReceiptStrict && !receipt.isSuccess()) session.reliability().failedUncertain("business truth receipt unresolved: " + receipt.truthStatus.name());
@@ -639,7 +637,6 @@ public class BrowserActionTool implements Tool {
             if(started[0])return holder[0];
             return BrowserClosedLoopSupport.finish(session,earlyAction,args,base,false,true,actionEventListener,"",taskRevision,false,-1,boundId);
         } finally {
-            truthCursor.remove();
         }
     }
 
@@ -918,7 +915,6 @@ public class BrowserActionTool implements Tool {
                     }
                 }
                 // 写动作在站点并发锁里做（内网浏览器方案 BR10）：同一个站点上别的会话正在操作就排队，等到上限还没轮到就报错（没有执行）；读动作不排队
-                if (closedLoopConfig().truthReceiptEnabled) truthCursor.set(s.truthEventCursor());
                 if(!SiteLockManager.isWrite(pageAction))return onPage(s,a);
                 return s.onSiteLock(new BrowserSession.TabCall<ToolResult>(){
                     @Override public ToolResult run()throws IOException{
