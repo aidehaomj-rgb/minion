@@ -148,6 +148,5 @@ public class SqliteTool implements Tool {
           + "  print(json.dumps({'rows':[dict(r) for r in rows],'returnedRows':len(rows),'truncated':truncated,'limit':limit,'columns':[d[0] for d in (cur.description or [])],'schemaHash':hashlib.sha256('\\n'.join((r[3] or '') for r in con.execute(\"select type,name,tbl_name,sql from sqlite_master where sql is not null order by type,name\").fetchall()).encode('utf-8')).hexdigest()},ensure_ascii=False,indent=2,default=str))\n"
           + " finally:\n  con.close()\n";
     private static String text(JsonObject o,String k){return o.has(k)&&!o.get(k).isJsonNull()?o.get(k).getAsString():"";}
-    private static String arg(String value){return value==null||value.isEmpty()?"__MINION_EMPTY__":value;}
     private static int integer(JsonObject o,String k,int d){return ToolArguments.integer(o,k,d);}
 }
