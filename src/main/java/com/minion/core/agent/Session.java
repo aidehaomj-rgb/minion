@@ -213,6 +213,18 @@ public class Session {
         if (costLedger == null) costLedger = new com.minion.core.context.SessionCostLedger();
         return costLedger;
     }
+    /** P2-2 会话级交付物摘要清单（纯内存、不随会话 JSON 序列化；开关关闭时不会创建）。工作区根取 workDir，为空时传 null。 */
+    private transient com.minion.core.context.SessionDeliverables deliverables;
+    public com.minion.core.context.SessionDeliverables existingDeliverables() { return deliverables; }
+    public synchronized com.minion.core.context.SessionDeliverables deliverables() {
+        if (deliverables == null) {
+            java.nio.file.Path root = null;
+            try { root = workDir == null || workDir.trim().isEmpty() ? null : java.nio.file.Paths.get(workDir); }
+            catch (RuntimeException notAPath) { root = null; }
+            deliverables = new com.minion.core.context.SessionDeliverables(root, id);
+        }
+        return deliverables;
+    }
 
     /** 运行中用户补充的挂起队列（尚未入 messages 历史；检查点/下次发送时批量注入后清空）。
      *  随会话落盘：应用退出时未注入的补充不丢。初始化器保证旧文件反序列化后非 null */

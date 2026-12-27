@@ -373,6 +373,10 @@ public class AgentLoop {
         return confirmGate != null && confirmGate.config() != null && confirmGate.config().costLedgerEnabled();
     }
 
+    boolean deliverableManifestEnabled() {
+        return confirmGate != null && confirmGate.config() != null && confirmGate.config().deliverableManifestEnabled();
+    }
+
     boolean browserCancelReceiptEnabled() {
         return boundBrowserTool != null && boundBrowserTool.cancelReceiptEnabled();
     }
@@ -3024,6 +3028,19 @@ public class AgentLoop {
         int maxCtx = contextManager != null ? contextManager.maxTokens() : 0;
         ui.onStatsLine(StatsLine.format(session.usage, elapsed, currentCtx, maxCtx));
         ui.onContextStats(currentCtx, maxCtx); // 轮次结束兜底推送（含中断/异常路径）
+        exportDeliverablesAtTurnEnd();
+    }
+
+    /** P2-2：回合收尾把新记的交付物摘要清单写到工作区 deliverables/（开关默认关）；写不了只提醒，不影响收尾。 */
+    private void exportDeliverablesAtTurnEnd() {
+        try {
+            if (workspace == null || !deliverableManifestEnabled()) return;
+            com.minion.core.context.SessionDeliverables deliverables = session.existingDeliverables();
+            if (deliverables == null || deliverables.freshSinceExport() <= 0) return;
+            deliverables.exportTo();
+        } catch (java.io.IOException failed) {
+            ui.onWarning("交付物摘要清单没能写到工作区 deliverables/ 目录: " + failed.getMessage());
+        }
     }
 
     void extractTurnMemoryCandidates(boolean taskCompleted, int rounds, boolean automatic,

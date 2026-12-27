@@ -425,6 +425,9 @@ public class Config {
 
     /** P1-5 会话级 token 与工具成本账本开关（默认 false，仅只读统计不影响压缩或模型调用）。 */
     public boolean costLedgerEnabled() { return Boolean.parseBoolean(get("cost.ledger.enabled", "false")); }
+
+    /** P2-2 交付物摘要清单开关（默认 false，关闭时 status 输出与旧版逐字一致、不建 deliverables/ 目录；每次用时现读）。 */
+    public boolean deliverableManifestEnabled() { return Boolean.parseBoolean(get("deliverable.manifest.enabled", "false")); }
     public long costLedgerTokenWarn() { try { return Long.parseLong(get("cost.ledger.token.warn", "0").trim()); } catch (RuntimeException e) { return 0L; } }
 
     /** v2.4 §1.1 缓存打破检测（默认 true） */

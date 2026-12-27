@@ -191,6 +191,9 @@ public final class FeatureFlags {
             {"permission.window.tools", "", "P0-3B", "立即", false},
             {"permission.window.ttlMs", "300000", "P0-3B", "立即", false},
             {"permission.window.maxUses", "20", "P0-3B", "立即", false},
+            // ===== 2026-12-27 P2-2：交付物摘要清单（默认关闭，只记哈希与计数、不记正文） =====
+            // 每条工具结果入历史、ContextTool status、回合收尾时都现读配置，所以是「立即」
+            {"deliverable.manifest.enabled", "false", "P2-2", "立即", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));
