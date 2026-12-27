@@ -63,6 +63,8 @@ public class BrowserMirrorReuseTest {
         @Override public boolean isConnected() { return connected; }
         @Override public boolean notify(String sessionId, String method, JsonObject params) { return connected; }
         @Override public JsonObject command(String sessionId, String method, JsonObject params) throws IOException {
+            // 推流参数先记进 casts 再记 commands：等命令的测试一旦看到 startScreencast 就会读 casts，不能让它读到空列表
+            if ("Page.startScreencast".equals(method)) casts.add(params.deepCopy());
             commands.add((sessionId == null ? "" : sessionId) + "|" + method);
             if ("Target.attachToTarget".equals(method)) {
                 String target = params.get("targetId").getAsString();
@@ -76,7 +78,6 @@ public class BrowserMirrorReuseTest {
                 if (refuseDetach) throw new IOException("CDP 命令失败 Target.detachFromTarget: 'Target.detachFromTarget' wasn't found");
             }
             if ("Page.startScreencast".equals(method)) {
-                casts.add(params.deepCopy());
                 if (sessionId.equals("S-" + refuseScreencastFor)) throw new IOException("CDP 命令失败 Page.startScreencast: boom");
             }
             return new JsonObject();
@@ -230,7 +231,7 @@ public class BrowserMirrorReuseTest {
         assertFalse("旧行为不发解附着", first.commands.contains("|Target.detachFromTarget"));
         assertEquals("新连接上先附着新页签、开页面域、开推流",
                 Arrays.asList("|Target.attachToTarget", "S-T2|Page.enable", "S-T2|Page.startScreencast"), made.get(1).commands.subList(0, 3));
-        assertEquals("T2", recorder.targets.get(recorder.targets.size() - 1));
+        eventually("镜像报了换到 T2", () -> !recorder.targets.isEmpty() && "T2".equals(recorder.targets.get(recorder.targets.size() - 1)));
     }
 
     /** 软切换中途不成：旧内核不认解附着 */
@@ -272,10 +273,12 @@ public class BrowserMirrorReuseTest {
 
             where.target = "T2";
             mirror.poke();
-            eventually(refusal + "：退回断开重连，画面照样换到 T2", () -> made.size() == 2 && made.get(1).commands.contains("S-T2|Page.startScreencast"));
+            // 「报了换到 T2、报了已连接」是镜像线程在 startScreencast 返回之后才发的回调：和命令记录一起等齐，不能等到命令就断言
+            eventually(refusal + "：退回断开重连，画面照样换到 T2 且状态回调到位", () -> made.size() == 2
+                    && made.get(1).commands.contains("S-T2|Page.startScreencast")
+                    && !recorder.targets.isEmpty() && "T2".equals(recorder.targets.get(recorder.targets.size() - 1))
+                    && "已连接".equals(recorder.lastStatus()));
             assertEquals(refusal + "：旧连接断开", 1, first.disconnects.get());
-            assertEquals("T2", recorder.targets.get(recorder.targets.size() - 1));
-            assertEquals("已连接", recorder.lastStatus());
             mirror.stop();
         }
     }
@@ -374,6 +377,7 @@ public class BrowserMirrorReuseTest {
         assertEquals("附着过两次", 2, chrome.inner.count("Target.attachToTarget"));
         assertEquals("两个页签各开过一次推流", 2, chrome.inner.count("Page.startScreencast"));
         assertEquals("旧页签的推流停过一次", 1, chrome.inner.count("Page.stopScreencast"));
+        eventually("帧都回了执", () -> chrome.inner.acks.get() == 6);
         assertEquals("帧都回了执", 6, chrome.inner.acks.get());
     }
 

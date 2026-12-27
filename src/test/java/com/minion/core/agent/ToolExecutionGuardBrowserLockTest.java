@@ -76,6 +76,43 @@ public class ToolExecutionGuardBrowserLockTest {
 
     private ToolExecutionGuard conversation() { return new ToolExecutionGuard(ws, false); }
 
+    /** 条带键：问守卫自己的方法。没带 targetId、也没接句柄时是 "session:<守卫标识>"，标识哈希每次运行都可能不同 */
+    private static String stripeKey(ToolExecutionGuard guard) {
+        try {
+            java.lang.reflect.Method key = ToolExecutionGuard.class.getDeclaredMethod("browserStripeKey", JsonObject.class);
+            key.setAccessible(true);
+            return (String) key.invoke(guard, call("click", null));
+        } catch (ReflectiveOperationException problem) { throw new AssertionError(problem); }
+    }
+
+    /** 条带号：和守卫里 BROWSER_STRIPES[(键.hashCode()&0x7fffffff)%条带数] 同一算式 */
+    private static int stripeOf(ToolExecutionGuard guard) {
+        try {
+            java.lang.reflect.Field count = ToolExecutionGuard.class.getDeclaredField("BROWSER_LOCK_STRIPES");
+            count.setAccessible(true);
+            return (stripeKey(guard).hashCode() & 0x7fffffff) % count.getInt(null);
+        } catch (ReflectiveOperationException problem) { throw new AssertionError(problem); }
+    }
+
+    /** 新建一个条带号与本对话不同的对话。挑不到说明新对话全都和本对话落在同一条带上——键没有跟着对话走 */
+    private ToolExecutionGuard anotherConversationOffTheStripeOf(ToolExecutionGuard mine) {
+        int mineStripe = stripeOf(mine);
+        for (int attempt = 0; attempt < 64; attempt++) {
+            ToolExecutionGuard candidate = conversation();
+            if (stripeKey(candidate).equals(stripeKey(mine))) continue;
+            if (stripeOf(candidate) != mineStripe) return candidate;
+        }
+        fail("挑不到条带号不同于本对话（条带 " + mineStripe + "，键 " + stripeKey(mine) + "）的对话：不带 targetId 的键没有跟着对话走");
+        return null;
+    }
+
+    /** 已经返回的调用给出结果，没返回的说明还在等 */
+    private static String settled(Future<ToolResult> call) {
+        if (!call.isDone()) return "3 秒内没有返回";
+        try { ToolResult result = call.get(); return (result.ok ? "ok，" : "未通过，") + result.output; }
+        catch (Exception problem) { return problem.toString(); }
+    }
+
     private static JsonObject call(String action, String targetId) {
         JsonObject args = new JsonObject();
         args.addProperty("action", action);
@@ -159,11 +196,14 @@ public class ToolExecutionGuardBrowserLockTest {
         Held mine = new Held("BrowserAction", false, true);
         ToolExecutionGuard mineGuard = conversation();
         Future<ToolResult> holding = pool.submit(() -> mineGuard.execute(mine, call("click", null)));
-        assertTrue(mine.entered.await(3, TimeUnit.SECONDS));
+        assertTrue("本对话的写调用进入工具", mine.entered.await(3, TimeUnit.SECONDS));
         Held other = new Held("BrowserAction", false);
-        // 另一个对话（各用各的页签）：不带 targetId 也并行
-        Future<ToolResult> otherCall = pool.submit(() -> conversation().execute(other, call("click", null)));
-        assertTrue(other.entered.await(3, TimeUnit.SECONDS));
+        // 另一个对话（各用各的页签）：不带 targetId 也并行。条带固定 16 条、按键取模选带，两个对话有机会撞在同一条带上
+        //（设计允许：撞上了就是有界等待 + TAB_BUSY）；这里验的是键跟着对话走，所以另一个对话挑在别的条带上
+        ToolExecutionGuard otherGuard = anotherConversationOffTheStripeOf(mineGuard);
+        Future<ToolResult> otherCall = pool.submit(() -> otherGuard.execute(other, call("click", null)));
+        assertTrue("另一个对话（条带 " + stripeOf(otherGuard) + "，本对话条带 " + stripeOf(mineGuard)
+                + "）不带 targetId 的写调用该并行进入工具，实际：" + settled(otherCall), other.entered.await(3, TimeUnit.SECONDS));
         // 同一个对话里挤在同一个页签上的：有界等待
         ToolResult busy = mineGuard.execute(new Held("BrowserAction", false), call("click", null));
         assertFalse(busy.ok);
