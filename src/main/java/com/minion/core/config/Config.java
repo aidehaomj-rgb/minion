@@ -771,6 +771,12 @@ public class Config {
     public String jobProbeDoneValues() { return get("job.probe.doneValues", "success,succeeded,completed,done,finished").trim(); }
     public String jobProbeRunningValues() { return get("job.probe.runningValues", "running,pending,queued,processing").trim(); }
     public String jobProbeNotStartedValues() { return get("job.probe.notStartedValues", "not_started").trim(); }
+    /** P3-3 探针每次请求都带的固定鉴权请求头的名字（job.probe.headerName，默认空串 = 不带）。只认 [A-Za-z0-9-]{1,64}、且不是 Host 这类
+     *  由 JDK 自己管的头；配了名字就要有合规的值，否则探针整个不装配（HttpExternalJobProbe.fromConfig）。 */
+    public String jobProbeHeaderName() { String v = get("job.probe.headerName", ""); return v == null ? "" : v.trim(); }
+    /** 固定鉴权请求头的值（job.probe.headerValue，默认空串，原样）。这是敏感凭证：只由探针设进请求头，不进任何返回字段、日志、
+     *  异常文本；/config 与 Config 工具里按秘密键处理，只显示有没有设置（FeatureFlags.secretKey）。 */
+    public String jobProbeHeaderValue() { String v = get("job.probe.headerValue", ""); return v == null ? "" : v; }
 
     // P0-3 功能 B：会话短时审批窗口（默认关闭、名单默认空；开关和名单只来自配置，模型在工具参数里给不了）
     public boolean permissionWindowEnabled() { return Boolean.parseBoolean(get("permission.window.enabled", "false")); }

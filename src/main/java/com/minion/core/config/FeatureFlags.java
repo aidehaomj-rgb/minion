@@ -185,6 +185,9 @@ public final class FeatureFlags {
             {"job.probe.doneValues", "success,succeeded,completed,done,finished", "P0-3A", "新会话", false},
             {"job.probe.runningValues", "running,pending,queued,processing", "P0-3A", "新会话", false},
             {"job.probe.notStartedValues", "not_started", "P0-3A", "新会话", false},
+            // P3-3 固定鉴权请求头：值是敏感凭证，只由探针设进请求；视图里按秘密键只显示有没有设置。同上，建会话装配时读一次
+            {"job.probe.headerName", "", "P3-3", "新会话", false},
+            {"job.probe.headerValue", "", "P3-3", "新会话", false},
             // ===== 2026-12-27 P0-3 功能 B：会话短时审批窗口（默认关闭、名单默认空） =====
             // 每次用户批准默认询问时现读配置，所以是「立即」；名单只能写在配置里，模型在工具参数里给不了
             {"permission.window.enabled", "false", "P0-3B", "立即", false},
@@ -311,11 +314,11 @@ public final class FeatureFlags {
     /** 清除全部会话覆盖（config 重载/新会话时失效相关缓存） */
     public void clearOverrides() { overrides.clear(); }
 
-    /** 值是秘密的键：最后一段是 key / token / apikey，或以 password / passwd / secret 结尾，或带 credential。
+    /** 值是秘密的键：最后一段是 key / token / apikey / headerValue，或以 password / passwd / secret 结尾，或带 credential。
      *  maxTokens、tokenBudget 这类额度键不算（它们是数量，不是凭据） */
     static boolean secretKey(String key) {
         String last = key.substring(key.lastIndexOf('.') + 1).toLowerCase(java.util.Locale.ROOT);
-        return last.equals("key") || last.equals("token") || last.equals("apikey") || last.contains("credential")
+        return last.equals("key") || last.equals("token") || last.equals("apikey") || last.equals("headervalue") || last.contains("credential")
                 || last.endsWith("password") || last.endsWith("passwd") || last.endsWith("secret");
     }
 

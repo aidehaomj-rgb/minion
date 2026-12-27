@@ -14,6 +14,7 @@ import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.Locale;
@@ -24,23 +25,34 @@ import java.util.regex.Pattern;
  * 基于 JDK HttpURLConnection 的默认探针。地址只来自配置（job.probe.urlTemplate），模型给不了；
  * 只发 GET、不跟随重定向、响应最多读 64KB。提供方报告的失败、未知值和一切查询异常都算 unverifiable：
  * 失败不代表没有副作用，交给人判断。
+ * 宿主可以在配置里给一个固定鉴权请求头（job.probe.headerName / headerValue，P3-3）：每次请求带一次。它的值是敏感凭证，
+ * 这个类里没有任何地方把它写进返回字段、异常文本或日志；查询失败一律是固定的短原因码。
  */
 public final class HttpExternalJobProbe implements ExternalJobProbe {
     static final String PLACEHOLDER="{externalInstanceId}";
     static final int MAX_BODY_BYTES=64*1024;
     private static final Pattern SAFE_FIELD=Pattern.compile("[A-Za-z0-9_-]{1,64}");
+    private static final Pattern SAFE_HEADER_NAME=Pattern.compile("[A-Za-z0-9-]{1,64}");
+    private static final int MAX_HEADER_VALUE_CHARS=512;
+    /** 不许由配置覆盖的请求头（不分大小写）：由 JDK 自己管，或者会改变连接行为 */
+    private static final Set<String> FORBIDDEN_HEADER_NAMES=Collections.unmodifiableSet(new LinkedHashSet<String>(Arrays.asList(
+            "host","content-length","connection","transfer-encoding","upgrade","proxy-connection")));
     private final String urlTemplate;
     private final int timeoutMs;
     private final String statusField;
     private final Set<String> doneValues,runningValues,notStartedValues;
+    /** 宿主配置的固定鉴权请求头；两头都空 = 不带 */
+    private final String headerName,headerValue;
 
     private HttpExternalJobProbe(String urlTemplate,int timeoutMs,String statusField,
-                                 Set<String> doneValues,Set<String> runningValues,Set<String> notStartedValues){
+                                 Set<String> doneValues,Set<String> runningValues,Set<String> notStartedValues,
+                                 String headerName,String headerValue){
         this.urlTemplate=urlTemplate;this.timeoutMs=timeoutMs;this.statusField=statusField;
         this.doneValues=doneValues;this.runningValues=runningValues;this.notStartedValues=notStartedValues;
+        this.headerName=headerName;this.headerValue=headerValue;
     }
 
-    /** 配置不满足（开关关、模板空 / 缺占位符 / 不是 http(s)、状态字段名不安全）时返回 null：功能保持关闭。 */
+    /** 配置不满足（开关关、模板空 / 缺占位符 / 不是 http(s)、状态字段名不安全、鉴权请求头配得不合规）时返回 null：功能保持关闭。 */
     public static HttpExternalJobProbe fromConfig(Config config){
         if(config==null||!config.jobProbeEnabled())return null;
         String template=config.jobProbeUrlTemplate();
@@ -48,8 +60,25 @@ public final class HttpExternalJobProbe implements ExternalJobProbe {
         if(template.isEmpty()||!template.contains(PLACEHOLDER)||webUrl(template.replace(PLACEHOLDER,"https"))==null)return null;
         String field=config.jobProbeStatusField();
         if(!SAFE_FIELD.matcher(field).matches())return null;
+        String headerName=config.jobProbeHeaderName(),headerValue=config.jobProbeHeaderValue();
+        // 只配了值、没配名字：不知道该放到哪个头上，不装配。两头都空 = 不带请求头，照旧装配
+        if(headerName.isEmpty()){if(!headerValue.isEmpty())return null;}
+        else if(!validHeader(headerName,headerValue))return null;
         return new HttpExternalJobProbe(template,config.jobProbeTimeoutMs(),field,
-                values(config.jobProbeDoneValues()),values(config.jobProbeRunningValues()),values(config.jobProbeNotStartedValues()));
+                values(config.jobProbeDoneValues()),values(config.jobProbeRunningValues()),values(config.jobProbeNotStartedValues()),
+                headerName,headerValue);
+    }
+
+    /** 配置的固定请求头合不合法：名字是 [A-Za-z0-9-]{1,64} 且不在禁止名单里；值非空（不只空白）、不超过 512 个字符、不含 ISO 控制字符 */
+    private static boolean validHeader(String name,String value){
+        if(!SAFE_HEADER_NAME.matcher(name).matches()||FORBIDDEN_HEADER_NAMES.contains(name.toLowerCase(Locale.ROOT)))return false;
+        if(value.trim().isEmpty()||value.length()>MAX_HEADER_VALUE_CHARS)return false;
+        for(int at=0;at<value.length();){
+            int cp=value.codePointAt(at);
+            if(Character.isISOControl(cp))return false;
+            at+=Character.charCount(cp);
+        }
+        return true;
     }
 
     @Override public Result probe(String externalInstanceId,String jobKind){
@@ -68,6 +97,7 @@ public final class HttpExternalJobProbe implements ExternalJobProbe {
             connection.setUseCaches(false);
             connection.setRequestProperty("Accept","application/json");
             connection.setRequestProperty("Connection","close");
+            if(!headerName.isEmpty())connection.setRequestProperty(headerName,headerValue);   // 宿主配置的固定鉴权请求头，只设一次
             int code=connection.getResponseCode();
             if(code<200||code>=300)return Result.unverifiable("http_"+code,System.currentTimeMillis());
             byte[] body=readBounded(connection.getInputStream(),MAX_BODY_BYTES);

@@ -14,7 +14,8 @@ public interface ExternalJobProbe {
      */
     Result probe(String externalInstanceId,String jobKind);
 
-    /** 不可变。providerState 是提供方自己的状态原文（最多 80 个字符，没有就是空串），只给人看，不参与判定。 */
+    /** 不可变。providerState 是提供方自己的状态原文，只给人看、不参与判定：去掉了 ISO 控制字符、双向文本和零宽字符，
+     *  再去掉首尾空白，最多 80 个字符（没有就是空串）。 */
     final class Result {
         public static final int MAX_PROVIDER_STATE_CHARS=80;
         public final String state,providerState,reason;
@@ -37,11 +38,24 @@ public interface ExternalJobProbe {
 
         private static String clip(String text){
             if(text==null)return "";
-            String trimmed=text.trim();
+            StringBuilder kept=new StringBuilder(text.length());
+            for(int at=0;at<text.length();){
+                int cp=text.codePointAt(at);
+                at+=Character.charCount(cp);
+                if(!invisible(cp))kept.appendCodePoint(cp);
+            }
+            String trimmed=kept.toString().trim();
             if(trimmed.length()<=MAX_PROVIDER_STATE_CHARS)return trimmed;
             int end=MAX_PROVIDER_STATE_CHARS;
             if(Character.isHighSurrogate(trimmed.charAt(end-1)))end--;
             return trimmed.substring(0,end);
+        }
+
+        /** 不该回给人的字符：ISO 控制字符（U+0000 到 U+001F、U+007F 到 U+009F），以及 U+200B 到 U+200F、U+202A 到 U+202E、
+         *  U+2060 到 U+2064、U+2066 到 U+2069、U+FEFF——零宽的看不见，双向文本会改变后面文字的显示顺序 */
+        private static boolean invisible(int cp){
+            if(Character.isISOControl(cp))return true;
+            return cp>=0x200B&&cp<=0x200F||cp>=0x202A&&cp<=0x202E||cp>=0x2060&&cp<=0x2064||cp>=0x2066&&cp<=0x2069||cp==0xFEFF;
         }
     }
 }

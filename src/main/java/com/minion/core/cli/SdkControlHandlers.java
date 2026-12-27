@@ -294,7 +294,7 @@ public final class SdkControlHandlers {
             JsonObject props = new JsonObject();
             for (String key : config.keysWithPrefix("")) {
                 String value = config.get(key, "");
-                if (key.toLowerCase().matches(".*(key|token|secret|password).*") && !value.isEmpty())
+                if (key.toLowerCase().matches(".*(key|token|secret|password|headervalue).*") && !value.isEmpty())
                     value = "***";
                 props.addProperty(key, value);
             }
