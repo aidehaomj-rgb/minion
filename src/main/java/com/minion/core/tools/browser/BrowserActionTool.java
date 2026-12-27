@@ -1358,7 +1358,11 @@ public class BrowserActionTool implements Tool {
         }
         if(patch.get("name")==null&&created){
             merged.name=pageForDefaults(s,true).trim();
-            if(merged.name.isEmpty())merged.name=hostLabel(merged.origins.get(0));
+            // 回退看的第一份源：当前页面推出来的，或者补丁里带的（并进来的那一句在下面按字段顺序走，这时还没轮到）；两处都没有就留着空名字，交给 BrowserSite.problems 报错
+            if(merged.name.isEmpty()){
+                List<String> first=merged.origins.isEmpty()?stringList(patch,"origins"):merged.origins;
+                if(first!=null&&!first.isEmpty())merged.name=hostLabel(first.get(0));
+            }
             changed.add("name");
         }
         if(given(patch,"name")){merged.name=str(patch,"name");changed.add("name");}
