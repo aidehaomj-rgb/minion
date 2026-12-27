@@ -569,6 +569,7 @@ public class BrowserActionTool implements Tool {
         }
         // 审计（内网浏览器方案 BR8）：一次调用一行摘要；被站点策略 / 危险动作挡下的也记（ok=false）。记的是实际执行的那一份参数
         BrowserAudit.note(manager,confirmGate,actualTarget?auditUrl(args,actual,session):auditedUrl(session,args),name(),executed[0],out.ok);
+        if(closedLoopConfig().targetPathEnabled)out=augmentTargetPathAndCode(session,args,earlyAction,out);
         return out;
     }
 
@@ -985,6 +986,7 @@ public class BrowserActionTool implements Tool {
     }
     private ToolResult onPage(BrowserSession s,JsonObject a,final long[] truthCursor)throws Exception {
         String action=text(a,"action").toLowerCase(Locale.ROOT),selector=text(a,"selector"),frame=text(a,"frameSelector");
+        if("click".equals(action)&&ToolArguments.bool(a,"allowCoordinate",false))return coordinateFallbackClick(s,a);
         BrowserReliability r=s.reliability();
         if("network_idle".equals(action))return ToolResult.success(s.waitForNetworkIdle(siteOrLegacy(a,action,s,15000),800));
         if(action.startsWith("xy_")){
@@ -1688,6 +1690,83 @@ public class BrowserActionTool implements Tool {
         out.addProperty("followed",true);
         return out;
     }
+    /** P1-3：targetPathEnabled=true 时给定位/动作 JSON 回执补 targetPath、给失败回执补 errorCode（保留原中文文本于 message 或原文内）。 */
+    private ToolResult augmentTargetPathAndCode(BrowserSession s,JsonObject a,String action,ToolResult out){
+        if(out==null)return null;
+        JsonObject obj=null;
+        try{if(out.output!=null&&out.output.trim().startsWith("{")){com.google.gson.JsonElement el=JsonParser.parseString(out.output);if(el.isJsonObject())obj=el.getAsJsonObject();}}catch(RuntimeException ignored){}
+        if(!out.ok){
+            String code=TargetPathSupport.classifyErrorCode(out.output==null?"":out.output,obj);
+            if(code.isEmpty())return out;
+            JsonObject body=obj!=null?obj:new JsonObject();
+            if(obj==null)body.addProperty("message",out.output==null?"":out.output);
+            body.addProperty("errorCode",code);
+            if(!body.has("code"))body.addProperty("code",code);
+            try{if(!text(a,"selector").isEmpty())body.add("targetPath",TargetPathSupport.probeTargetPath(s,text(a,"frameSelector"),text(a,"selector"),text(a,"ref")));}catch(RuntimeException ignored){}
+            return out.noSideEffect?ToolResult.errorWithoutSideEffects(body.toString()):ToolResult.error(body.toString());
+        }
+        if(obj!=null){
+            try{obj.add("targetPath",TargetPathSupport.probeTargetPath(s,text(a,"frameSelector"),text(a,"selector"),text(a,"ref")));return ToolResult.success(obj.toString());}
+            catch(RuntimeException ignored){return out;}
+        }
+        return out;
+    }
+
+    /** P1-3 坐标兜底：必须 coordinateFallbackEnabled=true + allowCoordinate=true + userConfirmed/ConfirmGate 确认 + epoch/页签核验 + 危险确认，才走既有 xy_click 通道。 */
+    private ToolResult coordinateFallbackClick(BrowserSession s,JsonObject a){
+        if(!closedLoopConfig().coordinateFallbackEnabled){
+            JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","coordinateFallbackDisabled");
+            err.addProperty("message","coordinateFallbackEnabled 开关未开启，坐标兜底已拒绝，未执行任何点击");return ToolResult.errorWithoutSideEffects(err.toString());
+        }
+        try{
+            long expectedEpoch=epochArg(a,"expectedObservationEpoch");
+            if(expectedEpoch>0&&expectedEpoch!=s.observationEpoch()){
+                JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","stale");
+                err.addProperty("message","expectedObservationEpoch 已过期（期望 "+expectedEpoch+"，当前 "+s.observationEpoch()+"），坐标兜底未执行");return ToolResult.errorWithoutSideEffects(err.toString());
+            }
+            String expectTab=text(a,"expectTargetId").trim();
+            if(!expectTab.isEmpty()&&!expectTab.equals(s.currentTabId())){
+                JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","cross_tab_refused");
+                err.addProperty("message","页签绑定已变化，坐标兜底未执行");return ToolResult.errorWithoutSideEffects(err.toString());
+            }
+            Double x=numArg(a,"x"),y=numArg(a,"y");
+            if(x==null||y==null){
+                JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","invalid_coordinate");
+                err.addProperty("message","坐标兜底必须提供数字标量 x 与 y");return ToolResult.errorWithoutSideEffects(err.toString());
+            }
+            if(!ToolArguments.bool(a,"userConfirmed",false)){
+                JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","confirmation_required");
+                err.addProperty("message","坐标兜底写动作必须用户明确确认（userConfirmed=true 且确认卡同意），禁止未确认盲点");return ToolResult.errorWithoutSideEffects(err.toString());
+            }
+            if(confirmGate==null){
+                JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","confirmation_unavailable");
+                err.addProperty("message","当前会话没有确认通道，坐标兜底不执行");return ToolResult.errorWithoutSideEffects(err.toString());
+            }
+            if(!confirmGate.check(BrowserDanger.card("坐标兜底点击 ("+x+", "+y+")"),new JsonObject())){
+                JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","confirmation_rejected");
+                err.addProperty("message","坐标兜底未获确认卡放行，未执行点击");return ToolResult.errorWithoutSideEffects(err.toString());
+            }
+            JsonObject target=s.visualTarget(a);
+            guardDangerousCoordinate(s,a,target);
+            JsonObject result=s.visualAction("xy_click",a);
+            JsonObject body=result!=null?result:new JsonObject();
+            JsonObject evidence=new JsonObject();
+            evidence.addProperty("x",x);evidence.addProperty("y",y);
+            evidence.addProperty("observationEpoch",s.observationEpoch());
+            evidence.addProperty("expectedObservationEpoch",expectedEpoch);
+            if(target!=null){for(String k:new String[]{"observationId","pageVersion","snapshotVersion"})if(target.has(k))evidence.add(k,target.get(k));}
+            evidence.addProperty("basis","allowCoordinate + coordinateFallbackEnabled + ConfirmGate + danger check + epoch/tab binding");
+            body.add("coordinateEvidence",evidence);
+            if(closedLoopConfig().targetPathEnabled)body.add("targetPath",TargetPathSupport.probeTargetPath(s,text(a,"frameSelector"),text(a,"selector"),text(a,"ref")));
+            return outcome(body);
+        }catch(Exception e){return errorResult(e);}
+    }
+
+    private static Double numArg(JsonObject a,String key){
+        if(!a.has(key)||!a.get(key).isJsonPrimitive())return null;
+        try{double v=a.get(key).getAsDouble();return Double.isNaN(v)||Double.isInfinite(v)?null:Double.valueOf(v);}catch(RuntimeException e){return null;}
+    }
+
     /** P1-2：开关关闭时原样返回原 JSON（不增删任何键），开启时附加与 guid 绑定的 fileReceipt 子对象。 */
     private JsonObject withDownloadFileReceipt(BrowserSession s,JsonObject a,JsonObject dOut){
         if(!closedLoopConfig().fileReceiptEnabled||dOut==null)return dOut;

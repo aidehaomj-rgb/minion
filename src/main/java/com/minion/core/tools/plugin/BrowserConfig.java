@@ -208,6 +208,10 @@ public class BrowserConfig {
     public int fileHashLimitMb = 20;
     public int fileStableWindowMs = 300;
 
+    /** P1-3 跨 frame/Shadow TargetPath 与显式 errorCode（默认关）；坐标兜底开关（默认关）。 */
+    public boolean targetPathEnabled = false;
+    public boolean coordinateFallbackEnabled = false;
+
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
     public BrowserConfig copy() {
         BrowserConfig c = new BrowserConfig();
@@ -276,6 +280,8 @@ public class BrowserConfig {
         c.fileReceiptEnabled = fileReceiptEnabled;
         c.fileHashLimitMb = fileHashLimitMb;
         c.fileStableWindowMs = fileStableWindowMs;
+        c.targetPathEnabled = targetPathEnabled;
+        c.coordinateFallbackEnabled = coordinateFallbackEnabled;
         return c;
     }
 
@@ -347,6 +353,8 @@ public class BrowserConfig {
         this.fileReceiptEnabled = other.fileReceiptEnabled;
         this.fileHashLimitMb = other.fileHashLimitMb;
         this.fileStableWindowMs = other.fileStableWindowMs;
+        this.targetPathEnabled = other.targetPathEnabled;
+        this.coordinateFallbackEnabled = other.coordinateFallbackEnabled;
         publishGlobals();
     }
 
