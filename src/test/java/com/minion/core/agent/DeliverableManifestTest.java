@@ -78,6 +78,17 @@ public class DeliverableManifestTest {
             loop = new AgentLoop(llm, registry, new SystemPromptBuilder(null), gate, ui, null, ws, Session.create(ws.workDir(), "fake"));
             loop.roundLimit = 10;
         }
+        /** 会话没有工作区目录的那一支（Session.workDir 是空串）：loop 的工作区照旧是临时目录，只有会话自己没有 workDir。 */
+        Rig(Path root, boolean manifestOn, boolean ledgerOn, String sessionWorkDir) {
+            this.root = root;
+            Workspace ws = new Workspace(root.toString());
+            cfg = Config.load(root.resolve("cfg"));
+            if (manifestOn) cfg.set(SWITCH, "true");
+            if (ledgerOn) cfg.set("cost.ledger.enabled", "true");
+            ConfirmGate gate = new ConfirmGate(cfg, new FakeConfirmUi(ConfirmUi.Decision.APPROVE));
+            loop = new AgentLoop(llm, registry, new SystemPromptBuilder(null), gate, ui, null, ws, Session.create(sessionWorkDir, "fake"));
+            loop.roundLimit = 10;
+        }
     }
 
     private static final class RecordingUi implements AgentUi {
@@ -87,6 +98,12 @@ public class DeliverableManifestTest {
 
     private Rig newRig(String folder, boolean manifestOn, boolean ledgerOn) throws Exception {
         Rig rig = new Rig(tmp.newFolder(folder).toPath(), manifestOn, ledgerOn);
+        loops.add(rig.loop);
+        return rig;
+    }
+
+    private Rig newRigWithoutSessionWorkDir(String folder) throws Exception {
+        Rig rig = new Rig(tmp.newFolder(folder).toPath(), true, false, "");
         loops.add(rig.loop);
         return rig;
     }
@@ -830,6 +847,445 @@ public class DeliverableManifestTest {
             remover.waitFor();
         }
         Files.deleteIfExists(link);
+    }
+
+    // ==================== 补丁（四处收尾）：辅助 ====================
+
+    private static ToolCall call(String id, String tool) {
+        ToolCall call = new ToolCall();
+        call.id = id;
+        call.name = tool;
+        call.arguments = "{}";
+        return call;
+    }
+
+    /** 固定返回一段文本的测试工具（返回超过 8000 字符的结果时，进历史之前会被截短） */
+    private static Tool fixedOutputTool(final String name, final String output) {
+        return new Tool() {
+            @Override public String name() { return name; }
+            @Override public String description() { return "测试用：返回一段固定的工具结果"; }
+            @Override public JsonObject schema() {
+                return SchemaGenerator.objectSchema("返回固定结果的测试工具", new String[0], new String[0]);
+            }
+            @Override public ToolResult execute(JsonObject args) { return ToolResult.success(output); }
+            @Override public boolean isReadOnly(JsonObject args) { return true; }
+            @Override public boolean isDestructive(JsonObject args) { return false; }
+        };
+    }
+
+    /** 会话历史里某个工具的结果正文（没进历史就断言失败） */
+    private static String resultInHistory(AgentLoop loop, String tool) {
+        String content = null;
+        for (Message m : loop.session.messages)
+            if (m.role == Message.Role.TOOL && tool.equals(m.name)) content = m.content;
+        assertNotNull("「" + tool + "」的结果没进会话历史", content);
+        return content;
+    }
+
+    /** 进历史的是截短之后的那一份：比全文短、带省略提示、不再是完整 JSON */
+    private static void assertTruncated(String inHistory, String full) {
+        assertTrue("这份结果要超过外置阈值才谈得上截短", full.length() > 8000);
+        assertTrue("进历史的应当是截短之后的那一份", inHistory.length() < full.length() && inHistory.contains("中间省略"));
+        try {
+            new JsonParser().parse(inHistory);
+            fail("截短之后的文本不该还是完整 JSON");
+        } catch (RuntimeException expectedNotJson) { }
+    }
+
+    /** 照 FileReceiptSupport.uploadFileItem 的真实形状：每个文件自己的一份 path / size / terminalState / sha256 */
+    private static JsonObject uploadFileItem(String path, long size, String sha256) {
+        JsonObject item = new JsonObject();
+        item.addProperty("path", path);
+        item.addProperty("hashInterrupted", false);
+        item.addProperty("hashSkipped", sha256.isEmpty());
+        item.addProperty("size", size);
+        item.addProperty("mtime", 1700000000000L);
+        item.addProperty("sizeStable", true);
+        item.addProperty("terminalState", "completed");
+        item.addProperty("reason", "ok");
+        item.addProperty("sha256", sha256);
+        item.addProperty("scope", "page_receipt_not_server_content_hash");
+        return item;
+    }
+
+    /** 照 FileReceiptSupport.uploadReceipt 的真实形状：顶层 path / size / terminalState 是第一个文件的，多文件时顶层 sha256 是空串 */
+    private static JsonObject uploadResult(JsonArray files) {
+        JsonObject first = files.get(0).getAsJsonObject();
+        boolean single = files.size() == 1;
+        JsonObject r = new JsonObject();
+        r.addProperty("path", first.get("path").getAsString());
+        r.addProperty("hashInterrupted", false);
+        r.addProperty("fileCount", files.size());
+        r.addProperty("hashFileCount", files.size());
+        r.add("files", files);
+        r.addProperty("size", first.get("size").getAsLong());
+        r.addProperty("mtime", 1700000000000L);
+        r.addProperty("sizeStable", true);
+        r.addProperty("terminalState", first.get("terminalState").getAsString());
+        r.addProperty("sha256", single ? first.get("sha256").getAsString() : "");
+        r.addProperty("hashSkipped", !single);
+        r.addProperty("reason", single ? "ok" : "see_files_array");
+        JsonObject o = new JsonObject();
+        o.addProperty("status", "passed");
+        o.add("fileReceipt", r);
+        return o;
+    }
+
+    private static JsonObject fileResultWithout(String path, String key) {
+        JsonObject o = fileResult(path);
+        o.getAsJsonObject("fileReceipt").remove(key);
+        return o;
+    }
+
+    private static void assertFile(com.google.gson.JsonElement item, String path, long size, String sha256, String terminalState) {
+        JsonObject file = item.getAsJsonObject();
+        assertEquals(set("kind", "path", "size", "sha256", "terminalState"), keys(file));
+        assertEquals("file", file.get("kind").getAsString());
+        assertEquals(path, file.get("path").getAsString());
+        assertEquals(size, file.get("size").getAsLong());
+        assertEquals(sha256, file.get("sha256").getAsString());
+        assertEquals(terminalState, file.get("terminalState").getAsString());
+    }
+
+    private static void assertCitation(com.google.gson.JsonElement item, String citationId, String sourceId) {
+        JsonObject citation = item.getAsJsonObject();
+        assertEquals(set("kind", "citationId", "sourceId", "quoteHash"), keys(citation));
+        assertEquals("citation", citation.get("kind").getAsString());
+        assertEquals(citationId, citation.get("citationId").getAsString());
+        assertEquals(sourceId, citation.get("sourceId").getAsString());
+        assertEquals(QUOTE_SHA, citation.get("quoteHash").getAsString());
+    }
+
+    /** 一个目录下子目录的名字（不跟随链接） */
+    private static Set<String> directoryNames(Path dir) throws IOException {
+        Set<String> names = new TreeSet<String>();
+        try (Stream<Path> list = Files.list(dir)) {
+            for (Iterator<Path> it = list.iterator(); it.hasNext(); ) {
+                Path p = it.next();
+                if (Files.isDirectory(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)) names.add(p.getFileName().toString());
+            }
+        }
+        return names;
+    }
+
+    private static List<String> directoriesNamed(Path root, String name) throws IOException {
+        List<String> found = new ArrayList<String>();
+        try (Stream<Path> walk = Files.walk(root)) {
+            for (Iterator<Path> it = walk.iterator(); it.hasNext(); ) {
+                Path p = it.next();
+                if (Files.isDirectory(p, java.nio.file.LinkOption.NOFOLLOW_LINKS) && name.equals(p.getFileName().toString()))
+                    found.add(p.toString());
+            }
+        }
+        return found;
+    }
+
+    // ==================== 补丁（四处收尾）：用例 ====================
+
+    @Test public void citationsResultLongerThanEightThousandCharsIsRecordedFromTheFullText() throws Exception {
+        Rig rig = newRig("ws-long-citations", true, false);
+        JsonArray citations = new JsonArray();
+        for (int i = 0; i < 12; i++) {
+            JsonObject c = citation("cit-long-" + i, "docs/long/" + i + ".md");
+            StringBuilder snippet = new StringBuilder();
+            while (snippet.length() < 600) snippet.append("BODY_知识片段原文_").append(i).append('_');
+            c.addProperty("snippet", snippet.toString());
+            citations.add(c);
+        }
+        String full = citationsResult(citations).toString();
+        rig.registry.register(fixedOutputTool("LongKnowledge", full));
+        rig.llm.addTurnWithTools(Collections.singletonList(call("call-long-citations", "LongKnowledge")), null);
+        rig.llm.addTurn("检索完成。");
+        rig.llm.stopStatuses.add("completed");
+        rig.loop.runUserTurn("查一下季度报表的出处");
+        assertTrue(rig.loop.lastTurnSucceeded());
+        assertTruncated(resultInHistory(rig.loop, "LongKnowledge"), full);
+
+        List<String> manifests = listManifests(rig.root);
+        assertEquals("回合结束自动导出一份", 1, manifests.size());
+        JsonObject manifest = JsonParser.parseString(read(rig.root.resolve("deliverables").resolve(manifests.get(0)))).getAsJsonObject();
+        assertEquals("截短之前按全文采，引用按前 10 条算", 10, manifest.get("itemCount").getAsInt());
+        assertEquals(10, manifest.getAsJsonArray("items").size());
+        assertEquals(10, rig.loop.session.deliverables().itemCount());
+        for (int i = 0; i < 10; i++)
+            assertCitation(manifest.getAsJsonArray("items").get(i), "cit-long-" + i, "docs/long/" + i + ".md");
+        for (int i = 10; i < 12; i++)
+            assertFalse("超过 10 条的引用不记: " + manifest, manifest.toString().contains("\"cit-long-" + i + "\""));
+        assertEquals(0, manifest.get("droppedCount").getAsInt());
+        assertFalse("片段原文不进清单", manifest.toString().contains("BODY_知识片段原文"));
+        assertTrue("导出成功不提醒", rig.ui.warnings.isEmpty());
+    }
+
+    @Test public void sqlReceiptAfterManyRowsIsRecordedFromTheFullText() throws Exception {
+        Rig rig = newRig("ws-long-sql", true, false);
+        JsonArray rows = new JsonArray();
+        for (int i = 0; i < 80; i++) {
+            JsonObject row = new JsonObject();
+            row.addProperty("id", i);
+            row.addProperty("password", ROW_SECRET + "_" + i);
+            row.addProperty("customer", "BODY_客户名称_不入清单_" + i + "_" + repeat('x'));
+            rows.add(row);
+        }
+        JsonObject big = sqlResult();   // 行数据在前，sqlHash / schemaHash 在末尾
+        big.add("rows", rows);
+        big.addProperty("returnedRows", 80);
+        String full = big.toString();
+        rig.registry.register(fixedOutputTool("LongSQLite", full));
+        rig.llm.addTurnWithTools(Collections.singletonList(call("call-long-sql", "LongSQLite")), null);
+        rig.llm.addTurn("查询完成。");
+        rig.llm.stopStatuses.add("completed");
+        rig.loop.runUserTurn("把客户表都查出来");
+        assertTrue(rig.loop.lastTurnSucceeded());
+        assertTruncated(resultInHistory(rig.loop, "LongSQLite"), full);
+
+        List<String> manifests = listManifests(rig.root);
+        assertEquals(1, manifests.size());
+        JsonObject manifest = JsonParser.parseString(read(rig.root.resolve("deliverables").resolve(manifests.get(0)))).getAsJsonObject();
+        assertEquals("截短之前按全文采，记下一条 sql", 1, manifest.get("itemCount").getAsInt());
+        JsonObject sql = manifest.getAsJsonArray("items").get(0).getAsJsonObject();
+        assertEquals(set("kind", "sqlHash", "schemaHash", "returnedRows", "truncated"), keys(sql));
+        assertEquals("sql", sql.get("kind").getAsString());
+        assertEquals(SQL_SHA, sql.get("sqlHash").getAsString());
+        assertEquals(SCHEMA_SHA, sql.get("schemaHash").getAsString());
+        assertEquals(80, sql.get("returnedRows").getAsInt());
+        assertFalse(sql.get("truncated").getAsBoolean());
+        assertFalse("行数据不进清单", manifest.toString().contains(ROW_SECRET));
+        assertFalse(manifest.toString().contains("BODY_客户名称"));
+        assertFalse(manifest.toString().contains(SQL_BODY));
+        assertTrue(rig.ui.warnings.isEmpty());
+    }
+
+    @Test public void resultsWithinTheLimitAreRecordedExactlyOnce() throws Exception {
+        String truth = businessTruthResult().toString(), one = oneCitation("cit-once").toString();
+        Rig viaTurn = newRig("ws-once-turn", true, false);
+        viaTurn.registry.register(fixedOutputTool("TruthTool", truth));
+        viaTurn.registry.register(fixedOutputTool("CiteTool", one));
+        viaTurn.llm.addTurnWithTools(Arrays.asList(call("call-truth", "TruthTool"), call("call-cite", "CiteTool")), null);
+        viaTurn.llm.addTurn("两样都拿到了。");
+        viaTurn.llm.stopStatuses.add("completed");
+        viaTurn.loop.runUserTurn("点一下并把出处找出来");
+        assertTrue(viaTurn.loop.lastTurnSucceeded());
+        assertEquals("没超过 8000 字符的结果原样进历史", truth, resultInHistory(viaTurn.loop, "TruthTool"));
+        assertEquals(one, resultInHistory(viaTurn.loop, "CiteTool"));
+
+        Rig fed = newRig("ws-once-fed", true, false);
+        feed(fed.loop, "TruthTool", businessTruthResult());
+        feed(fed.loop, "CiteTool", oneCitation("cit-once"));
+
+        assertEquals(2, itemCount(viaTurn));
+        assertEquals(2, itemCount(fed));
+        assertEquals("经真实回合采到的条目与直接喂进历史的一样多、逐条相同，不会被采两次",
+                itemsOf(fed).get("items"), itemsOf(viaTurn).get("items"));
+        assertEquals(2, itemsOf(viaTurn).getAsJsonArray("items").size());
+    }
+
+    @Test public void startNewSessionDropsThePreviousSessionsRecorder() throws Exception {
+        Rig rig = newRig("ws-new-session", true, false);
+        feedFourRealReceipts(rig);
+        assertEquals(4, rig.loop.session.deliverables().itemCount());
+        assertTrue("还没导出过", listManifests(rig.root).isEmpty());
+        String oldId = rig.loop.session.id;
+        assertNotNull(rig.loop.session.existingDeliverables());
+
+        rig.loop.startNewSession();   // /new 的生产入口
+        assertNotEquals(oldId, rig.loop.session.id);
+        assertTrue(rig.loop.session.messages.isEmpty());
+        assertNull("/new 之后上一个会话的记录器不再算这个会话的", rig.loop.session.existingDeliverables());
+
+        // 新会话里一个没有回执的回合：回合收尾不把上一个会话的条目导出来
+        rig.llm.addTurn("新的会话。");
+        rig.loop.runUserTurn("开始新的话题");
+        assertTrue(rig.loop.lastTurnSucceeded());
+        assertTrue("上一个会话的条目不在新会话里导出", listManifests(rig.root).isEmpty());
+        assertNull(rig.loop.session.existingDeliverables());
+
+        feed(rig.loop, "SQLite", sqlResult());
+        assertEquals("新会话只记新会话自己的", 1, rig.loop.session.deliverables().itemCount());
+        assertSame("同一个会话里一直是同一个记录器", rig.loop.session.existingDeliverables(), rig.loop.session.deliverables());
+
+        JsonObject reported = json(status(rig.cfg, rig.loop.session, statusArgs(true))).getAsJsonObject("deliverableManifest");
+        assertEquals(1, reported.get("itemCount").getAsInt());
+        JsonObject manifest = JsonParser.parseString(read(rig.root.resolve(reported.get("latestFile").getAsString()))).getAsJsonObject();
+        assertEquals("清单里的 session 是新会话号的哈希", sha256Hex(rig.loop.session.id).substring(0, 16), manifest.get("session").getAsString());
+        assertNotEquals("不是上一个会话号的哈希", sha256Hex(oldId).substring(0, 16), manifest.get("session").getAsString());
+        assertEquals(1, manifest.get("itemCount").getAsInt());
+        assertEquals(1, manifest.getAsJsonArray("items").size());
+        assertEquals("sql", manifest.getAsJsonArray("items").get(0).getAsJsonObject().get("kind").getAsString());
+        assertFalse("上一个会话的条目不带过来", manifest.toString().contains("act-0001"));
+        assertFalse(manifest.toString().contains(FILE_SHA));
+    }
+
+    @Test public void fileReceiptWithoutAPathIsNotRecorded() throws Exception {
+        Rig rig = newRig("ws-file-nopath", true, false);
+        // 下载还没落盘时的降级回执（FileReceiptSupport.downloadReceipt：文件为 null 或路径不允许）：path、sha256 都是空串
+        JsonObject degraded = fileResult("");
+        JsonObject r = degraded.getAsJsonObject("fileReceipt");
+        r.addProperty("size", 0L);
+        r.addProperty("sha256", "");
+        r.addProperty("terminalState", "unknown");
+        r.addProperty("sizeStable", false);
+        r.addProperty("hashSkipped", true);
+        r.addProperty("reason", "path_not_allowed");
+        feed(rig.loop, "BrowserAction", degraded);
+        // 一个文件都没有的上传回执：顶层 path 同样是空串
+        JsonObject none = fileResult("");
+        JsonObject empty = none.getAsJsonObject("fileReceipt");
+        empty.addProperty("scope", "page_receipt_not_server_content_hash");
+        empty.addProperty("fileCount", 0);
+        empty.addProperty("hashFileCount", 0);
+        empty.add("files", new JsonArray());
+        empty.addProperty("reason", "file_missing");
+        feed(rig.loop, "BrowserAction", none);
+        // 键缺失、为 null、只有空白：都算没有路径
+        feed(rig.loop, "BrowserAction", fileResultWithout("downloads/a.xlsx", "path"));
+        JsonObject nullPath = fileResult("downloads/a.xlsx");
+        nullPath.getAsJsonObject("fileReceipt").add("path", com.google.gson.JsonNull.INSTANCE);
+        feed(rig.loop, "BrowserAction", nullPath);
+        feed(rig.loop, "BrowserAction", fileResult("   "));
+        assertEquals("没有路径的文件回执一条都不记", 0, itemCount(rig));
+        assertEquals(0, rig.loop.session.deliverables().droppedCount());
+
+        feed(rig.loop, "BrowserAction", fileResult("downloads/b.xlsx"));
+        assertEquals("之后的正常回执照记", 1, itemCount(rig));
+        assertFile(itemsOf(rig).getAsJsonArray("items").get(0), "downloads/b.xlsx", 2048L, FILE_SHA, "completed");
+    }
+
+    @Test public void multiFileUploadReceiptIsRecordedPerFile() throws Exception {
+        Rig rig = newRig("ws-upload", true, false);
+        String shaA = repeat('a'), shaB = repeat('b');
+        Path outside = rig.root.getParent().resolve("elsewhere-customer-data").resolve("b.xlsx");   // 工作区外的绝对路径
+        JsonArray files = new JsonArray();
+        files.add(uploadFileItem("downloads/a.xlsx", 11L, shaA));
+        files.add(uploadFileItem(outside.toAbsolutePath().toString(), 22L, shaB));
+        JsonObject overLimit = uploadFileItem("downloads/c.xlsx", 33L, "");   // 超过大小上限没算哈希
+        overLimit.addProperty("reason", "size_limit");
+        files.add(overLimit);
+        JsonObject noState = uploadFileItem("downloads/d.xlsx", 44L, repeat('d'));
+        noState.remove("terminalState");                                      // 元素自己没有：取顶层的
+        files.add(noState);
+        JsonObject noHash = uploadFileItem("downloads/e.xlsx", 55L, repeat('e'));
+        noHash.remove("sha256");                                              // 缺失按空串
+        files.add(noHash);
+        JsonObject unknown = uploadFileItem("downloads/f.xlsx", 66L, repeat('f'));
+        unknown.addProperty("terminalState", "unknown");                      // 自己的状态优先于顶层的
+        files.add(unknown);
+        JsonObject result = uploadResult(files);
+        assertEquals("多文件时顶层的 sha256 是空串", "", result.getAsJsonObject("fileReceipt").get("sha256").getAsString());
+        assertEquals("downloads/a.xlsx", result.getAsJsonObject("fileReceipt").get("path").getAsString());
+        feed(rig.loop, "BrowserAction", result);
+
+        JsonObject manifest = itemsOf(rig);
+        assertEquals("每个文件各记一条", 6, manifest.get("itemCount").getAsInt());
+        JsonArray items = manifest.getAsJsonArray("items");
+        assertFile(items.get(0), "downloads/a.xlsx", 11L, shaA, "completed");
+        assertFile(items.get(1), "b.xlsx", 22L, shaB, "completed");
+        assertFile(items.get(2), "downloads/c.xlsx", 33L, "", "completed");
+        assertFile(items.get(3), "downloads/d.xlsx", 44L, repeat('d'), "completed");
+        assertFile(items.get(4), "downloads/e.xlsx", 55L, "", "completed");
+        assertFile(items.get(5), "downloads/f.xlsx", 66L, repeat('f'), "unknown");
+        int first = 0;
+        for (com.google.gson.JsonElement item : items)
+            if ("downloads/a.xlsx".equals(item.getAsJsonObject().get("path").getAsString())) first++;
+        assertEquals("不按顶层另记一条（顶层只有第一个文件的路径和空哈希）", 1, first);
+        assertEquals(0, manifest.get("droppedCount").getAsInt());
+        assertEquals(6, manifestOf(rig.cfg, rig.loop.session).get("itemCount").getAsInt());
+
+        JsonObject reported = json(status(rig.cfg, rig.loop.session, statusArgs(true))).getAsJsonObject("deliverableManifest");
+        assertEquals(6, reported.get("itemCount").getAsInt());
+        String text = read(rig.root.resolve(reported.get("latestFile").getAsString()));
+        for (String sha : new String[]{shaA, shaB, repeat('d'), repeat('f')}) assertTrue("清单里有它自己的哈希 " + sha, text.contains(sha));
+        assertFalse("没算出哈希的文件在清单里是空串", text.contains(repeat('e')));
+        assertFalse("工作区外的路径只留文件名", text.contains("elsewhere") || text.contains(":\\\\") || text.contains(":/"));
+    }
+
+    @Test public void multiFileUploadRecordsAtMostTenValidFiles() throws Exception {
+        Rig rig = newRig("ws-upload-cap", true, false);
+        JsonArray thirteen = new JsonArray();
+        for (int i = 0; i < 13; i++) thirteen.add(uploadFileItem("downloads/batch-" + i + ".xlsx", 100L + i, String.format("%064x", i)));
+        feed(rig.loop, "BrowserAction", uploadResult(thirteen));
+        JsonObject manifest = itemsOf(rig);
+        JsonArray items = manifest.getAsJsonArray("items");
+        assertEquals("一份上传回执最多记 10 个文件", 10, manifest.get("itemCount").getAsInt());
+        for (int i = 0; i < 10; i++)
+            assertFile(items.get(i), "downloads/batch-" + i + ".xlsx", 100L + i, String.format("%064x", i), "completed");
+        for (int i = 10; i < 13; i++)
+            assertFalse("第 " + (i + 1) + " 个文件不记: " + manifest, manifest.toString().contains("batch-" + i + ".xlsx"));
+        assertEquals("超过 10 个的那部分不算丢弃", 0, manifest.get("droppedCount").getAsInt());
+
+        // 元素不是对象、没有路径、size / sha256 / terminalState 取不出来的跳过，其余的照记
+        JsonArray mixed = new JsonArray();
+        mixed.add(uploadFileItem("downloads/mixed-1.xlsx", 1L, repeat('a')));
+        mixed.add(new JsonPrimitive("not-an-object"));
+        mixed.add(uploadFileItem("", 2L, repeat('b')));
+        JsonObject sizeIsString = uploadFileItem("downloads/mixed-2.xlsx", 3L, repeat('c'));
+        sizeIsString.addProperty("size", "3");
+        mixed.add(sizeIsString);
+        JsonObject noState = uploadFileItem("downloads/mixed-3.xlsx", 4L, repeat('d'));
+        noState.remove("terminalState");
+        mixed.add(noState);
+        JsonObject hashIsNumber = uploadFileItem("downloads/mixed-4.xlsx", 5L, repeat('e'));
+        hashIsNumber.addProperty("sha256", 5L);
+        mixed.add(hashIsNumber);
+        mixed.add(uploadFileItem("downloads/mixed-5.xlsx", 6L, repeat('f')));
+        JsonObject result = uploadResult(mixed);
+        result.getAsJsonObject("fileReceipt").remove("terminalState");   // 顶层也没有：没有状态的那个元素不记
+        feed(rig.loop, "BrowserAction", result);
+        JsonObject after = itemsOf(rig);
+        assertEquals(12, after.get("itemCount").getAsInt());
+        assertFile(after.getAsJsonArray("items").get(10), "downloads/mixed-1.xlsx", 1L, repeat('a'), "completed");
+        assertFile(after.getAsJsonArray("items").get(11), "downloads/mixed-5.xlsx", 6L, repeat('f'), "completed");
+        for (String notRecorded : new String[]{"mixed-2", "mixed-3", "mixed-4"})
+            assertFalse("不合法的元素不记 " + notRecorded + ": " + after, after.toString().contains(notRecorded));
+        assertEquals(0, after.get("droppedCount").getAsInt());
+    }
+
+    @Test public void singleFileReceiptsStillRecordOneEntryEach() throws Exception {
+        Rig rig = newRig("ws-file-single", true, false);
+        feed(rig.loop, "BrowserAction", fileResult("downloads/季度报表.xlsx"));
+        // 只有一个文件的上传回执：files 里就是它自己，记的还是这一个文件
+        JsonArray one = new JsonArray();
+        one.add(uploadFileItem("downloads/only.xlsx", 4096L, FILE_SHA));
+        JsonObject single = uploadResult(one);
+        assertEquals("单文件上传时顶层的 sha256 就是它自己的", FILE_SHA, single.getAsJsonObject("fileReceipt").get("sha256").getAsString());
+        feed(rig.loop, "BrowserAction", single);
+        // files 在但不是数组：照旧按顶层记一条
+        JsonObject notArray = uploadResult(one);
+        notArray.getAsJsonObject("fileReceipt").addProperty("path", "downloads/third.xlsx");
+        notArray.getAsJsonObject("fileReceipt").add("files", new JsonObject());
+        feed(rig.loop, "BrowserAction", notArray);
+
+        JsonArray items = itemsOf(rig).getAsJsonArray("items");
+        assertEquals(3, items.size());
+        assertFile(items.get(0), "downloads/季度报表.xlsx", 2048L, FILE_SHA, "completed");
+        assertFile(items.get(1), "downloads/only.xlsx", 4096L, FILE_SHA, "completed");
+        assertFile(items.get(2), "downloads/third.xlsx", 4096L, FILE_SHA, "completed");
+    }
+
+    @Test public void sessionWithoutWorkspaceDirKeepsFileNamesOnlyAndCannotExport() throws Exception {
+        Path cwd = java.nio.file.Paths.get("").toAbsolutePath();
+        Set<String> dirsBefore = directoryNames(cwd);
+        Rig rig = newRigWithoutSessionWorkDir("ws-no-workdir");
+        assertEquals("", rig.loop.session.workDir);
+        Path outside = tmp.newFolder("elsewhere-customer-data").toPath().resolve("customer-secret.xlsx");
+        feed(rig.loop, "BrowserAction", fileResult(outside.toAbsolutePath().toString()));
+
+        JsonArray items = itemsOf(rig).getAsJsonArray("items");
+        assertEquals(1, items.size());
+        assertFile(items.get(0), "customer-secret.xlsx", 2048L, FILE_SHA, "completed");
+        assertFalse("没有工作区目录可对照时绝对路径只留文件名", items.toString().contains("elsewhere"));
+
+        try {
+            status(rig.cfg, rig.loop.session, statusArgs(true));
+            fail("会话没有工作区目录时导不出清单，IOException 应当原样抛出");
+        } catch (IOException expected) {
+            assertTrue(expected.getMessage(), expected.getMessage().contains("工作区目录"));
+        }
+        assertEquals("", rig.loop.session.deliverables().latestFile());
+        assertEquals("没导出去的条目留着", 1, rig.loop.session.deliverables().freshSinceExport());
+
+        assertFalse(Files.exists(rig.root.resolve("deliverables")));
+        assertEquals("临时目录里没有建出 deliverables 目录", Collections.<String>emptyList(), directoriesNamed(tmp.getRoot().toPath(), "deliverables"));
+        assertEquals("没有在工作区之外的任何地方建目录", dirsBefore, directoryNames(cwd));
     }
 
     @Test public void defaultsAgreeInAllPlacesAndParameterStaysOutOfSchema() throws Exception {

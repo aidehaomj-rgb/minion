@@ -36,6 +36,7 @@ import java.util.stream.Stream;
 public final class SessionDeliverables {
     public static final int MAX_ITEMS = 200;
     public static final int MAX_CITATIONS_PER_RESULT = 10;
+    public static final int MAX_FILES_PER_RECEIPT = 10;
     public static final int KEEP_EXPORTED = 20;
 
     static final String FORMAT = "minion-deliverable-manifest-v1";
@@ -46,6 +47,7 @@ public final class SessionDeliverables {
     private static final Random RANDOM = new Random();
 
     private final Path workspaceRoot;
+    private final String sessionId;
     private final String sessionHash;
     private final LinkedHashMap<String, JsonObject> items = new LinkedHashMap<String, JsonObject>();
     private long droppedCount;
@@ -59,7 +61,13 @@ public final class SessionDeliverables {
             try { root = workspaceRoot.toAbsolutePath().normalize(); } catch (RuntimeException unusable) { root = null; }
         }
         this.workspaceRoot = root;
+        this.sessionId = sessionId;
         this.sessionHash = sessionId == null || sessionId.isEmpty() ? "" : sha256Hex(sessionId).substring(0, 16);
+    }
+
+    /** 记录器只属于建它时的那个会话号：/new 给同一个 Session 对象换了号之后，旧记录器就不再属于它。 */
+    public synchronized boolean belongsTo(String sessionId) {
+        return this.sessionId == null ? sessionId == null : this.sessionId.equals(sessionId);
     }
 
     /** 采集一条工具结果：只有以 { 开头、能解析成 JSON 对象的才看；形状不对、摘要字段缺失或类型不对的一律不记，绝不抛异常。 */
@@ -83,11 +91,16 @@ public final class SessionDeliverables {
 
             JsonObject file = object(root, "fileReceipt");
             if (file != null) {
-                String path = string(file, "path");
-                Long size = count(file, "size");
-                String sha256 = string(file, "sha256"), terminalState = string(file, "terminalState");
-                if (path != null && size != null && sha256 != null && terminalState != null)
-                    add(item("file", "path", displayPath(path), "size", size, "sha256", sha256, "terminalState", terminalState));
+                JsonArray uploaded = file.has("files") && file.get("files").isJsonArray() ? file.getAsJsonArray("files") : null;
+                if (uploaded != null) {
+                    recordUploadedFiles(file, uploaded);
+                } else {
+                    String path = string(file, "path");
+                    Long size = count(file, "size");
+                    String sha256 = string(file, "sha256"), terminalState = string(file, "terminalState");
+                    if (hasPath(path) && size != null && sha256 != null && terminalState != null)
+                        add(item("file", "path", displayPath(path), "size", size, "sha256", sha256, "terminalState", terminalState));
+                }
             }
 
             if (root.has("sqlHash") && root.has("schemaHash") && root.has("returnedRows")) {
@@ -117,6 +130,22 @@ public final class SessionDeliverables {
             }
         } catch (RuntimeException | StackOverflowError notAReceipt) {
             // 工具结果不是预期的形状（包括恶意深嵌套）：这一条不记，不影响回合
+        }
+    }
+
+    /** 多文件上传回执（顶层 path 只是第一个文件的、sha256 是空串）：不按顶层记，files 数组里前 {@link #MAX_FILES_PER_RECEIPT} 个合法的文件各记一条。
+     *  元素不是对象、没有路径，或 size / terminalState 取不出来的跳过；超出 10 个的部分不记，也不算丢弃。 */
+    private void recordUploadedFiles(JsonObject receipt, JsonArray files) {
+        int recorded = 0;
+        for (int i = 0; i < files.size() && recorded < MAX_FILES_PER_RECEIPT; i++) {
+            if (!files.get(i).isJsonObject()) continue;
+            JsonObject element = files.get(i).getAsJsonObject();
+            String path = string(element, "path");
+            Long size = count(element, "size");
+            String sha256 = stringOrEmpty(element, "sha256"), terminalState = ownOrElseTop(element, receipt, "terminalState");
+            if (!hasPath(path) || size == null || sha256 == null || terminalState == null) continue;
+            add(item("file", "path", displayPath(path), "size", size, "sha256", sha256, "terminalState", terminalState));
+            recorded++;
         }
     }
 
@@ -228,6 +257,21 @@ public final class SessionDeliverables {
 
     private static JsonObject object(JsonObject o, String key) {
         return o.has(key) && o.get(key).isJsonObject() ? o.getAsJsonObject(key) : null;
+    }
+
+    /** 回执里的路径得是个非空白的字符串：没有路径的（下载还没落盘的降级回执 path 是空串）不记。 */
+    private static boolean hasPath(String path) {
+        return path != null && !path.trim().isEmpty();
+    }
+
+    /** files 元素的 sha256：键缺失或是 null 按空串；类型不对返回 null（这个文件不记）。 */
+    private static String stringOrEmpty(JsonObject o, String key) {
+        return !o.has(key) || o.get(key).isJsonNull() ? "" : string(o, key);
+    }
+
+    /** files 元素自己的字符串；元素没有（键缺失或是 null）就取顶层的。 */
+    private static String ownOrElseTop(JsonObject element, JsonObject top, String key) {
+        return element.has(key) && !element.get(key).isJsonNull() ? string(element, key) : string(top, key);
     }
 
     /** 回执里的字符串字段：缺失、null、不是字符串都返回 null（调用方按「这一条不记」处理）。 */

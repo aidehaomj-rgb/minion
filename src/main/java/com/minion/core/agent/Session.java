@@ -213,11 +213,14 @@ public class Session {
         if (costLedger == null) costLedger = new com.minion.core.context.SessionCostLedger();
         return costLedger;
     }
-    /** P2-2 会话级交付物摘要清单（纯内存、不随会话 JSON 序列化；开关关闭时不会创建）。工作区根取 workDir，为空时传 null。 */
+    /** P2-2 会话级交付物摘要清单（纯内存、不随会话 JSON 序列化；开关关闭时不会创建）。工作区根取 workDir，为空时传 null。
+     *  记录器记着自己属于哪个会话号：/new 给同一个对象换了号之后，旧的不再算这个会话的，下次用到时重建。 */
     private transient com.minion.core.context.SessionDeliverables deliverables;
-    public com.minion.core.context.SessionDeliverables existingDeliverables() { return deliverables; }
+    public com.minion.core.context.SessionDeliverables existingDeliverables() {
+        return deliverables != null && deliverables.belongsTo(id) ? deliverables : null;
+    }
     public synchronized com.minion.core.context.SessionDeliverables deliverables() {
-        if (deliverables == null) {
+        if (existingDeliverables() == null) {
             java.nio.file.Path root = null;
             try { root = workDir == null || workDir.trim().isEmpty() ? null : java.nio.file.Paths.get(workDir); }
             catch (RuntimeException notAPath) { root = null; }

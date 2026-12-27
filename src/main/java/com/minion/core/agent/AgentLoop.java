@@ -1680,10 +1680,12 @@ public class AgentLoop {
                         consecutiveToolErrors++;
                     }
                 }
+                String fullToolOutput=ToolResult.outputForApi(result.output, emptyOutputPlaceholder);
+                String toolOutputForContext=outputStore.forContext(fullToolOutput,calls.get(i));
+                if(toolOutputForContext!=fullToolOutput&&deliverableManifestEnabled())
+                    session.deliverables().recordToolResult(fullToolOutput); // P2-2：被截短的用全文采一次（截短后不再是完整 JSON，采集挂点认不出它）
                 appendLive(Message.toolResult(
-                        calls.get(i).id, calls.get(i).name,
-                        outputStore.forContext(
-                                ToolResult.outputForApi(result.output, emptyOutputPlaceholder),calls.get(i)),result.ok));
+                        calls.get(i).id, calls.get(i).name, toolOutputForContext,result.ok));
                 reportTools.add(calls.get(i).name + " — " + (result.ok ? "成功" : "失败"));
                 ToolCall executed=calls.get(i);
                 adoptToolArtifacts(executed,result,owner);
