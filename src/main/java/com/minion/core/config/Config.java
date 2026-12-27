@@ -428,6 +428,11 @@ public class Config {
 
     /** P2-2 交付物摘要清单开关（默认 false，关闭时 status 输出与旧版逐字一致、不建 deliverables/ 目录；每次用时现读）。 */
     public boolean deliverableManifestEnabled() { return Boolean.parseBoolean(get("deliverable.manifest.enabled", "false")); }
+
+    /** P2-3 跨工具诊断 ring buffer 开关（默认 false；关闭时每次工具调用只多一次开关判断，不解析不分配；每次用时现读）。 */
+    public boolean diagnosticRingEnabled() { return Boolean.parseBoolean(get("diagnostic.ring.enabled", "false")); }
+    /** P2-3 诊断 ring buffer 容量（默认 256，解析不出来按 256，夹到 32..1024）；新建会话装配工具时读一次。 */
+    public int diagnosticRingCapacity() { return clampInt(get("diagnostic.ring.capacity", "256"), 256, 32, 1024); }
     public long costLedgerTokenWarn() { try { return Long.parseLong(get("cost.ledger.token.warn", "0").trim()); } catch (RuntimeException e) { return 0L; } }
 
     /** v2.4 §1.1 缓存打破检测（默认 true） */

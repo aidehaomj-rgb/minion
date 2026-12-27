@@ -408,6 +408,7 @@ final class ToolExecutor {
             if(externalReserved&&!result.ok)synchronized(agentLoop.externalOpenedThisTurn){agentLoop.externalOpenedThisTurn.remove(externalKey);}
             agentLoop.intentGate.noteResult(call.name, result.ok);
             DiagnosticLog.tool(call.name, elapsedMs(started), result.ok, result.output);
+            if(agentLoop.confirmGate!=null&&agentLoop.confirmGate.config()!=null&&agentLoop.confirmGate.config().diagnosticRingEnabled())com.minion.core.diagnostics.DiagnosticRingBuffer.global().record(call.name,elapsedMs(started),result.ok,result.output,agentLoop.session.id);
             List<FileEvidence> evidenceFiles=new ArrayList<FileEvidence>();
             List<java.nio.file.Path> evidenceTargets=new ArrayList<java.nio.file.Path>();
             if(result.ok) {

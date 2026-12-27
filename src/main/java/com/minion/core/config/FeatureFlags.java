@@ -194,6 +194,10 @@ public final class FeatureFlags {
             // ===== 2026-12-27 P2-2：交付物摘要清单（默认关闭，只记哈希与计数、不记正文） =====
             // 每条工具结果入历史、ContextTool status、回合收尾时都现读配置，所以是「立即」
             {"deliverable.manifest.enabled", "false", "P2-2", "立即", false},
+            // ===== 2026-12-28 P2-3：跨工具诊断 ring buffer（默认关闭，只存工具名 / 耗时 / 成败 / 错误码 / 会话哈希） =====
+            // 开关每次工具调用、每次 metrics-export 时现读，所以是「立即」；容量在新建会话装配工具时读，所以是「新会话」
+            {"diagnostic.ring.enabled", "false", "P2-3", "立即", false},
+            {"diagnostic.ring.capacity", "256", "P2-3", "新会话", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

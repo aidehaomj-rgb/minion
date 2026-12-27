@@ -259,7 +259,10 @@ final class ToolAssembler {
         registry.register(new CheckpointTool(checkpoints));
         registry.register(new DiagnosticsTool(manager.config, workspace, python, manager.jarDir,
                 manager.plugins == null ? null : manager.plugins.store().browserConfig()));
-        registry.register(new LogsTool(workspace));
+        // P2-3：开关开着才按配置调整进程级诊断 ring buffer 的容量（关着时什么都不做）
+        if (manager.config != null && manager.config.diagnosticRingEnabled())
+            com.minion.core.diagnostics.DiagnosticRingBuffer.configure(manager.config.diagnosticRingCapacity());
+        registry.register(new LogsTool(workspace, manager.config));
         registry.register(new UpdateTool(manager.jarDir));
         registry.register(new OpenUrlTool());
         // §3.9 WebFetch：默认纯公网（SSRF 基线）；内网模式开白名单（域名后缀/IP/CIDR，逐跳重定向校验）

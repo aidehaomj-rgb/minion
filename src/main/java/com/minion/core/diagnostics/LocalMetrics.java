@@ -174,6 +174,11 @@ public final class LocalMetrics {
     }
 
     public static Path exportTo(Path target) throws IOException {
+        return exportTo(target, false);
+    }
+
+    /** @param includeToolRing true 时附上进程级诊断 ring buffer（P2-3，只含工具调用的元数据）；读不读开关由调用方决定 */
+    public static Path exportTo(Path target, boolean includeToolRing) throws IOException {
         if (target.getParent() != null) Files.createDirectories(target.getParent());
         JsonObject report = new JsonObject();
         report.addProperty("schema_version", 1);
@@ -184,6 +189,7 @@ public final class LocalMetrics {
         for (String value : new String[]{"prompts", "model_output", "tool_arguments", "tool_output",
                 "task_ids", "urls", "file_paths", "credentials", "free_form_errors"}) excluded.add(value);
         report.add("excluded_fields", excluded);
+        if (includeToolRing) report.add("toolRing", DiagnosticRingBuffer.global().snapshotJson());
         String json = new GsonBuilder().setPrettyPrinting().create().toJson(report);
         Files.write(target, SecretRedactor.redact(json).getBytes(StandardCharsets.UTF_8));
         return target;

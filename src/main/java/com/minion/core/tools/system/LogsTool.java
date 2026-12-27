@@ -1,5 +1,6 @@
 package com.minion.core.tools.system;
 
+import com.minion.core.config.Config;
 import com.minion.core.tools.ToolArguments;
 
 import com.google.gson.JsonObject;
@@ -16,7 +17,10 @@ import java.util.Locale;
 /** 诊断日志查看与脱敏导出。 */
 public final class LogsTool implements Tool {
     private final Workspace workspace;
-    public LogsTool(Workspace workspace) { this.workspace = workspace; }
+    private final Config config;
+    public LogsTool(Workspace workspace) { this(workspace, null); }
+    /** @param config 用于读 diagnostic.ring.enabled；传 null 时 metrics-export 与旧版逐字一致（不带工具诊断 ring） */
+    public LogsTool(Workspace workspace, Config config) { this.workspace = workspace; this.config = config; }
     @Override public String name() { return "Logs"; }
     @Override public String description() { return "查看、聚类、导出或清理 Minion 脱敏诊断日志；cluster按本地错误模板聚合高频问题，不联网"; }
     @Override public JsonObject schema() { return SchemaGenerator.objectSchema("诊断日志", new String[]{"action", "lines", "path"}, new String[]{"action"}); }
@@ -42,9 +46,11 @@ public final class LogsTool implements Tool {
             Path target = exportTarget(value.isEmpty()
                     ? (metrics ? "minion-metrics.json" : "minion-support.log") : value);
             if (target == null) return ToolResult.error("日志与指标只能导出到当前工作区");
-            Path exported = metrics ? com.minion.core.diagnostics.LocalMetrics.exportTo(target)
+            boolean includeRing = metrics && config != null && config.diagnosticRingEnabled();
+            Path exported = metrics ? com.minion.core.diagnostics.LocalMetrics.exportTo(target, includeRing)
                     : DiagnosticLog.exportTo(target);
-            return ToolResult.success((metrics ? "脱敏指标" : "日志") + "已导出: " + exported);
+            return ToolResult.success((metrics ? "脱敏指标" : "日志") + "已导出: " + exported
+                    + (includeRing ? "（已含最近工具调用诊断 ring）" : ""));
         }
         if ("metrics".equals(action)) return ToolResult.success(
                 com.minion.core.diagnostics.LocalMetrics.summaryText());
