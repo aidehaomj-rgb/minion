@@ -172,7 +172,10 @@ public class BrowserActionTool implements Tool {
             + "备注是追加的：appendNote=\"一句话\"（或者 site.notes）会在 notes 末尾加一行带日期的备注，不覆盖旧的。"
             + "免确认的窄口子 quickNote=true（browser.siteQuickNoteEnabled）：只给已有档案（带 siteId）追加备注，而且当前页面就在这个档案的站点上，才不弹确认卡直接存——后台子 Agent 摸清了走法用它当场记下来；"
             + "请求里夹带别的字段（denyClickText / origins / 路径 / 选择器……）直接拒绝、不写盘；当前页面不在那个站点上时照旧要走确认。"
-            + "timeouts 是这个站点的默认超时（毫秒，1000–120000；键是动作名，或者 defaultLocatorMs 给所有定位 / 等待类动作兜底），动作没带 timeoutMs 时优先用它。";
+            + "timeouts 是这个站点的默认超时（毫秒，1000–120000；键是动作名，或者 defaultLocatorMs 给所有定位 / 等待类动作兜底），动作没带 timeoutMs 时优先用它。"
+            + "站点能力包（browser.siteManifestEnabled，默认关）：site_save 带 siteManifestPath=工作区里一个 .json 文件，用 browser.siteManifestPublicKey 离线验它的 RSA 签名，验过了才存；"
+            + "包的 site 里只认 id / name / entryUrl / notes / origins / paths / selectors / timeouts，其余字段忽略并回在 ignoredFields 里；带 login 或脚本、命令、凭据这类字段的包直接拒绝、不存。"
+            + "denyClickText 和 login 永远不从包里读；导入和手写的档案一样要在确认卡上同意（带 userConfirmed=true），不能和 site、quickNote、appendNote 同用。";
     /** 可复用流程（内网浏览器方案 BR16）：同上 */
     static final String FLOW_HELP = "流程：在一个站点上反复要做的同一串步骤，可以存成流程再跑。flow_list 列出；flow_get（flowId）看完整的一份；"
             + "flow_save（flow=一份流程：id / name / site / inputs / steps / outputs / notes，可以只带要改的字段 + flowId）新建 / 修改，一律要用户在确认卡上同意（先带 userConfirmed=true）。"
@@ -1313,13 +1316,20 @@ public class BrowserActionTool implements Tool {
     private ToolResult siteSave(BrowserSession s,JsonObject a)throws IOException {
         BrowserSiteStore store=s.sites();
         if(store==null)return ToolResult.error(NO_SITE_STORE);
+        // P2-1：带了 siteManifestPath = 从带签名的站点能力包导入（browser.siteManifestEnabled，默认关）。验签通过后拿到的补丁当作 site 交给下面原来那一段：
+        // 合并、校验、确认卡、写盘都是它——导入没有第二条写盘或确认的路。任何一步没过都在这里返回，档案目录不动
+        SiteManifest.Verified[] pack={null};
+        if(manifestAsked(a)){
+            ToolResult refused=siteManifestImport(a,store,pack);
+            if(refused!=null)return refused;
+        }
         boolean quick=ToolArguments.bool(a,"quickNote",false)&&cfg().siteQuickNoteEnabled;
         String appendNote=text(a,"appendNote").trim();
-        // site 可以不带：只带 appendNote 追加一句备注的时候用不着它
+        // site 可以不带：只带 appendNote 追加一句备注的时候用不着它（从能力包导入的时候用的是验过签的那份补丁）
         boolean hasSite=a.has("site")&&!a.get("site").isJsonNull();
-        if(hasSite&&!a.get("site").isJsonObject()||!hasSite&&appendNote.isEmpty()&&!quick)
+        if(hasSite&&!a.get("site").isJsonObject()||!hasSite&&pack[0]==null&&appendNote.isEmpty()&&!quick)
             return ToolResult.error("site_save 需要 site（一份档案的 JSON 对象：id / name / origins / entryUrl / notes / denyClickText / paths / selectors / login / timeouts，可以只带要改的字段；只追加一句备注可以不带它、只给 appendNote）");
-        JsonObject patch=hasSite?a.getAsJsonObject("site"):new JsonObject();
+        JsonObject patch=pack[0]!=null?pack[0].patch:hasSite?a.getAsJsonObject("site"):new JsonObject();
         String siteId=text(a,"siteId").trim(),patchId=str(patch,"id").trim();
         if(!siteId.isEmpty()&&!patchId.isEmpty()&&!siteId.equals(patchId))
             return ToolResult.error("site_save：site 里的 id（"+patchId+"）和 siteId（"+siteId+"）不一致；档案的 id 就是文件名，不能在这里改（要换显示的名字请带 siteId，只改 name）");
@@ -1386,6 +1396,10 @@ public class BrowserActionTool implements Tool {
         if(quick){out.addProperty("quickNote",true);out.addProperty("confirmed",!free);}
         out.add("changed",strings(changed));out.add("ignored",strings(ignored));
         out.add("site",siteJson(store.get(merged.id),store));
+        if(pack[0]!=null){
+            out.addProperty("manifestImport","ok");out.addProperty("siteId",merged.id);out.addProperty("verified",true);
+            out.add("appliedFields",strings(pack[0].appliedFields));out.add("ignoredFields",strings(pack[0].ignoredFields));
+        }
         if(free){
             String source=confirmGate==null?batchP2SessionId():confirmGate.sessionId();
             out.addProperty("sourceSession",source);
@@ -1393,6 +1407,62 @@ public class BrowserActionTool implements Tool {
             out.addProperty("hint","免确认追加的备注已经存下，下一次 status / ax_snapshot 就带它的摘要（摘要只取前 600 字，完整的用 site_get）");
         }else out.addProperty("hint","下一次 status / ax_snapshot 就带它的摘要；要改再带 siteId="+merged.id);
         return ok(out);
+    }
+    /** 能力包文件的上限：档案是说明文字，不是数据 dump */
+    private static final long MAX_SITE_MANIFEST_BYTES = 128 * 1024;
+    /** 这次 site_save 是不是要求从能力包导入：带了 siteManifestPath（非空白）。数组 / 对象也算要求——那是类型不对，不当成没带 */
+    private static boolean manifestAsked(JsonObject a){
+        JsonElement v=a.get("siteManifestPath");
+        return v!=null&&!v.isJsonNull()&&(!v.isJsonPrimitive()||!v.getAsString().trim().isEmpty());
+    }
+    /**
+     * P2-1：从能力包导入的检查，先查到的先报：开关 → 参数冲突 → 公钥 → 文件 → 包的格式 / 敏感字段 / 验签 / id。
+     * @return 拒绝回执；null = 通过，验过签的补丁放进 into[0]。开关关着不碰文件，公钥没配也不碰文件
+     */
+    private ToolResult siteManifestImport(JsonObject a,BrowserSiteStore store,SiteManifest.Verified[] into)throws IOException{
+        if(!cfg().siteManifestEnabled)return manifestRejected(SiteManifest.DISABLED,"站点能力包导入没有打开（tools.json 的 browser.siteManifestEnabled）");
+        JsonElement asked=a.get("siteManifestPath");
+        if(!asked.isJsonPrimitive()||!asked.getAsJsonPrimitive().isString())
+            return manifestRejected(SiteManifest.REJECTED,"siteManifestPath 要是字符串（工作区里一个 .json 能力包的路径）");
+        if(given(a,"site"))return manifestRejected(SiteManifest.REJECTED,"siteManifestPath 不能和 site 同用：要么从能力包导入，要么直接给 site");
+        if(ToolArguments.bool(a,"quickNote",false))return manifestRejected(SiteManifest.REJECTED,"从能力包导入不能带 quickNote：导入一律要在确认卡上同意");
+        if(!text(a,"appendNote").trim().isEmpty())return manifestRejected(SiteManifest.REJECTED,"siteManifestPath 不能和 appendNote 同用");
+        String publicKey=SiteManifest.publicKeyText(cfg().siteManifestPublicKey);
+        if(publicKey.isEmpty())return manifestRejected(SiteManifest.KEY_MISSING,"没有配验签的公钥（tools.json 的 browser.siteManifestPublicKey）");
+        SiteManifest.Verified verified;
+        try{verified=SiteManifest.load(readSiteManifest(asked.getAsString().trim()),publicKey);}
+        catch(SiteManifest.Rejected refused){return manifestRejected(refused.code,refused.getMessage());}
+        String siteId=text(a,"siteId").trim();
+        if(!siteId.isEmpty()&&!siteId.equals(verified.siteId()))
+            return manifestRejected(SiteManifest.REJECTED,"siteId 和能力包里的 id 不一致（档案的 id 就是文件名，导入不能在这里改）");
+        if(store.get(verified.siteId())==null&&!verified.patch.has("origins"))
+            return manifestRejected(SiteManifest.REJECTED,"新站点（档案库里还没有这个 id）的能力包要带 origins（至少一个 scheme://host[:port]）");
+        into[0]=verified;
+        return null;
+    }
+    /** 读工作区里的能力包文件。路径越界、是符号链接、不是普通文件、后缀不是 .json、超过 128KB、读不出来都按拒绝 */
+    private byte[] readSiteManifest(String raw)throws IOException,SiteManifest.Rejected{
+        if(workspace==null)throw new SiteManifest.Rejected(SiteManifest.REJECTED,"没有配置工作区：能力包要放在工作区里");
+        Path file;
+        try{file=path(raw);}
+        catch(InvalidPathException|IOException outside){throw new SiteManifest.Rejected(SiteManifest.REJECTED,"能力包文件要在工作区里");}
+        if(Files.isSymbolicLink(file))throw new SiteManifest.Rejected(SiteManifest.REJECTED,"能力包文件不能是符号链接");
+        if(!Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS))throw new SiteManifest.Rejected(SiteManifest.REJECTED,"读不到能力包文件（要工作区里已有的普通文件）");
+        if(!file.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".json"))throw new SiteManifest.Rejected(SiteManifest.REJECTED,"能力包文件的后缀要是 .json");
+        byte[] bytes;
+        try{
+            if(Files.size(file)>MAX_SITE_MANIFEST_BYTES)throw new SiteManifest.Rejected(SiteManifest.REJECTED,"能力包文件超过 128KB");
+            bytes=Files.readAllBytes(file);
+        }catch(IOException unreadable){throw new SiteManifest.Rejected(SiteManifest.REJECTED,"能力包文件读不出来");}
+        if(bytes.length>MAX_SITE_MANIFEST_BYTES)throw new SiteManifest.Rejected(SiteManifest.REJECTED,"能力包文件超过 128KB");
+        return bytes;
+    }
+    /** 能力包导入的拒绝回执：没有副作用；errorCode 和 code 是同一个码 */
+    private static ToolResult manifestRejected(String code,String message){
+        JsonObject out=new JsonObject();
+        out.addProperty("manifestImport","rejected");out.addProperty("errorCode",code);out.addProperty("code",code);
+        out.addProperty("message",message);out.addProperty("ok",false);
+        return ToolResult.errorWithoutSideEffects(out.toString());
     }
     /** 这次 site_save 按不按 key 合并：带了 mode 就听它的（append = 合并，replace = 2.4.40 的整项替换），没带按 browser.siteMergeByDefault */
     private boolean mergeMode(JsonObject a){

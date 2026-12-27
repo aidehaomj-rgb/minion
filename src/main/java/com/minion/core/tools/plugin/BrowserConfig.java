@@ -215,6 +215,11 @@ public class BrowserConfig {
     /** P1-4 取消回执统一五级呈现（默认关）。 */
     public boolean cancelReceiptEnabled = false;
 
+    /** P2-1 站点能力包导入（默认关）：true = site_save 认 siteManifestPath，从工作区里带 RSA 签名的 JSON 能力包离线验签后导入站点档案（仍要走确认卡） */
+    public boolean siteManifestEnabled = false;
+    /** 验证站点能力包签名的 RSA 公钥（X.509 SubjectPublicKeyInfo 的 Base64，可带换行）；空 = 没配，导入一律报 manifest_public_key_missing */
+    public String siteManifestPublicKey = "";
+
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
     public BrowserConfig copy() {
         BrowserConfig c = new BrowserConfig();
@@ -286,6 +291,8 @@ public class BrowserConfig {
         c.targetPathEnabled = targetPathEnabled;
         c.coordinateFallbackEnabled = coordinateFallbackEnabled;
         c.cancelReceiptEnabled = cancelReceiptEnabled;
+        c.siteManifestEnabled = siteManifestEnabled;
+        c.siteManifestPublicKey = siteManifestPublicKey;
         return c;
     }
 
@@ -360,6 +367,8 @@ public class BrowserConfig {
         this.targetPathEnabled = other.targetPathEnabled;
         this.coordinateFallbackEnabled = other.coordinateFallbackEnabled;
         this.cancelReceiptEnabled = other.cancelReceiptEnabled;
+        this.siteManifestEnabled = other.siteManifestEnabled;
+        this.siteManifestPublicKey = other.siteManifestPublicKey;
         publishGlobals();
     }
 
