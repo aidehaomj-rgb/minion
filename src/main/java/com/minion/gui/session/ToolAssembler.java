@@ -149,6 +149,7 @@ final class ToolAssembler {
         registry.register(new GlobTool(workspace, skillsDir, tmpDir, gate));
         registry.register(new GrepTool(workspace, skillsDir, tmpDir, gate));
         ProcessTool processTool = new ProcessTool(workspace);
+        processTool.setCancelReceiptEnabled(manager.plugins != null && manager.plugins.store().browserConfig().cancelReceiptEnabled);
         processTool.setSessionContextConfig(new com.minion.core.config.SessionContextConfig(manager.config));
         processTool.setSessionScope(session.id);
         registry.register(processTool);

@@ -467,6 +467,12 @@ final class ProcessSessionManager {
         return ToolResult.success(s.toString());
     }
 
+    /** P1-4：只读检查本地进程已退出但 stdout/stderr 排水线程仍存活（子进程可能仍持有管道）。 */
+    public boolean descendantPossible(String idOrRunId) {
+        SessionRun run = find(idOrRunId, null);
+        return run != null && !run.process.isAlive() && (run.stdoutThread.isAlive() || run.stderrThread.isAlive());
+    }
+
     private SessionRun find(String idOrRunId, RuntimeJobRegistry jobs) {
         if (idOrRunId == null || idOrRunId.trim().isEmpty()) return null;
         SessionRun r = byRunId.get(idOrRunId);

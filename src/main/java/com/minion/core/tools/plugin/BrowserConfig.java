@@ -212,6 +212,9 @@ public class BrowserConfig {
     public boolean targetPathEnabled = false;
     public boolean coordinateFallbackEnabled = false;
 
+    /** P1-4 取消回执统一五级呈现（默认关）。 */
+    public boolean cancelReceiptEnabled = false;
+
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
     public BrowserConfig copy() {
         BrowserConfig c = new BrowserConfig();
@@ -282,6 +285,7 @@ public class BrowserConfig {
         c.fileStableWindowMs = fileStableWindowMs;
         c.targetPathEnabled = targetPathEnabled;
         c.coordinateFallbackEnabled = coordinateFallbackEnabled;
+        c.cancelReceiptEnabled = cancelReceiptEnabled;
         return c;
     }
 
@@ -355,6 +359,7 @@ public class BrowserConfig {
         this.fileStableWindowMs = other.fileStableWindowMs;
         this.targetPathEnabled = other.targetPathEnabled;
         this.coordinateFallbackEnabled = other.coordinateFallbackEnabled;
+        this.cancelReceiptEnabled = other.cancelReceiptEnabled;
         publishGlobals();
     }
 

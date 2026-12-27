@@ -45,6 +45,18 @@ public class BrowserActionTool implements Tool {
     public long taskRevision(){return taskRevision;}
     BrowserConfig closedLoopConfig(){BrowserConfig c=closedLoopConfigOverride!=null?closedLoopConfigOverride:(manager==null?null:manager.config());return c!=null?c:fallbackClosedLoopConfig;}
     /** 请求浏览器取消某个下载；不占会话锁，面板线程可以直接调。浏览器没连上 / 请求没送达返回 false */
+    /** P1-4：执行浏览器下载取消并在 cancelReceiptEnabled=true 时附统一分级 cancelReceipt（serverStoppedConfirmed 恒 false）。 */
+    public ToolResult cancelDownloadWithReceipt(String guid){
+        JsonObject st=fixed!=null?fixed.downloadCancelState(guid):(manager!=null?manager.session().downloadCancelState(guid):new JsonObject());
+        JsonObject out=st.deepCopy();
+        if(closedLoopConfig().cancelReceiptEnabled&&st.has("cancelSent")){
+            out.add("cancelReceipt",com.minion.core.tools.CancellationReceiptMapper.forBrowserDownload(
+                    st.get("cancelSent").getAsBoolean(),st.get("terminalCanceled").getAsBoolean(),
+                    "取消对象是浏览器本地下载任务，不等于服务端业务任务已停止"));
+        }
+        return out.has("ok")&&out.get("ok").getAsBoolean()?ToolResult.success(out.toString()):ToolResult.error(out.toString());
+    }
+
     public boolean requestDownloadCancel(String guid){
         BrowserSession session=manager==null?fixed:manager.session();
         return session!=null&&session.requestDownloadCancel(guid);

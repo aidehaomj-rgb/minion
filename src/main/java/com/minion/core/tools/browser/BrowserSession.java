@@ -5930,6 +5930,23 @@ public class BrowserSession {
      * 请求浏览器取消某个下载（Browser.cancelDownload）。不占会话锁：面板线程调它时，模型线程可能正拿着锁做别的浏览器操作。
      * 只表示“请求已送达”，下载是否真的停下要等浏览器的 canceled 事件。浏览器没连上返回 false。
      */
+    /** P1-4：真实执行取消请求并汇总当前浏览器报告的 guid 下载状态（供工具层按需附 cancelReceipt）。 */
+    public JsonObject downloadCancelState(String guid) {
+        String g = guid == null ? "" : guid.trim();
+        boolean sent = requestDownloadCancel(g);
+        JsonObject latest = latestDownload(g);
+        String progressState = latest.has("progress") && latest.get("progress").isJsonObject()
+                ? value(latest.getAsJsonObject("progress"), "state") : "";
+        boolean canceled = "canceled".equals(progressState);
+        JsonObject o = new JsonObject();
+        o.addProperty("ok", sent || canceled);
+        o.addProperty("guid", g);
+        o.addProperty("cancelSent", sent);
+        o.addProperty("browserDownloadState", progressState.isEmpty() ? "unknown" : progressState);
+        o.addProperty("terminalCanceled", canceled);
+        return o;
+    }
+
     public boolean requestDownloadCancel(String guid) {
         if (guid == null || guid.trim().isEmpty() || !client.isConnected()) return false;
         JsonObject params = new JsonObject(); params.addProperty("guid", guid);
