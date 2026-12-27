@@ -43,8 +43,9 @@ public final class FeatureFlags {
         Map<String, Flag> m = new LinkedHashMap<String, Flag>();
         Object[][] rows = {
             {"cost.tracking.enabled", "true", "1.1", "新会话", false},
-            {"cost.ledger.enabled", "false", "1.1", "新会话", false},
-            {"cost.ledger.token.warn", "0", "1.1", "新会话", false},
+            // 成本账本这两个键每次用到都现读配置，所以是「立即」
+            {"cost.ledger.enabled", "false", "1.1", "立即", false},
+            {"cost.ledger.token.warn", "0", "1.1", "立即", false},
             {"cost.cachebreak.detect", "true", "1.1", "新会话", false},
             {"retry.profile", "legacy", "1.2", "新会话", false},
             {"model.fallbackChain", "", "1.3", "新会话", false},

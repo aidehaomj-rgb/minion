@@ -36,7 +36,7 @@ public final class HttpExternalJobProbe implements ExternalJobProbe {
     private static final int MAX_HEADER_VALUE_CHARS=512;
     /** 不许由配置覆盖的请求头（不分大小写）：由 JDK 自己管，或者会改变连接行为 */
     private static final Set<String> FORBIDDEN_HEADER_NAMES=Collections.unmodifiableSet(new LinkedHashSet<String>(Arrays.asList(
-            "host","content-length","connection","transfer-encoding","upgrade","proxy-connection")));
+            "host","content-length","connection","transfer-encoding","upgrade","proxy-connection","accept")));
     private final String urlTemplate;
     private final int timeoutMs;
     private final String statusField;

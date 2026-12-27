@@ -312,6 +312,14 @@ public class HttpExternalJobProbeHeaderTest {
         assertTrue("别的键照旧带值", settings.has("job.probe.enabled"));
     }
 
+    /** Accept 由探针自己带（application/json），不许由配置覆盖：配成 Accept 时不分大小写，探针整个不装配，判定配置的阶段一个请求都不发 */
+    @Test public void anAcceptHeaderNameFromTheHostConfigLeavesTheProbeOff() throws Exception {
+        String good="Bearer "+SECRET;
+        for(String name:new String[]{"Accept","accept","ACCEPT"})
+            assertNull("名字「"+name+"」：探针自己带 Accept，不许由配置覆盖",probe(NAME,name,VALUE,good));
+        assertEquals("判定配置的阶段不发请求",0,server.hits.get());
+    }
+
     private Config config(String... settings) throws IOException {
         Config c=Config.load(temp.newFolder().toPath());
         for(int i=0;i<settings.length;i+=2)c.set(settings[i],settings[i+1]);
