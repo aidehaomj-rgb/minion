@@ -2073,6 +2073,7 @@ public class AgentLoop {
         }
         if (response.usage != null) {
             session.usage.record(response.usage);
+            session.costLedger().recordUsage(response.usage);
             runBudget.record(response.usage);
             // §1.1 成本累计（真实 usage 才计费）与缓存打破判定（同轮 before/after 配对）
             if (costTrackingEnabled)

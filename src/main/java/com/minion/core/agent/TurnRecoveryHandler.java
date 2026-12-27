@@ -70,8 +70,10 @@ final class TurnRecoveryHandler {
     }
 
     boolean adoptCompaction(List<Message> before, List<Message> compacted) {
+        long costBefore=before==null?0L:com.minion.core.context.TokenCounter.estimateMessages(before);
+        long costAfter=compacted==null?0L:com.minion.core.context.TokenCounter.estimateMessages(compacted);
         boolean adopted=agentLoop.compaction.adoptCompaction(before,compacted);
-        if(adopted){agentLoop.clearFixedRecall();if(agentLoop.contextManager!=null)agentLoop.contextManager.clearObservedRequestTokens();}
+        if(adopted){agentLoop.clearFixedRecall();if(agentLoop.contextManager!=null)agentLoop.contextManager.clearObservedRequestTokens();agentLoop.session.costLedger().recordCompaction(costBefore,costAfter);}
         return adopted;
     }
 

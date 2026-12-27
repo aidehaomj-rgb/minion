@@ -206,6 +206,12 @@ public class Session {
         public List<ImagePart> images = new ArrayList<ImagePart>();
     }
     public UsageTracker usage = new UsageTracker();
+    /** P1-5 会话级成本账本（纯内存、不随会话 JSON 序列化，Gson 反序列化后惰性补建）。 */
+    private transient com.minion.core.context.SessionCostLedger costLedger;
+    public synchronized com.minion.core.context.SessionCostLedger costLedger() {
+        if (costLedger == null) costLedger = new com.minion.core.context.SessionCostLedger();
+        return costLedger;
+    }
 
     /** 运行中用户补充的挂起队列（尚未入 messages 历史；检查点/下次发送时批量注入后清空）。
      *  随会话落盘：应用退出时未注入的补充不丢。初始化器保证旧文件反序列化后非 null */

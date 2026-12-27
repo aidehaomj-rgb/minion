@@ -43,6 +43,8 @@ public final class FeatureFlags {
         Map<String, Flag> m = new LinkedHashMap<String, Flag>();
         Object[][] rows = {
             {"cost.tracking.enabled", "true", "1.1", "新会话", false},
+            {"cost.ledger.enabled", "false", "1.1", "新会话", false},
+            {"cost.ledger.token.warn", "0", "1.1", "新会话", false},
             {"cost.cachebreak.detect", "true", "1.1", "新会话", false},
             {"retry.profile", "legacy", "1.2", "新会话", false},
             {"model.fallbackChain", "", "1.3", "新会话", false},
