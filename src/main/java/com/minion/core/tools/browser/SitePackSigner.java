@@ -11,6 +11,7 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.FileSystemException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -89,14 +90,14 @@ public final class SitePackSigner {
             throw new IOException("这台机器上的 Java 生成不了 RSA 2048 密钥对：" + unavailable);
         }
         Files.createDirectories(dir);
-        write(publicFile, Base64.getEncoder().encodeToString(pair.getPublic().getEncoded()).getBytes(StandardCharsets.UTF_8));
-        write(privateFile, Base64.getEncoder().encodeToString(pair.getPrivate().getEncoded()).getBytes(StandardCharsets.UTF_8));
+        write(publicFile, Base64.getEncoder().encodeToString(pair.getPublic().getEncoded()).getBytes(StandardCharsets.UTF_8), "公钥文件");
+        write(privateFile, Base64.getEncoder().encodeToString(pair.getPrivate().getEncoded()).getBytes(StandardCharsets.UTF_8), "私钥文件");
     }
 
     /** 读入站点档案，规范化，用私钥签名，写出能力包；输出文件已经有了就覆盖，中间任何一步出错都不留输出文件 */
     public static void sign(Path privateKeyFile, Path inputSiteJson, Path outputPackJson) throws IOException {
-        PrivateKey privateKey = privateKey(read(privateKeyFile));
-        byte[] canonical = canonicalize(read(inputSiteJson));
+        PrivateKey privateKey = privateKey(read(privateKeyFile, "私钥文件"));
+        byte[] canonical = canonicalize(read(inputSiteJson, "site.json"));
         byte[] signature;
         try {
             Signature signer = Signature.getInstance("SHA256withRSA");
@@ -111,7 +112,7 @@ public final class SitePackSigner {
         pack.write(("{\"format\":\"" + FORMAT + "\",\"site\":").getBytes(StandardCharsets.UTF_8));
         pack.write(canonical);
         pack.write((",\"signature\":\"" + Base64.getEncoder().encodeToString(signature) + "\"}").getBytes(StandardCharsets.UTF_8));
-        write(outputPackJson, pack.toByteArray());
+        write(outputPackJson, pack.toByteArray(), "能力包");
     }
 
     public static void main(String[] args) { System.exit(run(args)); }
@@ -224,6 +225,7 @@ public final class SitePackSigner {
         /** 整份文档：前后只许有空白，最外层必须是一个对象 */
         Object document() throws IOException {
             ws();
+            if (peek() == '\uFEFF') throw fail(pos, "文件开头有 UTF-8 的 BOM 标记，请把 site.json 另存成不带 BOM 的 UTF-8");
             if (pos >= text.length()) throw fail(pos, "JSON 文本是空的，最外层必须是一个对象");
             Object root = value(1);
             ws();
@@ -420,26 +422,40 @@ public final class SitePackSigner {
         }
     }
 
-    /** 读整个文件：输入流加缓冲循环 */
-    private static byte[] read(Path file) throws IOException {
-        InputStream in = new BufferedInputStream(Files.newInputStream(file));
+    /** 读整个文件：输入流加缓冲循环；读不了时报出是哪个文件（what 是它在这条命令里的身份） */
+    private static byte[] read(Path file, String what) throws IOException {
         try {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buffer = new byte[8192];
-            int count;
-            while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
-            return out.toByteArray();
-        } finally {
-            in.close();
+            InputStream in = new BufferedInputStream(Files.newInputStream(file));
+            try {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buffer = new byte[8192];
+                int count;
+                while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
+                return out.toByteArray();
+            } finally {
+                in.close();
+            }
+        } catch (IOException unreadable) {
+            throw new IOException("读不了" + what + "：" + file + why(unreadable));
         }
     }
 
-    private static void write(Path file, byte[] bytes) throws IOException {
-        OutputStream out = Files.newOutputStream(file);
+    private static void write(Path file, byte[] bytes, String what) throws IOException {
         try {
-            out.write(bytes);
-        } finally {
-            out.close();
+            OutputStream out = Files.newOutputStream(file);
+            try {
+                out.write(bytes);
+            } finally {
+                out.close();
+            }
+        } catch (IOException unwritable) {
+            throw new IOException("写不了" + what + "：" + file + why(unwritable));
         }
+    }
+
+    /** 系统给的那半句原因（比如「系统找不到指定的文件。」），有就带在后面 */
+    private static String why(IOException failure) {
+        String reason = failure instanceof FileSystemException ? ((FileSystemException) failure).getReason() : null;
+        return reason == null ? "" : "（" + reason + "）";
     }
 }

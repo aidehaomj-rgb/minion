@@ -387,6 +387,9 @@ public class SitePackSignerTest {
         for (String input : new String[]{"", "   \r\n\t"})
             assertTrue(input, refused(input).getMessage().contains("对象"));
         refused(null);
+        // 开头带 BOM 的（记事本另存 UTF-8 常带）：说明要点名，别只说「不是合法的值」
+        String bom = refused("\uFEFF{\"a\":1}").getMessage();
+        assertTrue(bom, bom.contains("BOM"));
         // 写了一半的、截断的
         for (String input : new String[]{"{", "{\"a\"", "{\"a\":", "{\"a\":1", "{\"a\":1,", "{\"a\":1,", "{\"a\":[", "{\"a\":{\"b\":1}"})
             refused(input);
@@ -587,12 +590,25 @@ public class SitePackSignerTest {
             }
             assertTrue(Files.notExists(out));
         }
-        // 输入没问题时输出目录不存在：报错
+        // 读不了、写不了哪个文件要说清楚
+        Path missingKey = tmp.getRoot().toPath().resolve("missing-key.txt"), missingInput = tmp.getRoot().toPath().resolve("missing-input.txt");
+        try {
+            SitePackSigner.sign(missingKey, site, out);
+            fail("私钥文件不存在");
+        } catch (IOException expected) {
+            assertTrue(expected.getMessage(), expected.getMessage().contains("私钥文件") && expected.getMessage().contains("missing-key.txt"));
+        }
+        try {
+            SitePackSigner.sign(keys.resolve(PRIVATE), missingInput, out);
+            fail("输入文件不存在");
+        } catch (IOException expected) {
+            assertTrue(expected.getMessage(), expected.getMessage().contains("site.json") && expected.getMessage().contains("missing-input.txt"));
+        }
         try {
             SitePackSigner.sign(keys.resolve(PRIVATE), site, tmp.getRoot().toPath().resolve("no-such-dir").resolve("pack.json"));
             fail("输出目录不存在");
         } catch (IOException expected) {
-            assertTrue(expected.getMessage(), expected.getMessage().length() > 0);
+            assertTrue(expected.getMessage(), expected.getMessage().contains("能力包") && expected.getMessage().contains("pack.json"));
         }
     }
 
