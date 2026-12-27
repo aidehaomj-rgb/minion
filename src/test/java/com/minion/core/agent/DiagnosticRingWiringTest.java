@@ -185,7 +185,7 @@ public class DiagnosticRingWiringTest {
         String session = sha8(rig.loop.session.id);
         assertTrue(session, HEX8.matcher(session).matches());
         List<JsonObject> events = eventsOf(snapshot);
-        assertTrue(events.size() >= 2);
+        assertTrue("缓冲里的条目不够: " + snapshot + "；历史里的工具消息: " + toolMessages(rig.loop), events.size() >= 2);
         List<JsonObject> failed = toolEvents(events, PROBE), passed = toolEvents(events, PROBE_OK);
         assertEquals("失败的那次只记一条", 1, failed.size());
         assertEquals("成功的那次只记一条", 1, passed.size());
@@ -243,7 +243,7 @@ public class DiagnosticRingWiringTest {
     }
 
     @Test public void toolExecutorRecordsThroughOneGuardedLineBesideTheDiagnosticLogCall() throws Exception {
-        String src = source("agent", "ToolExecutor.java");
+        String src = source("core", "agent", "ToolExecutor.java");
         int hook = src.indexOf("DiagnosticRingBuffer.global().record(");
         assertTrue("ToolExecutor 里要有采集挂点", hook >= 0);
         int lineStart = src.lastIndexOf('\n', hook) + 1, lineEnd = src.indexOf('\n', hook);
@@ -277,7 +277,7 @@ public class DiagnosticRingWiringTest {
         assertEquals(withoutTimestamp(read(legacy)), withoutTimestamp(read(plain)));
         assertEquals(recorded, JsonParser.parseString(read(flagged)).getAsJsonObject().get("toolRing"));
 
-        String src = source("diagnostics", "LocalMetrics.java");
+        String src = source("core", "diagnostics", "LocalMetrics.java");
         assertTrue("老入口原样委托", src.contains("return exportTo(target, false);"));
         assertFalse("LocalMetrics 自己不读配置", src.contains("diagnosticRingEnabled"));
         int ring = src.indexOf("report.add(\"toolRing\", DiagnosticRingBuffer.global().snapshotJson());");
@@ -314,11 +314,12 @@ public class DiagnosticRingWiringTest {
         return rig;
     }
 
-    /** 一个真实回合：模型先调两个工具（一个失败带 errorCode、一个成功），再回一句话 */
+    /** 一个真实回合：模型在同一批里调两个工具（一个成功、一个失败带 errorCode），再回一句话。
+     *  成功的排在前面：主循环里同一批前面的工具失败后，后面的不再执行。 */
     private static void runProbeTurn(Rig rig) {
         rig.registry.register(probeTool(PROBE, false));
         rig.registry.register(probeTool(PROBE_OK, true));
-        rig.llm.addTurnWithTools(Arrays.asList(probeCall("call-fail", PROBE), probeCall("call-ok", PROBE_OK)), null);
+        rig.llm.addTurnWithTools(Arrays.asList(probeCall("call-ok", PROBE_OK), probeCall("call-fail", PROBE)), null);
         rig.llm.addTurn("查完了。");
         rig.llm.stopStatuses.add("completed");
         rig.loop.runUserTurn("查一下那个目标");
@@ -382,6 +383,14 @@ public class DiagnosticRingWiringTest {
         for (Message m : loop.session.messages)
             if (m.role == Message.Role.TOOL && tool.equals(m.name)) return true;
         return false;
+    }
+
+    /** 失败时看得见：历史里每条工具消息的名字和正文开头 */
+    private static List<String> toolMessages(AgentLoop loop) {
+        List<String> out = new ArrayList<String>();
+        for (Message m : loop.session.messages)
+            if (m.role == Message.Role.TOOL) out.add(m.name + " => " + m.content);
+        return out;
     }
 
     private static List<JsonObject> eventsOf(JsonObject snapshot) {

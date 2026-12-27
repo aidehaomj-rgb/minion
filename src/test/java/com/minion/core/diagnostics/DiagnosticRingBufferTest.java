@@ -130,11 +130,12 @@ public class DiagnosticRingBufferTest {
         legal.record("T", 1, false, head + repeat('x', pad) + "\"}", "s");
         legal.record("T", 1, false, "{\"errorCode\":\"ambiguousTarget\",\"message\":\"" + SECRET + "\"}", "s");
         legal.record("T", 1, false, "  {\"code\":\"not_found\"}\n", "s");
-        legal.record("T", 1, false, "{\"errorCode\":\"target.Stale:1\",\"code\":\"errorCodeWins\"}", "s");
+        legal.record("T", 1, false, "{\"errorCode\":\"target-Stale:1\",\"code\":\"errorCodeWins\"}", "s");
+        legal.record("T", 1, false, "{\"errorCode\":\"has.dot\"}", "s");
         legal.record("T", 1, false, "{\"code\":42}", "s");
         List<String> codes = new ArrayList<String>();
         for (JsonObject event : events(legal.snapshotJson())) codes.add(event.get("errCode").getAsString());
-        assertEquals(Arrays.asList("ambiguousTarget", "ambiguousTarget", "not_found", "target.Stale:1", ""), codes);
+        assertEquals(Arrays.asList("ambiguousTarget", "ambiguousTarget", "not_found", "target-Stale:1", "", ""), codes);
         String legalText = legal.snapshotJson().toString();
         assertFalse(legalText, legalText.contains(SECRET));
         assertFalse(legalText, legalText.contains("errorCodeWins"));
