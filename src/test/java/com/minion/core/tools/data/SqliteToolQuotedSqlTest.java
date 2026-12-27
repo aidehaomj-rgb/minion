@@ -101,8 +101,9 @@ public class SqliteToolQuotedSqlTest {
     @Test public void tempSqlAndHelperFilesAreCleanedUpOnSuccessAndError() throws Exception {
         SqliteTool tool = tool();
         assertTrue(tool.execute(args("action", "execute", "database", DB, "sql", "create table c(v text)")).ok);
-        ToolResult err = tool.execute(args("action", "query", "database", DB, "sql", "select \"no_such_col\" from \"c\""));
-        assertFalse(err.ok);
+        ToolResult err = tool.execute(args("action", "query", "database", DB, "sql", "select \"v\" from \"no_such_table_12345\""));
+        assertFalse(err.output, err.ok);
+        assertTrue(err.output, err.output.contains("no such table"));
         assertTemporaryDirHasNoLeftoverFiles();
     }
 
