@@ -555,6 +555,11 @@ public class BrowserActionTool implements Tool {
         catch(Exception e){out=errorResult(e);}
         if(BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction) || truthOn && "upload".equals(earlyAction))
             out=closedLoopAfterRun(session,args,earlyAction,out,actionTabId,executed,truthCursor);
+        if(closedLoopConfig().tabAuditEnabled&&(BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction)||"upload".equals(earlyAction))){
+            String auditOwner=session.auditCallOwner();
+            if(auditOwner==null||auditOwner.isEmpty())auditOwner=handle!=null?handle.ownerKey():"";
+            TabAuditJournal.shared().record("write_action",auditOwner,auditOwner,actionTabId,earlyAction,"","写动作返回 ok="+out.ok,text(args,"url"));
+        }
         boolean actualTarget=cfg().auditActualTargetUrlEnabled();
         if(actualTarget&&!"new_tab".equals(earlyAction))out=withTarget(out,actual[0]);
         // 业务回执开着时，写前被拒的文字结果包成 JSON 对象（开着它的调用方按 JSON 对象读结果）；关着时原样返回，与基线一致
@@ -821,6 +826,7 @@ public class BrowserActionTool implements Tool {
                         }else state.add("dialog",dialog);
                         // 配了站点策略时带上放不放行（内网浏览器方案 BR8）：被拒的页面上动作都执行不了，模型在这里看到原因；清单写错了也在这里说
                         if(s.policy().restricted()){JsonObject p=new JsonObject();String refusal=s.policyRefusal();p.addProperty("allowed",refusal==null);p.addProperty("reason",refusal==null?"":refusal);if(!s.policy().problem().isEmpty())p.addProperty("problem",s.policy().problem());state.add("policy",p);}
+                        if(closedLoopConfig().tabAuditEnabled){state.add("tabAudit",TabAuditJournal.shared().recentJson(50));state.addProperty("tabAuditTotal",TabAuditJournal.shared().totalCount());}
                         return ok(state);
                     }
                     if("manual_takeover".equals(action))return ok(r.pause(text(a,"value")));

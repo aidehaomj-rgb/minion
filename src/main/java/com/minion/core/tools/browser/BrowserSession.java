@@ -356,6 +356,43 @@ public class BrowserSession {
         return h == null ? "" : h.ownerKey();
     }
 
+    /** P1-1：页签归属审计用的当前调用方会话键（无归属为空串）。 */
+    public String auditCallOwner() { return callOwner(); }
+
+    private void auditTab(String eventType, String owner, String targetId, String action, String releaseReason, String detail) {
+        if (!cfg().tabAuditEnabled) return;
+        try {
+            String o = owner != null && !owner.isEmpty() ? owner : callOwner();
+            TabAuditJournal.shared().record(eventType, o, o, targetId == null ? "" : targetId,
+                    action == null ? "" : action, releaseReason == null ? "" : releaseReason, detail, null);
+        } catch (RuntimeException ignored) { /* 审计绝不阻断真实操作 */ }
+    }
+
+    private void auditLeaseBind(String owner, String targetId) {
+        if (owner != null && !owner.isEmpty() && owner.equals(leases.ownerOf(targetId)))
+            auditTab("bind", owner, targetId, "bind_lease", "", "租约绑定到会话");
+    }
+
+    private boolean releaseTargetAudited(String targetId, String reason) {
+        String owner = leases.ownerOf(targetId);
+        boolean done = leases.releaseTarget(targetId);
+        if (done) auditTab("release", owner, targetId, "lease_release", reason, "释放页签租约");
+        return done;
+    }
+
+    private boolean releaseOwnerAudited(String ownerKey, String reason) {
+        String target = leases.targetOf(ownerKey);
+        boolean done = leases.release(ownerKey);
+        if (done) auditTab("release", ownerKey, target, "lease_release", reason, "释放会话租约");
+        return done;
+    }
+
+    /** 带释放原因释放某会话持有的页签租约（测试与后续超时/steer 释放调用方共用入口）；无租约时不写 release 事件。 */
+    public boolean releaseOwnedLease(String ownerKey, String releaseReason) {
+        String reason = releaseReason == null || releaseReason.trim().isEmpty() ? "manual" : releaseReason.trim();
+        return releaseOwnerAudited(ownerKey, reason);
+    }
+
     /** 在这一个工具调用里把所属对话号固定为 {@code ownerKey}（会话页签管理动作不经过 withHandle 时也能拿到本对话 owner） */
     public <T> T asToolOwner(String ownerKey, java.util.concurrent.Callable<T> call) throws IOException {
         String previous = toolOwnerScope.get();
@@ -553,6 +590,7 @@ public class BrowserSession {
             }
             // 没带会话号的那一路撞上已经在进行的接管：不扩大范围
         }
+        auditTab("takeover_pause", owner, tab, "pause_for_user_takeover", "manual", "人工接管暂停自动操作");
         return takeoverBrief(tab);
     }
 
@@ -575,10 +613,13 @@ public class BrowserSession {
     }
 
     private void clearTakeover() {
+        boolean was;
         synchronized (takeoverLock) {
+            was = userTakeover || !takeoverOwners.isEmpty();
             userTakeover = false; userTakeoverExpiresAt = 0;
             takeoverScopeAll = true; takeoverOwners.clear(); takeoverGuessed = false;
         }
+        if (was) auditTab("takeover_resume", callOwner(), cur() == null ? "" : cur().targetId, "resume_takeover", "completed", "人工接管结束恢复");
     }
 
     /** 这个页签所属对话的接管结束；被接管的对话都没有了，整件接管结束 */
@@ -1256,7 +1297,9 @@ public class BrowserSession {
         synchronized (this) { synchronized (structureLock) {
             client.disconnect();
             current = null; currentUrl = ""; clearTakeover(); lastCallOwner = ""; lastCallTab = null; activeScopes.clear(); lastDownloadAction = null;
-            tabAbortEpoch.clear(); leases.clear();
+            tabAbortEpoch.clear();
+            for (TabLeaseRegistry.Lease lease : leases.snapshot()) auditTab("release", lease.ownerKey, lease.targetId, "lease_release", "completed", "会话清理释放租约");
+            leases.clear();
             downloadAssociations.clear(); dangerousDownloads.clear(); dangerousDownloadTimes.clear();
             tabs.clear(); tabsById.clear(); tabBySession.clear(); frameBySession.clear(); autoAttachRequested.clear();
             reliabilityByTab.clear(); forgetPages();
@@ -1534,7 +1577,7 @@ public class BrowserSession {
             @Override public void targetDestroyed(String targetId) {
                 SeenPage gone = pages.get(targetId);
                 if (gone != null) gone.closed = true;
-                leases.releaseTarget(targetId);   // 页签关了，它的租约作废
+                releaseTargetAudited(targetId, "manual");   // 页签关了，它的租约作废
             }
         });
         // 主框架导航（内网浏览器方案 BR8）：页签换地址了，站点策略跟着看
@@ -2227,6 +2270,7 @@ public class BrowserSession {
         if (holder != null && !holder.equals(owner)) return false;
         if (blankPage(tab.url)) return false;
         leases.bind(owner, tab.targetId);
+        auditTab("claim", owner, tab.targetId, "claim_tab", "", "认领专属页签");
         if (tab == current) current = null;
         return true;
     }
@@ -2241,10 +2285,10 @@ public class BrowserSession {
     private Tab liveLeasedTab(String owner) throws IOException {
         String held = leases.targetOf(owner);
         if (held == null) return null;
-        if (!cfg().preserveLeaseOnRebind) { leases.release(owner); return null; }
+        if (!cfg().preserveLeaseOnRebind) { releaseOwnerAudited(owner, "completed"); return null; }
         try { Tab live = lookupTab(held); if (live != null && !live.detached) return live; }
         catch (IOException | RuntimeException gone) { /* 页签关掉了：下面重新建 */ }
-        leases.releaseTarget(held);
+        releaseTargetAudited(held, "crash");
         return null;
     }
 
@@ -2307,8 +2351,10 @@ public class BrowserSession {
             refuseForeignLease(owner, target);
             if (cfg().tabLeaseAutoCreate) {
                 boolean shared = defaultTab() != null && target.equals(defaultTab().targetId);   // 共用的默认页签不登记成谁的租约
-                if (!shared) leases.bindWithinLimit(owner, target, cfg().maxTabLeasesClamped());
-                else if (leases.targetOf(owner) != null) leases.release(owner);
+                if (!shared) {
+                    leases.bindWithinLimit(owner, target, cfg().maxTabLeasesClamped());
+                    auditLeaseBind(owner, target);
+                } else if (leases.targetOf(owner) != null) releaseOwnerAudited(owner, "reconnect");
             }
             leases.touch(owner);
         }
@@ -2325,8 +2371,9 @@ public class BrowserSession {
             refuseForeignLease(owner, targetId);
             if (cfg().tabLeaseAutoCreate && !owner.isEmpty()) {
                 boolean shared = defaultTab() != null && targetId.equals(defaultTab().targetId);
-                if (shared) { if (leases.targetOf(owner) != null) leases.release(owner); }
+                if (shared) { if (leases.targetOf(owner) != null) releaseOwnerAudited(owner, "reconnect"); }
                 else leases.bindWithinLimit(owner, targetId, cfg().maxTabLeasesClamped());
+                auditLeaseBind(owner, targetId);
                 leases.touch(owner);
             }
             handle.provisional(false);
@@ -2344,7 +2391,7 @@ public class BrowserSession {
     /** 绑着的页签没了（被关掉了）：租约作废、句柄解绑。下一次调用给这个对话另建专属页签，不会落回共用的默认页签 */
     private void leaseLost(BrowserTabHandle handle) {
         if (handle == null) return;
-        leases.releaseTarget(handle.targetId());
+        releaseTargetAudited(handle.targetId(), "crash");
         handle.reset();
     }
 
@@ -3994,7 +4041,7 @@ public class BrowserSession {
             if (ownedTargetId.equals(targetId)) ownedTargetId = "";
             if (closed != null && closed == current) { current = null; agentActions.advanceEpoch("关闭页签"); }
         }
-        leases.releaseTarget(targetId);   // 页签关了，它的租约作废
+        releaseTargetAudited(targetId, "manual");   // 页签关了，它的租约作废
         // 这个页签的暂停 / 不确定还挂着就留着（同一个页签再打开，仍然要人工确认过才能继续）；空闲的删掉
         BrowserReliability state = reliabilityByTab.get(targetId);
         if (state != null && state.idle()) reliabilityByTab.remove(targetId);

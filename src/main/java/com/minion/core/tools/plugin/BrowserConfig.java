@@ -200,6 +200,9 @@ public class BrowserConfig {
      *  与 {@link #fastLocatorTimeout} 配套：两者 AND 生效，任一显式设 false 都回 10000 毫秒 */
     public boolean reliabilityFastTimeout = true;
 
+    /** P1-1 多会话页签归属与操作审计（默认关）：内存环形 500 条，status 附最近 50 条。 */
+    public boolean tabAuditEnabled = false;
+
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
     public BrowserConfig copy() {
         BrowserConfig c = new BrowserConfig();
@@ -264,6 +267,7 @@ public class BrowserConfig {
         c.steerAbortGraceMs = steerAbortGraceMs;
         c.receiptTimeoutPause = receiptTimeoutPause;
         c.reliabilityFastTimeout = reliabilityFastTimeout;
+        c.tabAuditEnabled = tabAuditEnabled;
         return c;
     }
 
@@ -331,6 +335,7 @@ public class BrowserConfig {
         this.steerAbortGraceMs = other.steerAbortGraceMs;
         this.receiptTimeoutPause = other.receiptTimeoutPause;
         this.reliabilityFastTimeout = other.reliabilityFastTimeout;
+        this.tabAuditEnabled = other.tabAuditEnabled;
         publishGlobals();
     }
 
