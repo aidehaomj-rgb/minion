@@ -206,11 +206,14 @@ public class Session {
         public List<ImagePart> images = new ArrayList<ImagePart>();
     }
     public UsageTracker usage = new UsageTracker();
-    /** P1-5 会话级成本账本（纯内存、不随会话 JSON 序列化，Gson 反序列化后惰性补建）。 */
+    /** P1-5 会话级成本账本（纯内存、不随会话 JSON 序列化，Gson 反序列化后惰性补建）。
+     *  账本记着自己属于哪个会话号：/new 给同一个对象换了号之后，旧的不再算这个会话的，下次用到时重建。开关关着时不会创建，靠调用方已有的判断。 */
     private transient com.minion.core.context.SessionCostLedger costLedger;
-    public com.minion.core.context.SessionCostLedger existingCostLedger() { return costLedger; }
+    public com.minion.core.context.SessionCostLedger existingCostLedger() {
+        return costLedger != null && costLedger.belongsTo(id) ? costLedger : null;
+    }
     public synchronized com.minion.core.context.SessionCostLedger costLedger() {
-        if (costLedger == null) costLedger = new com.minion.core.context.SessionCostLedger();
+        if (existingCostLedger() == null) costLedger = new com.minion.core.context.SessionCostLedger(id);
         return costLedger;
     }
     /** P2-2 会话级交付物摘要清单（纯内存、不随会话 JSON 序列化；开关关闭时不会创建）。工作区根取 workDir，为空时传 null。
