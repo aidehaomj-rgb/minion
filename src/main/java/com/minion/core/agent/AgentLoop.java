@@ -368,6 +368,26 @@ public class AgentLoop {
     static String firstLine(String text) { return RuntimeLedger.firstLine(text); }
 
     public String stopRuntimeJob(String jobId) { return runtimeLedger.stopRuntimeJob(jobId); }
+
+    boolean costLedgerEnabled() {
+        return confirmGate != null && confirmGate.config() != null && confirmGate.config().costLedgerEnabled();
+    }
+
+    boolean browserCancelReceiptEnabled() {
+        return boundBrowserTool != null && boundBrowserTool.cancelReceiptEnabled();
+    }
+
+    /** P1-4 只读构造当前浏览器下载取消回执：不重复发送取消命令，sent 为本次取消出口真实下发结果。 */
+    public com.google.gson.JsonObject browserCancelReceiptJson(String guid, boolean sent) {
+        String progressState = "";
+        try {
+            com.minion.core.tools.browser.BrowserSession s = boundBrowserTool != null ? boundBrowserTool.browserSessionOrNull() : null;
+            if (s != null) progressState = s.browserDownloadProgressState(guid);
+        } catch (RuntimeException ignored) { }
+        boolean terminalCanceled = "canceled".equalsIgnoreCase(progressState);
+        return com.minion.core.tools.CancellationReceiptMapper.forBrowserDownload(sent, terminalCanceled,
+                "浏览器当前进度状态=" + (progressState.isEmpty() ? "unknown" : progressState) + "；浏览器下载取消不等于服务端业务停止");
+    }
     String awaitForegroundJobs() throws InterruptedException { return runtimeLedger.awaitForegroundJobs(); }
     public void configureTaskBudget(int windows, long tokens) { contextInspector.configureTaskBudget(windows, tokens); }
     void bindProgressBudget() { contextInspector.bindProgressBudget(); }
@@ -2068,12 +2088,13 @@ public class AgentLoop {
         if (!interrupted && steerCutResponse(response)) {
             // 这条流被运行中引导截断了（客户端把它提前结束 / 报了取消），不是模型的真实结论，也不是故障：
             // 已收到的正文补进历史，回到轮循环先把引导读进去。模型完整给完的输出不走这里，由工具批次入口处理
+            if (response.usage != null && costLedgerEnabled()) session.costLedger().recordUsage(response.usage);
             endCutStream(response.content, response.thinking, "incomplete".equals(response.finish));
             return out.restartRound();
         }
         if (response.usage != null) {
             session.usage.record(response.usage);
-            session.costLedger().recordUsage(response.usage);
+            if (costLedgerEnabled()) session.costLedger().recordUsage(response.usage);
             runBudget.record(response.usage);
             // §1.1 成本累计（真实 usage 才计费）与缓存打破判定（同轮 before/after 配对）
             if (costTrackingEnabled)

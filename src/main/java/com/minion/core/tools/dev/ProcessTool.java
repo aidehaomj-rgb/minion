@@ -235,13 +235,13 @@ public final class ProcessTool implements Tool {
         if("session_status".equals(action)) {
             String key=sessionKey(args);
             JsonObject r=sessions.status(key,runtimeJobs());
-            if(cancelReceiptEnabled())r.add("cancelReceipt",com.minion.core.tools.CancellationReceiptMapper.forProcessSession(r,sessions.descendantPossible(key)));
+            if(cancelReceiptEnabled())r.add("cancelReceipt",withCancelHint(com.minion.core.tools.CancellationReceiptMapper.forProcessSession(r,sessions.descendantPossible(key))));
             return r.get("ok").getAsBoolean()?ToolResult.success(r.toString()):ToolResult.errorWithoutSideEffects(r.toString());
         }
         if("session_stop".equals(action)) {
             String key=sessionKey(args);
             JsonObject r=sessions.stop(key,runtimeJobs());
-            if(cancelReceiptEnabled())r.add("cancelReceipt",com.minion.core.tools.CancellationReceiptMapper.forProcessSession(r,sessions.descendantPossible(key)));
+            if(cancelReceiptEnabled())r.add("cancelReceipt",withCancelHint(com.minion.core.tools.CancellationReceiptMapper.forProcessSession(r,sessions.descendantPossible(key))));
             return r.get("ok").getAsBoolean()?ToolResult.success(r.toString()):ToolResult.errorWithoutSideEffects(r.toString());
         }
         if("list".equals(action))return list();
@@ -271,6 +271,7 @@ public final class ProcessTool implements Tool {
         o.addProperty("readActions","session_read（别名 session_output）/session_wait：runId 或 id，可选 stdoutCursor/stderrCursor（别名 stdoutOffset/stderrOffset）显式游标、maxBytes、waitMillis；不传游标按已交付游标消费；返回 nextStdoutCursor/nextStderrCursor 供续读");
         o.addProperty("writeAction","write_stdin（别名 session_write）：runId 或 id、input（字符串，超 stdinMaxBytes 整块拒写）、closeStdin、writeTimeoutMillis；0 字节拒写返回 partialWriteUnknown:false");
         o.addProperty("otherActions","session_status、session_stop（runId/id）；help；只读 action：list/status/output/wait/session_read/session_output/session_wait/session_status/help");
+        o.addProperty("cancelReceipt","开关 cancelReceiptEnabled=true 时 stop/session_stop/status/session_status 附 cancelReceipt：state 五档 requested/driverAck/localExited/remoteConfirmed/unknown，descendantPossible=true 时 localExited 也不代表子进程已停，serverStoppedConfirmed 默认 false（localExited 不等于服务端业务停止）");
         return ToolResult.success(o.toString());
     }
 
@@ -372,6 +373,11 @@ public final class ProcessTool implements Tool {
     }
 
     /** P1-4：旧 status/stop 原文保留在 processReport，开关开启时包成带 cancelReceipt 的 JSON；关时上面原样返回。 */
+    private static com.google.gson.JsonObject withCancelHint(com.google.gson.JsonObject cr) {
+        cr.addProperty("hint", "五档 state：requested=仅发出取消请求未获确认；driverAck=驱动/宿主已执行 kill/stop 但本地进程仍退出中；localExited=本地进程已退出（descendantPossible=true 表示输出管道未关、子进程可能仍在跑）；remoteConfirmed=外部只读核验确认服务端已停止（默认不返回）；unknown=状态未知/超时/断线。localExited 不等于远端服务端任务已停止。");
+        return cr;
+    }
+
     private ToolResult withLegacyCancelReceipt(ToolResult original,String id) {
         if(original==null)return null;
         String txt=original.output==null?"":original.output;
@@ -382,7 +388,7 @@ public final class ProcessTool implements Tool {
         boolean desc=m!=null&&!alive&&m.reader.isAlive();
         JsonObject wrap=new JsonObject();
         wrap.addProperty("processReport",txt);
-        wrap.add("cancelReceipt",com.minion.core.tools.CancellationReceiptMapper.map(status,cancelRequested,alive,desc,false));
+        wrap.add("cancelReceipt",withCancelHint(com.minion.core.tools.CancellationReceiptMapper.map(status,cancelRequested,alive,desc,false)));
         return original.ok?ToolResult.success(wrap.toString()):ToolResult.errorWithoutSideEffects(wrap.toString());
     }
 

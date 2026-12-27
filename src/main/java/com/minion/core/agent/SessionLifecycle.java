@@ -94,7 +94,7 @@ final class SessionLifecycle {
             }
         }
         agentLoop.session.messages.add(message);
-        if (message.role == Message.Role.TOOL) agentLoop.session.costLedger().recordToolResult(message.content);
+        if (message.role == Message.Role.TOOL && agentLoop.costLedgerEnabled()) agentLoop.session.costLedger().recordToolResult(message.content);
         if (message.role == Message.Role.ASSISTANT) agentLoop.lastAssistantAt = System.currentTimeMillis();   // §5.1 闲置判据
         if (message.hasUserAuthorization() && agentLoop.session.taskState != null) agentLoop.session.taskState.latestUserEventId=message.eventId;
     }

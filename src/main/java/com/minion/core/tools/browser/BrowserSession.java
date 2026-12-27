@@ -2288,7 +2288,7 @@ public class BrowserSession {
         if (!cfg().preserveLeaseOnRebind) { releaseOwnerAudited(owner, "completed"); return null; }
         try { Tab live = lookupTab(held); if (live != null && !live.detached) return live; }
         catch (IOException | RuntimeException gone) { /* 页签关掉了：下面重新建 */ }
-        releaseTargetAudited(held, "crash");
+        releaseTargetAudited(held, "destroyed");
         return null;
     }
 
@@ -2354,7 +2354,7 @@ public class BrowserSession {
                 if (!shared) {
                     leases.bindWithinLimit(owner, target, cfg().maxTabLeasesClamped());
                     auditLeaseBind(owner, target);
-                } else if (leases.targetOf(owner) != null) releaseOwnerAudited(owner, "reconnect");
+                } else if (leases.targetOf(owner) != null) releaseOwnerAudited(owner, "rebind");
             }
             leases.touch(owner);
         }
@@ -2371,7 +2371,7 @@ public class BrowserSession {
             refuseForeignLease(owner, targetId);
             if (cfg().tabLeaseAutoCreate && !owner.isEmpty()) {
                 boolean shared = defaultTab() != null && targetId.equals(defaultTab().targetId);
-                if (shared) { if (leases.targetOf(owner) != null) releaseOwnerAudited(owner, "reconnect"); }
+                if (shared) { if (leases.targetOf(owner) != null) releaseOwnerAudited(owner, "rebind"); }
                 else leases.bindWithinLimit(owner, targetId, cfg().maxTabLeasesClamped());
                 auditLeaseBind(owner, targetId);
                 leases.touch(owner);
@@ -2393,6 +2393,21 @@ public class BrowserSession {
         if (handle == null) return;
         releaseTargetAudited(handle.targetId(), "crash");
         handle.reset();
+    }
+
+    /** 按指定 targetId 建立独立调用作用域执行只读探测并恢复；目标页不存在或属于其它会话租约时抛 IOException，绝不落到共享默认页，也不改全局 current。 */
+    public <T> T callOnTargetTab(String targetId, String ownerKey, TabCall<T> call) throws IOException {
+        if (targetId == null || targetId.trim().isEmpty()) throw new IOException("目标页签 targetId 为空");
+        Tab tab;
+        synchronized (structureLock) {
+            ensureConnected();
+            tab = lookupTab(targetId.trim());
+        }
+        if (tab == null || tab.detached) throw new IOException("标签页不存在: " + targetId);
+        String leaseOwner = leases.ownerOf(tab.targetId);
+        if (leaseOwner != null && !leaseOwner.isEmpty() && !leaseOwner.equals(ownerKey == null ? "" : ownerKey))
+            throw new IOException("目标页签属于其他会话租约，跳过探测");
+        return runOnTab(tab, callHandle(), TAB_LOCK_WAIT_MS, call);
     }
 
     /** 在指定页签上执行一次调用；targetId 为空用默认页签。别的会话切页签不影响这里。 */
@@ -3242,6 +3257,13 @@ public class BrowserSession {
 
     /** 坐标动作执行前解析并实时复核页面版本；返回的 x/y 是主视口 CSS 坐标。 */
     public JsonObject visualTarget(JsonObject args) throws IOException { return locked(() -> visualTargetLocked(args)); }
+
+    /** 只读返回当前作用域页签视觉观察的图像宽高 [imageWidth, imageHeight]，无观察时返回 null（供坐标兜底写前范围预检）。 */
+    public int[] visualImageBounds() {
+        Tab t = cur();
+        BrowserVisual.Observation ob = t != null ? t.visualObservation : null;
+        return ob == null ? null : new int[]{ob.imageWidth, ob.imageHeight};
+    }
     private JsonObject visualTargetLocked(JsonObject args) throws IOException {
         BrowserVisual.Observation observation = requireVisual(args);
         JsonObject scene = visualScene();
@@ -5930,21 +5952,13 @@ public class BrowserSession {
      * 请求浏览器取消某个下载（Browser.cancelDownload）。不占会话锁：面板线程调它时，模型线程可能正拿着锁做别的浏览器操作。
      * 只表示“请求已送达”，下载是否真的停下要等浏览器的 canceled 事件。浏览器没连上返回 false。
      */
-    /** P1-4：真实执行取消请求并汇总当前浏览器报告的 guid 下载状态（供工具层按需附 cancelReceipt）。 */
-    public JsonObject downloadCancelState(String guid) {
+    /** P1-4：只读查询浏览器当前报告的 guid 下载进度状态（不重复发送取消命令）；无记录或未知返回空串。 */
+    public String browserDownloadProgressState(String guid) {
         String g = guid == null ? "" : guid.trim();
-        boolean sent = requestDownloadCancel(g);
+        if (g.isEmpty()) return "";
         JsonObject latest = latestDownload(g);
-        String progressState = latest.has("progress") && latest.get("progress").isJsonObject()
+        return latest.has("progress") && latest.get("progress").isJsonObject()
                 ? value(latest.getAsJsonObject("progress"), "state") : "";
-        boolean canceled = "canceled".equals(progressState);
-        JsonObject o = new JsonObject();
-        o.addProperty("ok", sent || canceled);
-        o.addProperty("guid", g);
-        o.addProperty("cancelSent", sent);
-        o.addProperty("browserDownloadState", progressState.isEmpty() ? "unknown" : progressState);
-        o.addProperty("terminalCanceled", canceled);
-        return o;
     }
 
     public boolean requestDownloadCancel(String guid) {

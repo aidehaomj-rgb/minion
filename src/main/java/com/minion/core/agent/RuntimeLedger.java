@@ -141,8 +141,14 @@ final class RuntimeLedger {
                 java.util.function.Predicate<String> cancel=agentLoop.browserDownloadCanceller;
                 boolean sent=cancel!=null&&cancel.test(job.externalInstanceId);
                 jobs.cancel(jobId,"用户在右侧运行工作区请求停止");
-                return sent?"已请求浏览器取消下载 "+firstLine(job.description)+"；浏览器回报 canceled 之前不视为已停止"
-                        :"浏览器没有连着，取消请求没有送达；已登记取消请求，下载是否停下需要你核对";
+                String browserCancelMsg = sent ? "已请求浏览器取消下载 " + firstLine(job.description) + "；浏览器回报 canceled 之前不视为已停止"
+                        : "浏览器没有连着，取消请求没有送达；已登记取消请求，下载是否停下需要你核对";
+                if (agentLoop.browserCancelReceiptEnabled()) {
+                    JsonObject wrap = new JsonObject();
+                    wrap.add("cancelReceipt", agentLoop.browserCancelReceiptJson(job.externalInstanceId, sent));
+                    return browserCancelMsg + "\n" + wrap.toString();
+                }
+                return browserCancelMsg;
             }
             if(kind.startsWith("process")&&agentLoop.boundProcessTool!=null){
                 com.google.gson.JsonObject args=new com.google.gson.JsonObject();

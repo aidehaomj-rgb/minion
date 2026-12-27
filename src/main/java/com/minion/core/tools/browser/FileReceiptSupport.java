@@ -115,28 +115,67 @@ public final class FileReceiptSupport {
 
     public static JsonObject uploadReceipt(List<Path> files, Path workspaceRoot, int limitMb,
                                            java.util.function.Predicate<Path> allowed) {
-        JsonObject r = base(files != null && !files.isEmpty() ? files.get(0) : null, workspaceRoot, "", UPLOAD_SCOPE);
-        r.addProperty("hashInterrupted", false);
-        r.addProperty("hashSkipped", false);
-        if (files == null || files.isEmpty()) {
-            r.addProperty("terminalState", "unknown"); r.addProperty("reason", "file_missing"); r.addProperty("hashSkipped", true);
+        com.google.gson.JsonArray arr = new com.google.gson.JsonArray();
+        int fileCount = files != null ? files.size() : 0;
+        int hashFileCount = 0;
+        boolean anyInterrupted = false;
+        for (int i = 0; i < fileCount; i++) {
+            JsonObject item = uploadFileItem(files.get(i), workspaceRoot, limitMb, allowed);
+            arr.add(item);
+            boolean skipped = item.has("hashSkipped") && item.get("hashSkipped").getAsBoolean();
+            boolean interrupted = item.has("hashInterrupted") && item.get("hashInterrupted").getAsBoolean();
+            if (interrupted) anyInterrupted = true;
+            if (!skipped && !interrupted && item.get("sha256").getAsString().length() == 64) hashFileCount++;
+        }
+        Path first = fileCount > 0 ? files.get(0) : null;
+        JsonObject r = base(first, workspaceRoot, "", UPLOAD_SCOPE);
+        r.addProperty("hashInterrupted", anyInterrupted);
+        r.addProperty("fileCount", fileCount);
+        r.addProperty("hashFileCount", hashFileCount);
+        r.add("files", arr);
+        if (fileCount == 0) {
+            r.addProperty("terminalState", "unknown");
+            r.addProperty("reason", "file_missing");
+            r.addProperty("hashSkipped", true);
             return r;
         }
-        Path file = files.get(0);
-        if (allowed != null && !allowed.test(file)) {
-            r.addProperty("terminalState", "unknown"); r.addProperty("reason", "path_not_allowed"); r.addProperty("hashSkipped", true);
-            return r;
+        JsonObject f0 = arr.get(0).getAsJsonObject();
+        r.addProperty("size", f0.get("size").getAsLong());
+        r.addProperty("mtime", f0.get("mtime").getAsLong());
+        r.addProperty("sizeStable", f0.get("sizeStable").getAsBoolean());
+        r.addProperty("terminalState", f0.get("terminalState").getAsString());
+        if (fileCount == 1) {
+            r.addProperty("sha256", f0.get("sha256").getAsString());
+            r.addProperty("hashSkipped", f0.get("hashSkipped").getAsBoolean());
+            r.addProperty("reason", f0.get("reason").getAsString());
+        } else {
+            r.addProperty("sha256", "");
+            r.addProperty("hashSkipped", true);
+            r.addProperty("reason", "see_files_array");
+        }
+        return r;
+    }
+
+    private static JsonObject uploadFileItem(Path file, Path workspaceRoot, int limitMb,
+                                             java.util.function.Predicate<Path> allowed) {
+        JsonObject item = base(file, workspaceRoot, "", UPLOAD_SCOPE);
+        item.addProperty("hashInterrupted", false);
+        item.addProperty("hashSkipped", false);
+        if (file == null || (allowed != null && !allowed.test(file))) {
+            item.addProperty("reason", "path_not_allowed");
+            item.addProperty("hashSkipped", true);
+            return item;
         }
         boolean exists = isRegular(file);
         long size = exists ? readSize(file, REAL_SAMPLER) : 0L;
-        r.addProperty("size", size);
-        r.addProperty("mtime", exists ? file.toFile().lastModified() : 0L);
-        r.addProperty("sizeStable", exists);
-        r.addProperty("terminalState", exists ? "completed" : "unknown");
-        r.addProperty("reason", exists ? "ok" : "file_missing");
-        r.addProperty("fileCount", files.size());
-        applyHash(r, file, exists, size, limitMb);
-        return r;
+        item.addProperty("size", size);
+        item.addProperty("mtime", exists ? file.toFile().lastModified() : 0L);
+        item.addProperty("sizeStable", exists);
+        item.addProperty("terminalState", exists ? "completed" : "unknown");
+        item.addProperty("reason", exists ? "ok" : "file_missing");
+        applyHash(item, file, exists, size, limitMb);
+        if ("hashInterrupted".equals(item.get("reason").getAsString())) item.addProperty("hashSkipped", true);
+        return item;
     }
 
     private static void applyHash(JsonObject r, Path file, boolean exists, long size, int limitMb) {

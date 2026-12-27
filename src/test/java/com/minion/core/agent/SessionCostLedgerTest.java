@@ -32,6 +32,7 @@ public class SessionCostLedgerTest {
     @Rule public TemporaryFolder tmp = new TemporaryFolder();
 
     private final List<AgentLoop> loops = new ArrayList<AgentLoop>();
+    private final java.util.Map<AgentLoop, Config> loopConfigs = new java.util.IdentityHashMap<AgentLoop, Config>();
 
     @After public void tearDown() {
         for (AgentLoop l : loops) try { l.shutdown(); } catch (RuntimeException ignored) { }
@@ -52,10 +53,12 @@ public class SessionCostLedgerTest {
     private AgentLoop newLoop(String folder) throws Exception {
         Path root = tmp.newFolder(folder).toPath();
         Workspace ws = new Workspace(root.toString());
-        ConfirmGate gate = new ConfirmGate(Config.load(root.resolve("cfg")), new FakeConfirmUi(com.minion.core.tools.confirm.ConfirmUi.Decision.APPROVE));
+        Config loopCfg = Config.load(root.resolve("cfg"));
+        ConfirmGate gate = new ConfirmGate(loopCfg, new FakeConfirmUi(com.minion.core.tools.confirm.ConfirmUi.Decision.APPROVE));
         AgentLoop loop = new AgentLoop(new FakeLlmClient(), new ToolRegistry(), new SystemPromptBuilder(null), gate,
                 new AgentUi() { }, null, ws, Session.create(ws.workDir(), "fake"));
         loops.add(loop);
+        loopConfigs.put(loop, loopCfg);
         return loop;
     }
 
@@ -82,11 +85,15 @@ public class SessionCostLedgerTest {
 
     @Test public void appendLiveProductionHookCountsToolCharsAndUtf8Bytes() throws Exception {
         AgentLoop loop = newLoop("ws-append");
+        // 开关默认关闭：零分配、零记账（P2-1）
+        loop.appendLive(Message.toolResult("t0", "Bash", "off-stage", true));
+        assertNull(loop.session.existingCostLedger());
+        loopConfigs.get(loop).set("cost.ledger.enabled", "true");
         loop.appendLive(Message.toolResult("t1", "Bash", "ab中", true));
         JsonObject j = loop.session.costLedger().toJson(0);
         assertEquals(3, j.get("toolResultChars").getAsLong());
         assertEquals(5, j.get("toolResultBytes").getAsLong());
-        // 开关默认关闭时即便有累计，ContextTool 也不暴露 costLedger
+        // 开关关闭的 ContextTool 即便内部有账本累计也不暴露 costLedger
         Config cfg = Config.load(tmp.newFolder("default-cfg").toPath());
         ContextTool tool = new ContextTool(loop.session, 10000, cfg);
         ToolResult r = tool.execute(statusArgs());

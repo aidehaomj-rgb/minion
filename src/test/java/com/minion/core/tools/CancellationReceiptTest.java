@@ -82,10 +82,11 @@ public class CancellationReceiptTest {
         assertEquals("localExited", canceled.get("state").getAsString());
         assertFalse(canceled.get("serverStoppedConfirmed").getAsBoolean());
         JsonObject sent = CancellationReceiptMapper.forBrowserDownload(true, false, "");
-        assertEquals("driverAck", sent.get("state").getAsString());
+        assertEquals("requested", sent.get("state").getAsString());
+        assertFalse(sent.get("localExited").getAsBoolean());
         assertFalse(sent.get("serverStoppedConfirmed").getAsBoolean());
         JsonObject unsent = CancellationReceiptMapper.forBrowserDownload(false, false, "");
-        assertEquals("requested", unsent.get("state").getAsString());
+        assertEquals("unknown", unsent.get("state").getAsString());
         assertFalse(unsent.get("serverStoppedConfirmed").getAsBoolean());
     }
 
@@ -160,17 +161,17 @@ public class CancellationReceiptTest {
         BrowserActionTool tool = new BrowserActionTool(session);
         tool.setClosedLoopConfig(cfg);
 
-        ToolResult off = tool.cancelDownloadWithReceipt("guid-x");
-        assertFalse(JsonParser.parseString(off.output).getAsJsonObject().has("cancelReceipt"));
+        assertFalse(tool.cancelReceiptEnabled());
+        boolean sent = session.requestDownloadCancel("guid-x");
+        assertFalse(sent);
+        assertEquals("", session.browserDownloadProgressState("guid-x"));
+        JsonObject cr = CancellationReceiptMapper.forBrowserDownload(sent, false, "未送达核对");
+        assertEquals("unknown", cr.get("state").getAsString());
+        assertFalse(cr.get("serverStoppedConfirmed").getAsBoolean());
 
         cfg.cancelReceiptEnabled = true;
         tool.setClosedLoopConfig(cfg);
-        ToolResult on = tool.cancelDownloadWithReceipt("guid-x");
-        JsonObject j = JsonParser.parseString(on.output).getAsJsonObject();
-        assertTrue(j.has("cancelReceipt"));
-        JsonObject cr = j.getAsJsonObject("cancelReceipt");
-        assertEquals("requested", cr.get("state").getAsString());
-        assertFalse(cr.get("serverStoppedConfirmed").getAsBoolean());
+        assertTrue(tool.cancelReceiptEnabled());
     }
 
     @Test public void browserDownloadCanceledOverFakeCdpMapsLocalExitedNotServerStopped() throws Exception {
@@ -205,10 +206,11 @@ public class CancellationReceiptTest {
             cfg.cancelReceiptEnabled = true;
             BrowserActionTool tool = new BrowserActionTool(session);
             tool.setClosedLoopConfig(cfg);
-            ToolResult r = tool.cancelDownloadWithReceipt("gc");
-            assertTrue(r.output, r.ok);
-            JsonObject j = JsonParser.parseString(r.output).getAsJsonObject();
-            JsonObject cr = j.getAsJsonObject("cancelReceipt");
+            boolean sent = session.requestDownloadCancel("gc");
+            assertTrue(sent);
+            assertEquals("canceled", session.browserDownloadProgressState("gc"));
+            JsonObject cr = CancellationReceiptMapper.forBrowserDownload(sent,
+                    "canceled".equals(session.browserDownloadProgressState("gc")), "");
             assertEquals("localExited", cr.get("state").getAsString());
             assertFalse(cr.get("serverStoppedConfirmed").getAsBoolean());
             assertTrue(cr.get("localExited").getAsBoolean());

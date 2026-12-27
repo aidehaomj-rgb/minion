@@ -208,6 +208,7 @@ public class Session {
     public UsageTracker usage = new UsageTracker();
     /** P1-5 会话级成本账本（纯内存、不随会话 JSON 序列化，Gson 反序列化后惰性补建）。 */
     private transient com.minion.core.context.SessionCostLedger costLedger;
+    public com.minion.core.context.SessionCostLedger existingCostLedger() { return costLedger; }
     public synchronized com.minion.core.context.SessionCostLedger costLedger() {
         if (costLedger == null) costLedger = new com.minion.core.context.SessionCostLedger();
         return costLedger;

@@ -40,8 +40,16 @@ public class TargetPathTest {
         ScriptEngine nashorn;
         String pageName = "one";
 
+        String currentTab = "sim-tab-1";
+
         PathSimSession() { super(null, new CdpClient(100, 100)); }
         @Override public void adoptConfig(BrowserConfig c) { super.adoptConfig(c); if (c != null) this.config = c; }
+
+        @Override public String currentTabId() { return currentTab; }
+
+        @Override public <T> T callOnTargetTab(String targetId, String ownerKey, TabCall<T> call) throws IOException {
+            return call.run();
+        }
 
         @Override synchronized String inspect(String expression) throws IOException {
             if (frameThrows) throw new IOException("JS 异常: 跨域或未就绪frame，禁止回退顶层");

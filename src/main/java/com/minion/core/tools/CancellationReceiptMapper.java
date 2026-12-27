@@ -58,16 +58,16 @@ public final class CancellationReceiptMapper {
     }
 
     public static JsonObject forBrowserDownload(boolean cancelSent, boolean terminalCanceled, String detailSuffix) {
+        if (!cancelSent) {
+            return build("unknown", false, false, false, false,
+                    "取消请求未送达浏览器（连接不可用或命令发送失败），下载是否已停止未知，需人工核对（非远端业务服务端停止）" + suffix(detailSuffix));
+        }
         if (terminalCanceled) {
             return build("localExited", true, true, false, false,
                     "浏览器报告该 guid 下载终态为 canceled，本地浏览器下载任务已结束（非远端业务服务端停止）" + suffix(detailSuffix));
         }
-        if (cancelSent) {
-            return build("driverAck", false, true, false, false,
-                    "已向浏览器下发取消命令且驱动已接收，本地下载终态尚未确认为 canceled（非远端业务服务端停止）" + suffix(detailSuffix));
-        }
         return build("requested", false, true, false, false,
-                "仅请求取消下载（命令未确认送达驱动/连接不可用），状态未知待核对（非远端业务服务端停止）" + suffix(detailSuffix));
+                "仅向浏览器发出取消请求，浏览器尚未回报该 guid 终态 canceled，不视为已停止（非远端业务服务端停止）" + suffix(detailSuffix));
     }
 
     private static String suffix(String extra) { return extra == null || extra.isEmpty() ? "" : "；" + extra; }

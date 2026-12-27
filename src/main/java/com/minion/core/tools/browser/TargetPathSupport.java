@@ -47,6 +47,14 @@ public final class TargetPathSupport {
         JsonArray chain = new JsonArray();
         int matches = -1;
         String sel = selector == null ? "" : selector.trim();
+        if (sel.isEmpty()) {
+            tp.add("openShadowChain", chain);
+            tp.addProperty("targetId", session != null ? session.currentTabId() : "");
+            tp.addProperty("observationEpoch", session != null ? session.observationEpoch() : 0L);
+            if (ref != null && !ref.trim().isEmpty()) tp.addProperty("ref", ref.trim());
+            tp.addProperty("matches", 0);
+            return tp;
+        }
         if (session != null && !sel.isEmpty()) {
             try {
                 String raw = session.inspect(targetPathScript(frameSelector, sel));

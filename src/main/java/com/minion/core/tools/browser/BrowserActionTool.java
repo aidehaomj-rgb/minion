@@ -44,19 +44,15 @@ public class BrowserActionTool implements Tool {
     public void setTaskRevision(long revision){this.taskRevision=revision;}
     public long taskRevision(){return taskRevision;}
     BrowserConfig closedLoopConfig(){BrowserConfig c=closedLoopConfigOverride!=null?closedLoopConfigOverride:(manager==null?null:manager.config());return c!=null?c:fallbackClosedLoopConfig;}
-    /** 请求浏览器取消某个下载；不占会话锁，面板线程可以直接调。浏览器没连上 / 请求没送达返回 false */
-    /** P1-4：执行浏览器下载取消并在 cancelReceiptEnabled=true 时附统一分级 cancelReceipt（serverStoppedConfirmed 恒 false）。 */
-    public ToolResult cancelDownloadWithReceipt(String guid){
-        JsonObject st=fixed!=null?fixed.downloadCancelState(guid):(manager!=null?manager.session().downloadCancelState(guid):new JsonObject());
-        JsonObject out=st.deepCopy();
-        if(closedLoopConfig().cancelReceiptEnabled&&st.has("cancelSent")){
-            out.add("cancelReceipt",com.minion.core.tools.CancellationReceiptMapper.forBrowserDownload(
-                    st.get("cancelSent").getAsBoolean(),st.get("terminalCanceled").getAsBoolean(),
-                    "取消对象是浏览器本地下载任务，不等于服务端业务任务已停止"));
-        }
-        return out.has("ok")&&out.get("ok").getAsBoolean()?ToolResult.success(out.toString()):ToolResult.error(out.toString());
+    /** P1-4：当前生效 cancelReceipt 开关（供 RuntimeLedger 浏览器取消出口判断）。 */
+    public boolean cancelReceiptEnabled(){return closedLoopConfig().cancelReceiptEnabled;}
+
+    /** P1-4：安全读取当前 BrowserSession（manager/fixed/session 任一为 null 或抛异常都返回 null）。 */
+    public BrowserSession browserSessionOrNull(){
+        try{return manager==null?fixed:manager.session();}catch(RuntimeException e){return null;}
     }
 
+    /** 请求浏览器取消某个下载；不占会话锁，面板线程可以直接调。浏览器没连上 / 请求没送达返回 false */
     public boolean requestDownloadCancel(String guid){
         BrowserSession session=manager==null?fixed:manager.session();
         return session!=null&&session.requestDownloadCancel(guid);
@@ -99,7 +95,19 @@ public class BrowserActionTool implements Tool {
             + "可选闭环参数：reobserve=true 时旧 ref/观察过期会先做一次受控重观察、同 frame 唯一候选才换绑执行，歧义拒写不盲点；expectTargetId 绑定目标页签、expectedObservationEpoch 绑定观察代数（探测 / 回执里给的 observationEpoch），对不上就不发；回执 closedLoop 块给出 verified/uncertain/not_sent（tools.json browser.postActionReadback / closedLoopDiagnostics 默认开，关掉恢复基线路径）。"
             + "业务回执（tools.json browser.truthReceiptEnabled，默认关）：开着时真正发了出去的写动作，结果里多一个 businessTruth 块，只按这次动作发出之后、本页签上的服务端响应判 businessConfirmed / businessUnconfirmed / unknown（页面回执出来了不等于业务成功）；"
             + "truthUrlContains=响应地址要包含的字样，同地址的请求分不清时必带，候选不止一条判 unknown；truthSuccessText=响应正文必须包含的字样，不带就只看状态码；truthFailText=正文里出现即算业务拒绝。"
-            + "truthReceiptStrict=true 时没确认的会让会话暂停（waiting_user），人工核对后带 resumeToken 调 resume，之后同一个目标的点击照常发出。";
+            + "truthReceiptStrict=true 时没确认的会让会话暂停（waiting_user），人工核对后带 resumeToken 调 resume，之后同一个目标的点击照常发出。"
+            + "坐标兜底（仅当 tools.json browser.coordinateFallbackEnabled=true 且调用传 allowCoordinate=true 时进入）：参数 allowCoordinate=true 表示请求对无 ref/无选择器目标（如 canvas）做坐标兜底；"
+            + "必须先经 BrowserScreenshot 观察并提供 observationId、expectedVersion（截图页版本）和图内非负整数 x/y（限制在该截图 imageWidth/imageHeight 像素范围内，非整数/负数/超界一律按 invalid_coordinate 写前拒绝、noSideEffect=true，绝不盲点）；"
+            + "可选 expectedObservationEpoch（观察代数）与 expectTargetId（期望页签）对不上则不执行。仍需 userConfirmed=true 且只走一次标准危险确认守卫链（命中危险字样时卡片写明命中危险，未命中时一张坐标兜底确认卡）；"
+            + "计划任务无人值守（BrowserUnattended）且会话非自动批准/完全授权时不弹 GUI 卡、问=拒不执行（noSideEffect=true）。坐标兜底不穿透封闭 Shadow DOM，开关关闭时传 allowCoordinate=true 也会明确拒绝。"
+            + "定位回执补充（tools.json browser.targetPathEnabled=true，默认关）：有 selector 的定位动作回执附 targetPath（targetId 为实际执行页、frameChain 解析 frameSelector 链、openShadowChain 仅列开放 Shadow 宿主标识、绝不穿透 closed shadow、ref、observationEpoch、matches），"
+            + "失败结果附机器可读 errorCode（同时给 code，原中文错误保留在 message/原字段）：ambiguousTarget=多候选歧义未写、crossOriginFrame=frameSelector 找不到目标 frame 或跨域不可访问、not_found=元素未找到（含封闭 shadow 内不可见）、stale=观察过期或版本不符；无定位目标的动作不附加 targetPath。"
+            + "页签审计（browser.tabAuditEnabled=true，默认关）：status 返回 tabAudit（tabAuditScope=global_recent，表示全局跨会话最近 50 条页签归属事件而非仅当前会话）与 tabAuditTotal（全局累计事件数），"
+            + "releaseReason 常见值 completed/timeout/steer/manual/rebind（改绑切回共享默认页）/destroyed（页签被外部关闭销毁）；审计不记录 type 输入正文。"
+            + "取消分级回执（browser.cancelReceiptEnabled=true，默认关）：取消结果附 cancelReceipt（state/localExited/cancelRequested/descendantPossible/serverStoppedConfirmed/detail）——"
+            + "state 五档：requested=仅发出取消请求、未确认停止；driverAck=驱动/宿主已执行停止但本地进程仍退出中；localExited=本地已退出或已取消（descendantPossible=true 表示输出管道未关、子进程可能仍在跑）；remoteConfirmed=外部只读核验确认服务端已停止（默认不返回）；unknown=状态未知或取消未送达（sent=false）。"
+            + "serverStoppedConfirmed 只在显式外部核验确认时为 true，浏览器下载取消永不表示服务端业务已停止。生产出口：右侧运行任务停止（RuntimeLedger）的浏览器下载分支返回文本保留原前缀、第二行附 {\"cancelReceipt\":{...}} JSON；"
+            + "进程停止/状态由 ProcessTool 在开关开时附 cancelReceipt（含 hint 字段解释），关时逐字节同基线。";
     /** 快照（2026-12-20 对标优化）：说明单独放着 */
     static final String SNAPSHOT_HELP = "快照：ax_snapshot 的每一行带 focused（页面焦点在它上）、in-viewport，能滚的节点带 scrollable up/down（还能滚多少 CSS 像素），树后面列出文档和没有引用的滚动容器；"
             + "页面没跳转时带 diff=true 只取相对上一份的增量（+ 新增、~ 变化、- 消失，没变的 @no_change 只报个数），引用和上一份一样、照常可用，省上下文；"
@@ -125,7 +133,11 @@ public class BrowserActionTool implements Tool {
     /** 下载与导出（内网浏览器方案 BR7）：同上 */
     static final String EXPORT_HELP = "下载与导出：download_setup 不带 path 时目录是 tools.json 的 browser.downloadDir（没配就是工作区下的 browser-downloads/）；download_wait（不带 guid = 最近开始的那个下载；timeoutMs 默认 10000）等到它完成并核验，"
             + "回路径 / 大小 / SHA-256；被取消回 failed，等到超时还没有终态回 unknown（不猜成没成）。paginate 带 format=csv 和 outputPath=*.csv 时，各页按表头合并成一份 CSV"
-            + "（列按表头名字对齐、按主键去重、= + - @ 开头的格子前置单引号），原来的 JSON 证据放在同名的 .json 里。";
+            + "（列按表头名字对齐、按主键去重、= + - @ 开头的格子前置单引号），原来的 JSON 证据放在同名的 .json 里。"
+            + "文件真值回执 fileReceipt（tools.json browser.fileReceiptEnabled=true 时附加，默认关不加）：下载 terminalState 分 completed/partial/in_progress/failed/canceled/unknown，只有浏览器报 completed 且两次读取 size 稳定（sizeStable=true）且无 .crdownload 残留才给 completed；"
+            + "sha256 仅在文件大小不超过 fileHashLimitMb（夹 1..200MB）且大小稳定时计算，超限 hashSkipped=true、reason=size_limit（正常预算跳过，不是文件损坏），其它 reason 含 file_missing/hash_unavailable/hashInterrupted/crdownload_present/size_not_stable；"
+            + "上传 fileReceipt.scope=page_receipt_not_server_content_hash 只代表本地文件大小/哈希加页面回执，绝不代表服务端内容哈希已验（下载 scope=download_terminal_and_file）。"
+            + "多文件上传：每个文件的 path/size/sha256/hashSkipped/reason 逐项放在 files 数组里各自独立过路径边界与大小上限；此时顶层 sha256 留空、hashSkipped=true、reason=see_files_array（单文件时顶层 sha256 仍等于该文件哈希），hashFileCount 为实际完成 SHA-256 的文件数。";
     /** 站点策略 / 危险动作 / 审计（内网浏览器方案 BR8）：同上 */
     static final String POLICY_HELP = "安全：配了 browser.allowedOrigins / deniedOrigins 时只操作清单里的站点——去不了的地址 open 会直接拒绝，"
             + "重定向到清单之外的页面之后所有动作都不执行（status 里带 policy 和原因；用 open 回到允许的站点）。"
@@ -581,7 +593,7 @@ public class BrowserActionTool implements Tool {
         }
         // 审计（内网浏览器方案 BR8）：一次调用一行摘要；被站点策略 / 危险动作挡下的也记（ok=false）。记的是实际执行的那一份参数
         BrowserAudit.note(manager,confirmGate,actualTarget?auditUrl(args,actual,session):auditedUrl(session,args),name(),executed[0],out.ok);
-        if(closedLoopConfig().targetPathEnabled)out=augmentTargetPathAndCode(session,args,earlyAction,out);
+        if(closedLoopConfig().targetPathEnabled){String probeTabId=actual[0]!=null&&!actual[0].isEmpty()?actual[0]:actionTabId;out=augmentTargetPathAndCode(session,args,earlyAction,out,probeTabId);}
         return out;
     }
 
@@ -839,7 +851,7 @@ public class BrowserActionTool implements Tool {
                         }else state.add("dialog",dialog);
                         // 配了站点策略时带上放不放行（内网浏览器方案 BR8）：被拒的页面上动作都执行不了，模型在这里看到原因；清单写错了也在这里说
                         if(s.policy().restricted()){JsonObject p=new JsonObject();String refusal=s.policyRefusal();p.addProperty("allowed",refusal==null);p.addProperty("reason",refusal==null?"":refusal);if(!s.policy().problem().isEmpty())p.addProperty("problem",s.policy().problem());state.add("policy",p);}
-                        if(closedLoopConfig().tabAuditEnabled){state.add("tabAudit",TabAuditJournal.shared().recentJson(50));state.addProperty("tabAuditTotal",TabAuditJournal.shared().totalCount());}
+                        if(closedLoopConfig().tabAuditEnabled){state.add("tabAudit",TabAuditJournal.shared().recentJson(50));state.addProperty("tabAuditTotal",TabAuditJournal.shared().totalCount());state.addProperty("tabAuditScope","global_recent");}
                         return ok(state);
                     }
                     if("manual_takeover".equals(action))return ok(r.pause(text(a,"value")));
@@ -1702,11 +1714,12 @@ public class BrowserActionTool implements Tool {
         out.addProperty("followed",true);
         return out;
     }
-    /** P1-3：targetPathEnabled=true 时给定位/动作 JSON 回执补 targetPath、给失败回执补 errorCode（保留原中文文本于 message 或原文内）。 */
-    private ToolResult augmentTargetPathAndCode(BrowserSession s,JsonObject a,String action,ToolResult out){
+    /** P1-3：targetPathEnabled=true 时给定位/动作 JSON 回执补 targetPath（按实际执行页探测）、给失败回执补 errorCode（保留原中文文本于 message 或原文内）。 */
+    private ToolResult augmentTargetPathAndCode(BrowserSession s,JsonObject a,String action,ToolResult out,String targetTabId){
         if(out==null)return null;
         JsonObject obj=null;
         try{if(out.output!=null&&out.output.trim().startsWith("{")){com.google.gson.JsonElement el=JsonParser.parseString(out.output);if(el.isJsonObject())obj=el.getAsJsonObject();}}catch(RuntimeException ignored){}
+        JsonObject tp=probeTargetPathOnTab(s,a,targetTabId,handle!=null?handle.ownerKey():"");
         if(!out.ok){
             String code=TargetPathSupport.classifyErrorCode(out.output==null?"":out.output,obj);
             if(code.isEmpty())return out;
@@ -1714,52 +1727,83 @@ public class BrowserActionTool implements Tool {
             if(obj==null)body.addProperty("message",out.output==null?"":out.output);
             body.addProperty("errorCode",code);
             if(!body.has("code"))body.addProperty("code",code);
-            try{if(!text(a,"selector").isEmpty())body.add("targetPath",TargetPathSupport.probeTargetPath(s,text(a,"frameSelector"),text(a,"selector"),text(a,"ref")));}catch(RuntimeException ignored){}
+            if(tp!=null)body.add("targetPath",tp);
             return out.noSideEffect?ToolResult.errorWithoutSideEffects(body.toString()):ToolResult.error(body.toString());
         }
-        if(obj!=null){
-            try{obj.add("targetPath",TargetPathSupport.probeTargetPath(s,text(a,"frameSelector"),text(a,"selector"),text(a,"ref")));return ToolResult.success(obj.toString());}
-            catch(RuntimeException ignored){return out;}
+        if(obj!=null&&tp!=null){
+            obj.add("targetPath",tp);
+            return ToolResult.success(obj.toString());
         }
         return out;
     }
 
-    /** P1-3 坐标兜底：必须 coordinateFallbackEnabled=true + allowCoordinate=true + userConfirmed/ConfirmGate 确认 + epoch/页签核验 + 危险确认，才走既有 xy_click 通道。 */
+    private static JsonObject probeTargetPathOnTab(BrowserSession s,JsonObject a,String targetTabId,String ownerKey){
+        String sel=text(a,"selector"),ref=text(a,"ref");
+        if(s==null||targetTabId==null||targetTabId.isEmpty()||(sel.isEmpty()&&ref.isEmpty()))return null;
+        try{
+            return s.callOnTargetTab(targetTabId,ownerKey,()->TargetPathSupport.probeTargetPath(s,text(a,"frameSelector"),sel,ref));
+        }catch(Exception goneOrForeign){return null;}
+    }
+
+    private static ToolResult invalidCoordinate(String message){
+        JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","invalid_coordinate");err.addProperty("code","invalid_coordinate");
+        err.addProperty("message",message==null?"坐标参数无效，未执行点击":message);
+        return ToolResult.errorWithoutSideEffects(err.toString());
+    }
+
+    /** P1-3 坐标兜底：开关 + allowCoordinate + epoch/页签/整数范围预检 + BrowserDanger 单次标准确认链（含无人值守 nonInteractive）后走既有 xy_click。 */
     private ToolResult coordinateFallbackClick(BrowserSession s,JsonObject a){
         if(!closedLoopConfig().coordinateFallbackEnabled){
             JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","coordinateFallbackDisabled");
             err.addProperty("message","coordinateFallbackEnabled 开关未开启，坐标兜底已拒绝，未执行任何点击");return ToolResult.errorWithoutSideEffects(err.toString());
         }
+        long expectedEpoch=epochArg(a,"expectedObservationEpoch");
+        if(expectedEpoch>0&&expectedEpoch!=s.observationEpoch()){
+            JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","stale");
+            err.addProperty("message","expectedObservationEpoch 已过期（期望 "+expectedEpoch+"，当前 "+s.observationEpoch()+"），坐标兜底未执行");return ToolResult.errorWithoutSideEffects(err.toString());
+        }
+        String expectTab=text(a,"expectTargetId").trim();
+        if(!expectTab.isEmpty()&&!expectTab.equals(s.currentTabId())){
+            JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","cross_tab_refused");
+            err.addProperty("message","页签绑定已变化，坐标兜底未执行");return ToolResult.errorWithoutSideEffects(err.toString());
+        }
+        Double x=numArg(a,"x"),y=numArg(a,"y");
+        if(x==null||y==null||x.doubleValue()!=Math.rint(x.doubleValue())||y.doubleValue()!=Math.rint(y.doubleValue())
+                ||x.doubleValue()<0||y.doubleValue()<0){
+            return invalidCoordinate("坐标兜底必须提供图内非负整数 x 与 y（当前值无效），未执行任何点击");
+        }
         try{
-            long expectedEpoch=epochArg(a,"expectedObservationEpoch");
-            if(expectedEpoch>0&&expectedEpoch!=s.observationEpoch()){
-                JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","stale");
-                err.addProperty("message","expectedObservationEpoch 已过期（期望 "+expectedEpoch+"，当前 "+s.observationEpoch()+"），坐标兜底未执行");return ToolResult.errorWithoutSideEffects(err.toString());
-            }
-            String expectTab=text(a,"expectTargetId").trim();
-            if(!expectTab.isEmpty()&&!expectTab.equals(s.currentTabId())){
-                JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","cross_tab_refused");
-                err.addProperty("message","页签绑定已变化，坐标兜底未执行");return ToolResult.errorWithoutSideEffects(err.toString());
-            }
-            Double x=numArg(a,"x"),y=numArg(a,"y");
-            if(x==null||y==null){
-                JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","invalid_coordinate");
-                err.addProperty("message","坐标兜底必须提供数字标量 x 与 y");return ToolResult.errorWithoutSideEffects(err.toString());
-            }
-            if(!ToolArguments.bool(a,"userConfirmed",false)){
-                JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","confirmation_required");
-                err.addProperty("message","坐标兜底写动作必须用户明确确认（userConfirmed=true 且确认卡同意），禁止未确认盲点");return ToolResult.errorWithoutSideEffects(err.toString());
-            }
-            if(confirmGate==null){
-                JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","confirmation_unavailable");
-                err.addProperty("message","当前会话没有确认通道，坐标兜底不执行");return ToolResult.errorWithoutSideEffects(err.toString());
-            }
-            if(!confirmGate.check(BrowserDanger.card("坐标兜底点击 ("+x+", "+y+")"),new JsonObject())){
-                JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","confirmation_rejected");
-                err.addProperty("message","坐标兜底未获确认卡放行，未执行点击");return ToolResult.errorWithoutSideEffects(err.toString());
-            }
-            JsonObject target=s.visualTarget(a);
-            guardDangerousCoordinate(s,a,target);
+            int[] bounds=s.visualImageBounds();
+            if(bounds!=null&&(x.doubleValue()>bounds[0]||y.doubleValue()>bounds[1]))
+                return invalidCoordinate("坐标超出观察图像范围（imageWidth="+bounds[0]+", imageHeight="+bounds[1]+"），未执行任何点击");
+        }catch(RuntimeException ignored){}
+        if(!ToolArguments.bool(a,"userConfirmed",false)){
+            JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","confirmation_required");
+            err.addProperty("message","坐标兜底写动作必须用户明确确认（userConfirmed=true 且确认卡同意），禁止未确认盲点");return ToolResult.errorWithoutSideEffects(err.toString());
+        }
+        if(confirmGate==null){
+            JsonObject err=new JsonObject();err.addProperty("status","not_executed");err.addProperty("errorCode","confirmation_unavailable");
+            err.addProperty("message","当前会话没有确认通道，坐标兜底不执行");return ToolResult.errorWithoutSideEffects(err.toString());
+        }
+        // 点击发出前的全部只读校验与唯一一次标准确认链：失败一律 errorWithoutSideEffects（noSideEffect=true），绝不进入 visualAction
+        JsonObject target;
+        try{
+            target=s.visualTarget(a);
+        }catch(Exception preCheckFail){return invalidCoordinate(preCheckFail.getMessage());}
+        try{
+            BrowserPolicy policy=s.dangerPolicy();
+            if(policy!=null&&!policy.dangerProblem().isEmpty())throw new BrowserSession.NotDispatched("browser.dangerousPatterns 配置有误，坐标动作未执行："+policy.dangerProblem());
+            BrowserDanger.Hit hit=BrowserDanger.hit(s.dangerProbeAt(target.get("x").getAsDouble(),target.get("y").getAsDouble()));
+            String source;
+            if(hit==null){
+                hit=new BrowserDanger.Hit("坐标 ("+x+", "+y+") 兜底点击","坐标兜底需确认",false,false);
+                source="coordinateFallback 安全规则";
+            }else source=BrowserDanger.sourceOf(hit,s.currentSite());
+            BrowserDanger.guard(s.currentOrigin(),hit,a,confirmGate,source);
+        }catch(Exception guardFail){
+            return ToolResult.errorWithoutSideEffects(guardFail.getMessage()==null?guardFail.toString():guardFail.getMessage());
+        }
+        try{
             JsonObject result=s.visualAction("xy_click",a);
             JsonObject body=result!=null?result:new JsonObject();
             JsonObject evidence=new JsonObject();
@@ -1767,9 +1811,12 @@ public class BrowserActionTool implements Tool {
             evidence.addProperty("observationEpoch",s.observationEpoch());
             evidence.addProperty("expectedObservationEpoch",expectedEpoch);
             if(target!=null){for(String k:new String[]{"observationId","pageVersion","snapshotVersion"})if(target.has(k))evidence.add(k,target.get(k));}
-            evidence.addProperty("basis","allowCoordinate + coordinateFallbackEnabled + ConfirmGate + danger check + epoch/tab binding");
+            evidence.addProperty("basis","allowCoordinate + coordinateFallbackEnabled + BrowserDanger单次确认链 + epoch/tab binding");
             body.add("coordinateEvidence",evidence);
-            if(closedLoopConfig().targetPathEnabled)body.add("targetPath",TargetPathSupport.probeTargetPath(s,text(a,"frameSelector"),text(a,"selector"),text(a,"ref")));
+            if(closedLoopConfig().targetPathEnabled){
+                JsonObject tp=probeTargetPathOnTab(s,a,s.currentTabId(),handle!=null?handle.ownerKey():"");
+                if(tp!=null)body.add("targetPath",tp);
+            }
             return outcome(body);
         }catch(Exception e){return errorResult(e);}
     }
