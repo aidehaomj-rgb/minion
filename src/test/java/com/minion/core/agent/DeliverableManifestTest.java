@@ -522,6 +522,23 @@ public class DeliverableManifestTest {
 
         assertNull(rig.loop.session.existingDeliverables());
         assertFalse("不建 deliverables/ 目录", Files.exists(rig.root.resolve("deliverables")));
+
+        // 开关关着跑一个带回执工具结果的真实回合：工具结果照常进历史，回合收尾也不创建记录器、不建目录
+        rig.registry.register(receiptTool(businessTruthResult()));
+        rig.llm.addTurnWithTools(Collections.singletonList(receiptCall()), null);
+        rig.llm.addTurn("已提交。");
+        rig.llm.stopStatuses.add("completed");
+        rig.loop.runUserTurn("提交表单并确认");
+        assertTrue(rig.loop.lastTurnSucceeded());
+        assertTrue("工具结果确实进了会话历史", loopSawReceiptTool(rig.loop));
+        assertNull("开关关闭时回合收尾不得创建记录器", rig.loop.session.existingDeliverables());
+        assertFalse("开关关闭时回合收尾不建 deliverables/ 目录", Files.exists(rig.root.resolve("deliverables")));
+    }
+
+    private static boolean loopSawReceiptTool(AgentLoop loop) {
+        for (Message m : loop.session.messages)
+            if (m.role == Message.Role.TOOL && "ReceiptTool".equals(m.name)) return true;
+        return false;
     }
 
     @Test public void statusKeysFollowLedgerAndManifestSwitches() throws Exception {
@@ -609,6 +626,15 @@ public class DeliverableManifestTest {
         rig.loop.runUserTurn("再说一遍结论");
         assertTrue(rig.loop.lastTurnSucceeded());
         assertEquals("没有新条目不再导出", 1, listManifests(rig.root).size());
+
+        // 开关开着、但这个会话还没采到任何条目：回合收尾不创建记录器，也不建目录
+        Rig quiet = newRig("ws-turn-quiet", true, false);
+        quiet.llm.addTurn("没有可交付的东西。");
+        quiet.loop.runUserTurn("随便聊聊");
+        assertTrue(quiet.loop.lastTurnSucceeded());
+        assertNull(quiet.loop.session.existingDeliverables());
+        assertFalse(Files.exists(quiet.root.resolve("deliverables")));
+        assertTrue(quiet.ui.warnings.isEmpty());
     }
 
     @Test public void nonReceiptOrMalformedToolResultsAreIgnored() throws Exception {
