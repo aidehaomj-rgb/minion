@@ -203,6 +203,11 @@ public class BrowserConfig {
     /** P1-1 多会话页签归属与操作审计（默认关）：内存环形 500 条，status 附最近 50 条。 */
     public boolean tabAuditEnabled = false;
 
+    /** P1-2 文件真值回执（默认关）：在 download_wait/download_status/upload 返回里附 fileReceipt。 */
+    public boolean fileReceiptEnabled = false;
+    public int fileHashLimitMb = 20;
+    public int fileStableWindowMs = 300;
+
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
     public BrowserConfig copy() {
         BrowserConfig c = new BrowserConfig();
@@ -268,6 +273,9 @@ public class BrowserConfig {
         c.receiptTimeoutPause = receiptTimeoutPause;
         c.reliabilityFastTimeout = reliabilityFastTimeout;
         c.tabAuditEnabled = tabAuditEnabled;
+        c.fileReceiptEnabled = fileReceiptEnabled;
+        c.fileHashLimitMb = fileHashLimitMb;
+        c.fileStableWindowMs = fileStableWindowMs;
         return c;
     }
 
@@ -336,6 +344,9 @@ public class BrowserConfig {
         this.receiptTimeoutPause = other.receiptTimeoutPause;
         this.reliabilityFastTimeout = other.reliabilityFastTimeout;
         this.tabAuditEnabled = other.tabAuditEnabled;
+        this.fileReceiptEnabled = other.fileReceiptEnabled;
+        this.fileHashLimitMb = other.fileHashLimitMb;
+        this.fileStableWindowMs = other.fileStableWindowMs;
         publishGlobals();
     }
 

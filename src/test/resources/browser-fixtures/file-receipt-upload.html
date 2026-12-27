@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>文件真值自动上传夹具</title></head>
+<body>
+<label>选择文件 <input type="file" id="file"></label>
+<div id="receipt" style="display:none"></div>
+<script>
+document.getElementById('file').addEventListener('change', function () {
+  var f = document.getElementById('file').files[0];
+  if (!f) return;
+  var fd = new FormData();
+  fd.append('file', f, f.name);
+  var x = new XMLHttpRequest();
+  x.open('POST', '/__upload');
+  x.onload = function () {
+    try {
+      var r = JSON.parse(x.responseText);
+      var el = document.getElementById('receipt');
+      el.textContent = '上传成功：' + r.name + '（' + r.size + ' 字节）';
+      el.style.display = 'block';
+    } catch (e) {
+      document.getElementById('receipt').textContent = '上传失败';
+    }
+  };
+  x.send(fd);
+});
+</script>
+</body>
+</html>

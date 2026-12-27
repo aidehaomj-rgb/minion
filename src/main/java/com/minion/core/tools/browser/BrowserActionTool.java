@@ -839,9 +839,9 @@ public class BrowserActionTool implements Tool {
                 }finally{remember(s,actual);}}
             });
         }
-        if("download_status".equals(action))return result(s.downloadStatus(text(a,"guid"),downloadPath(s,a),siteOrLegacy(a,action,s,LEGACY_TIMEOUT_MS),this::allowed,backgroundLedger));
+        if("download_status".equals(action)){JsonObject dOut=s.downloadStatus(text(a,"guid"),downloadPath(s,a),siteOrLegacy(a,action,s,LEGACY_TIMEOUT_MS),this::allowed,backgroundLedger);return result(withDownloadFileReceipt(s,a,dOut));}
         // 等一个下载到终态（内网浏览器方案 BR7）：和 download_status 一样不看暂停状态——等它、核对它都不再碰页面
-        if("download_wait".equals(action))return result(s.downloadWait(text(a,"guid"),downloadPath(s,a),siteOrLegacy(a,action,s,LEGACY_TIMEOUT_MS),this::allowed,backgroundLedger));
+        if("download_wait".equals(action)){JsonObject dOut=s.downloadWait(text(a,"guid"),downloadPath(s,a),siteOrLegacy(a,action,s,LEGACY_TIMEOUT_MS),this::allowed,backgroundLedger);return result(withDownloadFileReceipt(s,a,dOut));}
         // 页签管理动作按「本会话绑定的那个页签」的暂停状态把关，页面动作在 onBoundTab 里面（切到绑定的页签之后）把关。
         // 这里以前先查一次会话当前页签的闩锁：当前页签是所有会话共用的，会话 A 暂停了它，
         // 会话 B 在自己没暂停的页签上做什么都被挡（2026-12-10 复核：审计 P1 #23 只修了 onBoundTab 里面那一次）
@@ -1578,7 +1578,9 @@ public class BrowserActionTool implements Tool {
             s.reliability().failedUncertain("上传后没有等到页面回执，人工核对后恢复: "+e.getMessage());throw e;
         }
         if(!BrowserReliability.matches(observed,text(a,"receiptText"))){s.reliability().failedUncertain("上传页面回执不匹配，人工核对后恢复");throw new IOException("上传页面回执不匹配");}
-        s.reliability().finishUncertain();JsonObject out=new JsonObject();out.addProperty("status","passed");out.addProperty("scope","page_upload_receipt_not_server_content_hash");out.add("receipt",observed);return ok(out);
+        s.reliability().finishUncertain();JsonObject out=new JsonObject();out.addProperty("status","passed");out.addProperty("scope","page_upload_receipt_not_server_content_hash");out.add("receipt",observed);
+        if(closedLoopConfig().fileReceiptEnabled){List<Path> fps=new ArrayList<Path>();for(String f:files)fps.add(Paths.get(f));out.add("fileReceipt",FileReceiptSupport.uploadReceipt(fps,workspace!=null?Paths.get(workspace.workDir()):null,closedLoopConfig().fileHashLimitMb,this::allowed));}
+        return ok(out);
     }
     private ToolResult paginate(BrowserSession s,JsonObject a)throws Exception {
         String container=text(a,"selector"),row=text(a,"rowSelector"),key=text(a,"keySelector"),attribute=text(a,"keyAttribute"),marker=text(a,"pageSelector"),frame=text(a,"frameSelector"),next=text(a,"nextSelector");
@@ -1686,6 +1688,38 @@ public class BrowserActionTool implements Tool {
         out.addProperty("followed",true);
         return out;
     }
+    /** P1-2：开关关闭时原样返回原 JSON（不增删任何键），开启时附加与 guid 绑定的 fileReceipt 子对象。 */
+    private JsonObject withDownloadFileReceipt(BrowserSession s,JsonObject a,JsonObject dOut){
+        if(!closedLoopConfig().fileReceiptEnabled||dOut==null)return dOut;
+        try{
+            String guid=text(dOut,"guid");if(guid.isEmpty())guid=text(a,"guid");
+            JsonObject progress=dOut.has("progress")&&dOut.get("progress").isJsonObject()?dOut.getAsJsonObject("progress"):null;
+            String state=progress!=null?text(progress,"state"):"";
+            if(state.isEmpty()){String st=text(dOut,"status");state="passed".equals(st)?"completed":("failed".equals(st)?"failed":("inProgress".equals(st)?"inProgress":"unknown"));}
+            Path dir=downloadPath(s,a).toAbsolutePath().normalize();
+            Path file=null;
+            if(dOut.has("file")&&dOut.get("file").isJsonObject()){
+                String fp=text(dOut.getAsJsonObject("file"),"path");if(!fp.isEmpty())file=Paths.get(fp);
+            }
+            if(file==null&&progress!=null){String fp=text(progress,"filePath");if(!fp.isEmpty())file=Paths.get(fp);}
+            if(file==null&&dOut.has("download")&&dOut.get("download").isJsonObject()){
+                String fn=BrowserDownloadGuard.safeFilename(text(dOut.getAsJsonObject("download"),"suggestedFilename"));
+                if(fn!=null&&!fn.isEmpty())file=dir.resolve(fn);
+            }
+            if(file!=null)file=file.toAbsolutePath().normalize();
+            final Path targetFile=file;
+            java.util.function.Predicate<Path> guard=p->p!=null&&targetFile!=null&&p.equals(targetFile)&&allowed(p);
+            Path wsRoot=workspace!=null?Paths.get(workspace.workDir()):null;
+            JsonObject receipt=FileReceiptSupport.downloadReceipt(file,state,guid,wsRoot,closedLoopConfig().fileHashLimitMb,closedLoopConfig().fileStableWindowMs,guard);
+            if(file==null&&receipt.get("reason").getAsString().startsWith("browser_")){receipt.addProperty("reason","guid_or_file_missing");receipt.addProperty("hashSkipped",true);}
+            dOut.add("fileReceipt",receipt);
+        }catch(RuntimeException|IOException fallback){
+            JsonObject safe=new JsonObject();safe.addProperty("scope",FileReceiptSupport.DOWNLOAD_SCOPE);safe.addProperty("reason","hash_unavailable");safe.addProperty("terminalState","unknown");safe.addProperty("size",0);safe.addProperty("mtime",0);safe.addProperty("sizeStable",false);safe.addProperty("sha256","");safe.addProperty("hashSkipped",true);safe.addProperty("path","");
+            dOut.add("fileReceipt",safe);
+        }
+        return dOut;
+    }
+
     private static ToolResult result(JsonObject o){return "passed".equals(text(o,"status"))?ok(o):ToolResult.error(o.toString());}
     private static ToolResult ok(JsonObject o){return ToolResult.success(o.toString());}
     private static String js(String s){return BrowserReliability.js(s);}

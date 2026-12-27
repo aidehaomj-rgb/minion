@@ -429,6 +429,9 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
     mirrorFrameByteBudget=262144   # 单帧 JPEG 的字节预算阈值（字节）：mirrorByteBudgetEnabled=true 时超过它的帧按超大帧慢刷；最小按 65536 生效
     mirrorByteBudgetIntervalMs=2000   # 超大帧慢刷保底的最小间隔（毫秒）：两张超大帧之间至少隔这么久；最小按 200 生效
     tabAuditEnabled=false   # 多会话页签归属与操作审计：false=不记录审计且 status 回执不加 tabAudit；true=内存环形 500 条并在 status 回执附最近 50 条
+    fileReceiptEnabled=false   # 文件真值回执：false=下载/上传回执与旧版一致不加 fileReceipt；true=附加落盘路径/大小稳定性/受限 SHA-256 子对象
+    fileHashLimitMb=20   # fileReceipt 计算 SHA-256 的文件大小上限（MB，夹 1–200）：超过则 hashSkipped=true、reason=size_limit
+    fileStableWindowMs=300   # fileReceipt 判定 completed 前两次读取文件大小稳定的间隔毫秒数（默认 300）
 
 以上存在 `tools.json` 的浏览器插件段，设置窗「插件与工具」页管理；页面弹窗、允许 / 拒绝站点、危险动作、审计、站点并发锁、下载目录、实时画面收在弹窗的「高级配置」折叠块里（全是出厂值时默认收着，有一项不是默认值就展开）。`config.properties` 里另有 `browser.subagent.auto`（默认 `true`，见下面的「browser 子 Agent」）和 `browser.screencast.fps`（默认 `2`，见下面的「浏览器面板」）。
 
