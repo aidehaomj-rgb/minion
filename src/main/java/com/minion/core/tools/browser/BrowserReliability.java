@@ -360,7 +360,14 @@ final class BrowserReliability {
      * 定位预算与回执预算分开的 act：locatorBudgetMs 是工具层按「显式 timeoutMs > 站点档案 timeouts > 快超时统一默认」算好的定位预算
      * （负值表示用 {@link #defaultTimeoutMs()}）。模型没显式传 timeoutMs 时，发出去之后等回执 / 弹窗恢复的预算仍是 10000ms，不被定位短超时缩掉。
      */
-    JsonObject act(String action, JsonObject args, int locatorBudgetMs) throws IOException {
+    JsonObject act(String action, JsonObject args, int locatorBudgetMs) throws IOException { return act(action, args, locatorBudgetMs, null); }
+
+    /**
+     * 带一段「发出前一刻」回调的 act：定位等到了、写前预检都过了，真正把动作发到页面上之前运行它一次（业务回执在这里取事件游标，
+     * 定位等待和预检期间页面自己的后台轮询就不混进这一次的候选）。动作没发出去（写前被拒、回执已经满足）时不运行；
+     * 回调抛出的 RuntimeException 不往外传，不拦动作。
+     */
+    JsonObject act(String action, JsonObject args, int locatorBudgetMs, Runnable beforeDispatch) throws IOException {
         assertAutomaticAllowed();
         String selector = text(args, "selector"), frame = text(args, "frameSelector");
         boolean explicitTimeout = args.has("timeoutMs") && args.get("timeoutMs").isJsonPrimitive();
@@ -374,7 +381,7 @@ final class BrowserReliability {
         String expected = text(args, "expectedVersion");
         if ("click".equals(action) && expected.isEmpty()) throw new BrowserSession.NotDispatched("click 需要 status/wait 返回的 expectedVersion 和 receiptSelector；未执行");
         if (!expected.isEmpty() && !sameObservation(expected, before)) throw new BrowserSession.StaleObservation("stale_page: 页面版本改变，请重新观察；未执行");
-        if (BrowserSession.FORM_ACTIONS.contains(action)) return formAction(action, args, before, timeout);
+        if (BrowserSession.FORM_ACTIONS.contains(action)) { runBeforeDispatch(beforeDispatch); return formAction(action, args, before, timeout); }
         // type 的 mode / submit（2026-12-20 对标优化）：写法不对在动任何东西之前拒绝；日期 / 时间框只能整段替换
         boolean appending = false, submitting = false;
         if ("type".equals(action)) {
@@ -433,6 +440,7 @@ final class BrowserReliability {
         BrowserSession.PopupWatch popupWatch = "click".equals(action) ? session.beforeClick() : null;   // 之后据此认出新窗口 / 被拦的 window.open
         BrowserAgentActionHub.Action cursorWas = session.cursorBegin(action);
         cursorAimAtElement(frame, before);
+        runBeforeDispatch(beforeDispatch);
         try {
             JsonObject result = object(session.inspect(script(frame, selector, true,
                     "if(!info.interactive||info.authRequired)throw Error('元素不可交互或登录失效');"
@@ -532,6 +540,12 @@ final class BrowserReliability {
     private JsonObject run(String frame, String selector, String what, String... args) throws IOException {
         return object(session.inspect(BrowserForm.script(frame, selector, false, what,
                 args.length > 0 ? args[0] : "", args.length > 1 ? args[1] : "")));
+    }
+
+    /** 发出前一刻的那段回调（业务回执在这里取事件游标）：它自己出错不往外传，不拦住已经过了写前预检的动作 */
+    private static void runBeforeDispatch(Runnable beforeDispatch) {
+        if (beforeDispatch == null) return;
+        try { beforeDispatch.run(); } catch (RuntimeException callbackFailed) { /* 游标读不出来不算动作的错 */ }
     }
 
     /**

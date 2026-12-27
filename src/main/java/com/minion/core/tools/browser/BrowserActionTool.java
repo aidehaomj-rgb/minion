@@ -1077,8 +1077,10 @@ public class BrowserActionTool implements Tool {
         if("wait_gone".equals(action))return ok(r.waitAction(action,timed(a,action,s)));
         // 定位预算（显式 timeoutMs 在 act 内优先；否则站点 timeouts 优先、再快超时默认）直接传给 act 的定位段，回执仍按 10000ms 等
         int locateBudget=defaultTimeout(action,s.currentSite(),cfg());
-        if(BrowserSession.FORM_ACTIONS.contains(action)){markTruthCursor(s,truthCursor);return outcome(r.act(action,a,locateBudget));}
-        if(Arrays.asList("click","type","select").contains(action)){if("click".equals(action))guardDangerousClick(s,a,false);markTruthCursor(s,truthCursor);return outcome(follow(s,a,r.act(action,a,locateBudget)));}
+        // 业务回执的事件游标在动作发出前一刻才取（act 的 beforeDispatch）：定位等待、写前预检期间页面自己的后台轮询不混进这一次的候选，没发出去就不取；回执关着时传 null，不碰会话
+        Runnable beforeDispatch=truthCursor==null?null:()->markTruthCursor(s,truthCursor);
+        if(BrowserSession.FORM_ACTIONS.contains(action)){return outcome(r.act(action,a,locateBudget,beforeDispatch));}
+        if(Arrays.asList("click","type","select").contains(action)){if("click".equals(action))guardDangerousClick(s,a,false);return outcome(follow(s,a,r.act(action,a,locateBudget,beforeDispatch)));}
         if("text".equals(action))return ok(r.waitFor(selector,frame,false,waitTimeout(a,action,s)));
         if("table".equals(action)||"table_export".equals(action)){
             r.waitFor(selector,frame,false,waitTimeout(a,action,s));
