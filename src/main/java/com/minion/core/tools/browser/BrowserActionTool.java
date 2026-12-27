@@ -175,7 +175,8 @@ public class BrowserActionTool implements Tool {
             + "timeouts 是这个站点的默认超时（毫秒，1000–120000；键是动作名，或者 defaultLocatorMs 给所有定位 / 等待类动作兜底），动作没带 timeoutMs 时优先用它。"
             + "站点能力包（browser.siteManifestEnabled，默认关）：site_save 带 siteManifestPath=工作区里一个 .json 文件，用 browser.siteManifestPublicKey 离线验它的 RSA 签名，验过了才存；"
             + "包的 site 里只认 id / name / entryUrl / notes / origins / paths / selectors / timeouts，其余字段忽略并回在 ignoredFields 里；带 login 或脚本、命令、凭据这类字段的包直接拒绝、不存。"
-            + "denyClickText 和 login 永远不从包里读；导入和手写的档案一样要在确认卡上同意（带 userConfirmed=true），不能和 site、quickNote、appendNote 同用。";
+            + "denyClickText 和 login 永远不从包里读；导入和手写的档案一样要在确认卡上同意（带 userConfirmed=true，卡片上写明是从已验签的能力包导入），不能和 site、quickNote、appendNote 同用。"
+            + "新站点的包不带 name 时，名字取 origins 第一项的主机名（不拿当前页面的标题）；修改已有站点而包里不带 name，旧的名字不变。";
     /** 可复用流程（内网浏览器方案 BR16）：同上 */
     static final String FLOW_HELP = "流程：在一个站点上反复要做的同一串步骤，可以存成流程再跑。flow_list 列出；flow_get（flowId）看完整的一份；"
             + "flow_save（flow=一份流程：id / name / site / inputs / steps / outputs / notes，可以只带要改的字段 + flowId）新建 / 修改，一律要用户在确认卡上同意（先带 userConfirmed=true）。"
@@ -1375,7 +1376,7 @@ public class BrowserActionTool implements Tool {
         List<String> wrong=BrowserSite.problems(merged);
         if(!wrong.isEmpty())return ToolResult.error("站点档案不合规，没有保存：\n- "+String.join("\n- ",wrong));
         BrowserSite clean=BrowserSite.normalized(merged);   // 卡片上写的是存下去之后的样子（去空白、去重之后的源和字样）
-        String what=(created?"新建站点档案「":"修改站点档案「")+clean.title()+"」："+String.join("、",clean.origins)
+        String what=(pack[0]!=null?"从已验签的能力包导入，":"")+(created?"新建站点档案「":"修改站点档案「")+clean.title()+"」："+String.join("、",clean.origins)
                 +(clean.denyClickText.isEmpty()?"":"；不要点的字样："+String.join("、",clean.denyClickText))
                 +(created?"":"；改的字段："+String.join("、",changed))+"。存在 "+store.fileOf(merged.id);
         // quickNote 免确认的条件：只追加备注（上面已经保证），而且当前页面就在这个档案的站点上——不把别的站点的经验写到错站的档案里。
@@ -1417,7 +1418,7 @@ public class BrowserActionTool implements Tool {
     }
     /**
      * P2-1：从能力包导入的检查，先查到的先报：开关 → 参数冲突 → 公钥 → 文件 → 包的格式 / 敏感字段 / 验签 / id。
-     * @return 拒绝回执；null = 通过，验过签的补丁放进 into[0]。开关关着不碰文件，公钥没配也不碰文件
+     * @return 拒绝回执；null = 通过，验过签的补丁放进 into[0]（新站点不带 name 的，补丁里补上 origins 第一项的主机名）。开关关着不碰文件，公钥没配也不碰文件
      */
     private ToolResult siteManifestImport(JsonObject a,BrowserSiteStore store,SiteManifest.Verified[] into)throws IOException{
         if(!cfg().siteManifestEnabled)return manifestRejected(SiteManifest.DISABLED,"站点能力包导入没有打开（tools.json 的 browser.siteManifestEnabled）");
@@ -1437,6 +1438,13 @@ public class BrowserActionTool implements Tool {
             return manifestRejected(SiteManifest.REJECTED,"siteId 和能力包里的 id 不一致（档案的 id 就是文件名，导入不能在这里改）");
         if(store.get(verified.siteId())==null&&!verified.patch.has("origins"))
             return manifestRejected(SiteManifest.REJECTED,"新站点（档案库里还没有这个 id）的能力包要带 origins（至少一个 scheme://host[:port]）");
+        // 新站点而包里不带 name：名字取 origins 第一项的主机名（上面已经保证新站点的包带 origins），不拿当前页面的标题当站点名——
+        // 那可能是不相干的一页，浏览器没连上时还取不到。写进补丁交给下面原来的那一段；appliedFields 不动，仍是包里带了的字段。
+        // 主机名推不出合法的名字就不设，照旧走后面的默认规则
+        if(store.get(verified.siteId())==null&&!verified.patch.has("name")){
+            String label=hostLabel(verified.patch.getAsJsonArray("origins").get(0).getAsString());
+            if(!label.isEmpty())verified.patch.addProperty("name",label);
+        }
         into[0]=verified;
         return null;
     }

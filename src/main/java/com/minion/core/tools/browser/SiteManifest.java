@@ -44,10 +44,12 @@ final class SiteManifest {
     /** site 里认的字段；id 必带，其余几个按这个顺序进 appliedFields */
     private static final String[] FIELDS = {"id", "name", "entryUrl", "notes", "origins", "paths", "selectors", "timeouts"};
     private static final List<String> KNOWN = Arrays.asList(FIELDS);
-    /** 出现就拒绝的字段名（比较前转小写、去首尾空白）：登录方式、脚本命令、凭据都不从包里读 */
+    /** 出现就拒绝的字段名：登录方式、脚本命令、凭据都不从包里读。比较不看大小写、首尾空白和中间的下划线 / 连字符 / 空格（两边都按 sensitiveForm 归一），清单里写的是归一之后的样子 */
     private static final List<String> SENSITIVE = Collections.unmodifiableList(Arrays.asList(
             "login", "script", "scripts", "command", "commands", "credential", "credentials", "password", "passwd", "token", "cookie", "cookies",
             "header", "headers", "javascript", "eval", "execute", "exec", "shell", "bash", "secret", "secrets", "apikey", "authorization"));
+    /** SENSITIVE 的每一项归一之后的样子；比较只认它 */
+    private static final List<String> SENSITIVE_FORMS = sensitiveForms();
     /** 档案最多三层（site → timeouts → 数值）：再深的一定不是档案。解析器是递归的，几万层「[[[[」会把线程栈打穿，所以解析之前先数 */
     private static final int MAX_DEPTH = 32;
     private static final char[] HEX = "0123456789abcdef".toCharArray();
@@ -266,12 +268,23 @@ final class SiteManifest {
         if (problem != null) throw new Rejected(REJECTED, "能力包 site 里的 " + problem);
     }
 
-    /** 敏感字段的名字（原文）；没有 = null */
+    /** 敏感字段的名字（原文）；没有 = null。键名和清单都按 sensitiveForm 归一之后才比：api_key、Api-Key、pass word 和 apikey 是同一个 */
     private static String sensitiveKey(JsonObject object) {
         for (Map.Entry<String, JsonElement> entry : object.entrySet()) {
-            if (SENSITIVE.contains(entry.getKey().trim().toLowerCase(Locale.ROOT))) return entry.getKey();
+            if (SENSITIVE_FORMS.contains(sensitiveForm(entry.getKey()))) return entry.getKey();
         }
         return null;
+    }
+
+    /** 字段名的归一形式：小写、去首尾空白，再去掉全部下划线 / 连字符 / 空格 */
+    private static String sensitiveForm(String key) {
+        return key.trim().toLowerCase(Locale.ROOT).replaceAll("[_\\- ]", "");
+    }
+
+    private static List<String> sensitiveForms() {
+        List<String> out = new ArrayList<String>();
+        for (String name : SENSITIVE) out.add(sensitiveForm(name));
+        return Collections.unmodifiableList(out);
     }
 
     private static boolean isString(JsonElement value) {

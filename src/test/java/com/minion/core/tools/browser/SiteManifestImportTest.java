@@ -287,6 +287,13 @@ public class SiteManifestImportTest {
         return false;
     }
 
+    /** 卡片文案里「。存在 <文件>」之前的部分：两个档案库的文件路径不一样，比文案只比前面 */
+    private static String cardHead(String card) {
+        int at = card.indexOf("。存在 ");
+        assertTrue("卡片文案里应当有「。存在」：" + card, at >= 0);
+        return card.substring(0, at);
+    }
+
     // ==================== 1. 验签通过的导入 ====================
 
     @Test public void aValidSignatureImportsANewSiteAndSavesExactlyOneFile() throws Exception {
@@ -446,6 +453,33 @@ public class SiteManifestImportTest {
         assertTrue(Files.notExists(sitesDir));
     }
 
+    /** 下划线 / 连字符 / 空格隔开的写法一样点名拒绝（api_key、Api-Key、PASS-WORD、pass word），说明里点的是原名；不含敏感词的带下划线字段照旧只是进 ignoredFields */
+    @Test public void sensitiveFieldsAreRecognizedHoweverTheyAreSpelled() throws Exception {
+        for (String spelled : new String[]{"api_key", "Api-Key", "PASS-WORD", "pass word", "PASSWORD "}) {
+            // site 里带：签名是对的也拒绝
+            JsonObject site = site("oa");
+            site.addProperty(spelled, "x");
+            ToolResult r = gated(approve()).execute(importArgs(write("s.json", pack(site, keys)).toString(), "userConfirmed", true));
+            refused(r, "manifest_rejected", "「" + spelled + "」");
+            assertTrue("没建目录: " + spelled, Files.notExists(sitesDir));
+            // 顶层（和 format / site / signature 并列）这样写同样拒绝：签名不用变
+            JsonObject pack = pack(site("oa"), keys);
+            pack.addProperty(spelled, "x");
+            r = gated(approve()).execute(importArgs(write("t.json", pack).toString(), "userConfirmed", true));
+            refused(r, "manifest_rejected", "「" + spelled + "」");
+            assertTrue("没建目录: " + spelled, Files.notExists(sitesDir));
+        }
+        // 不含敏感词的带下划线 / 连字符的字段：不是敏感字段，照旧忽略、原名记进 ignoredFields
+        JsonObject site = site("oa");
+        site.addProperty("generated_by", "某个工具");
+        site.addProperty("updated-at", "2020-01-01");
+        JsonObject out = ok(gated(approve()).execute(importArgs(write("ignored.json", pack(site, keys)).toString(), "userConfirmed", true)));
+        assertEquals("ok", out.get("manifestImport").getAsString());
+        assertEquals(Arrays.asList("name", "origins"), strings(out.getAsJsonArray("appliedFields")));
+        assertEquals(Arrays.asList("generated_by", "updated-at"), strings(out.getAsJsonArray("ignoredFields")));
+        assertEquals(Collections.singletonList("oa.json"), names(sitesDir));
+    }
+
     @Test public void whitelistedFieldsOfTheWrongTypeAreRefusedAndUnknownOnesAreIgnored() throws Exception {
         String[][] wrong = {{"id", "5"}, {"id", "null"}, {"name", "5"}, {"name", "[\"n\"]"}, {"entryUrl", "null"}, {"notes", "true"},
                 {"origins", "[]"}, {"origins", "\"http://oa\""}, {"origins", "[5]"}, {"origins", "{\"a\":1}"},
@@ -537,12 +571,12 @@ public class SiteManifestImportTest {
         // siteId 一致、或者不带 siteId，都可以
         assertEquals("ok", ok(gated(approve()).execute(importArgs(write("a.json", pack(site("oa"), keys)).toString(), "siteId", "oa", "userConfirmed", true)))
                 .get("manifestImport").getAsString());
-        // name 可以缺：按原来的默认规则取（当前页面的标题）
+        // name 可以缺：新站点的名字取 origins 第一项的主机名——不拿当前页面的标题（替身的当前页是 http://oa/todo、标题「待办 - 办公OA」，和 hr.corp 不相干）
         JsonObject defaulted = ok(gated(approve()).execute(importArgs(write("a.json", pack("{\"id\":\"hr3\",\"origins\":[\"http://hr.corp\"]}", keys)).toString(), "userConfirmed", true)));
         assertEquals("ok", defaulted.get("manifestImport").getAsString());
         assertEquals("默认取的 name 也记在 changed 里", Arrays.asList("name", "origins"), strings(defaulted.getAsJsonArray("changed")));
         assertEquals("但它不算包里带了的字段", Collections.singletonList("origins"), strings(defaulted.getAsJsonArray("appliedFields")));
-        assertEquals("待办 - 办公OA", store.get("hr3").name);
+        assertEquals("hr", store.get("hr3").name);
         // 正好 40 个字符的 id 合法
         assertEquals("ok", ok(gated(approve()).execute(importArgs(write("a.json", pack(site(repeat('a', 40)), keys)).toString(), "userConfirmed", true)))
                 .get("manifestImport").getAsString());
@@ -563,6 +597,7 @@ public class SiteManifestImportTest {
         assertFalse(r.output, r.ok);
         assertTrue(r.output, r.output.contains("用户没有确认"));
         assertEquals(1, ui.asked.size());
+        assertTrue("弹的那张卡写明是从能力包导入：" + ui.asked.get(0), ui.asked.get(0).contains("从已验签的能力包导入，新建站点档案「办公OA（oa）」"));
         // 没有确认通道的会话（后台子 Agent）
         r = new BrowserActionTool(manager, workspace).execute(importArgs(path, "userConfirmed", true));
         assertFalse(r.output, r.ok);
@@ -582,6 +617,61 @@ public class SiteManifestImportTest {
         assertEquals("ok", out.get("manifestImport").getAsString());
         assertEquals(1, ui.asked.size());
         assertEquals(Collections.singletonList("oa.json"), names(sitesDir));
+    }
+
+    /** 包里不带 name 的新站点：名字取 origins 第一项的主机名，不拿当前页面的标题——浏览器没连上、标题取不到（空串）的时候也一样，不再报 Index: 0, Size: 0 */
+    @Test public void aNewSiteWithoutANameTakesTheHostOfTheFirstOriginEvenWhenThePageTitleIsMissing() throws Exception {
+        session.pageTitle = "";   // 浏览器没连上：当前页面的标题取不到
+        Path file = write("hr.json", pack("{\"id\":\"hr\",\"origins\":[\"http://hr.corp:8080\",\"http://other.corp\"]}", keys));
+        FakeConfirmUi ui = approve();
+        JsonObject out = ok(gated(ui).execute(importArgs(file.toString(), "userConfirmed", true)));
+        assertTrue(out.get("saved").getAsBoolean());
+        assertTrue(out.get("created").getAsBoolean());
+        assertEquals("ok", out.get("manifestImport").getAsString());
+        assertEquals("取到的 name 不算包里带了的字段", Collections.singletonList("origins"), strings(out.getAsJsonArray("appliedFields")));
+        assertEquals("取到的 name 也记在 changed 里", Arrays.asList("name", "origins"), strings(out.getAsJsonArray("changed")));
+        assertEquals("名字是 origins 第一项的主机名（不带端口，也不取第二项）", "hr", store.get("hr").name);
+        assertEquals("档案库里只有这一个文件", Collections.singletonList("hr.json"), names(sitesDir));
+        assertEquals("site_get 读回来的也是它", "hr",
+                ok(gated(approve()).execute(json("action", "site_get", "siteId", "hr"))).get("name").getAsString());
+        // 已有的站点：包里不带 name 就不动旧的名字（当前页面是什么标题都不相干）
+        session.pageTitle = "某个不相干的页面";
+        out = ok(gated(approve()).execute(importArgs(write("hr2.json", pack("{\"id\":\"hr\",\"notes\":\"再记一句\"}", keys)).toString(), "userConfirmed", true)));
+        assertFalse(out.get("created").getAsBoolean());
+        assertEquals(Collections.singletonList("notes"), strings(out.getAsJsonArray("appliedFields")));
+        assertEquals("旧的名字不变", "hr", store.get("hr").name);
+        assertEquals(Collections.singletonList("hr.json"), names(sitesDir));
+        // 主机名推不出合法的名字（IPv6 字面量）：不设，照旧交给后面的默认规则（当前页面的标题）
+        out = ok(gated(approve()).execute(importArgs(write("v6.json", pack("{\"id\":\"v6\",\"origins\":[\"http://[::1]:8080\"]}", keys)).toString(), "userConfirmed", true)));
+        assertEquals(Collections.singletonList("origins"), strings(out.getAsJsonArray("appliedFields")));
+        assertEquals("推不出主机名就还是原来的默认规则", "某个不相干的页面", store.get("v6").name);
+    }
+
+    /** 确认卡上写明是从能力包导入：只在前面加一句，其余文字和不带能力包的 site_save 一字不差；包文件的路径不上卡片 */
+    @Test public void theConfirmCardSaysTheSiteComesFromACapabilityPack() throws Exception {
+        Path file = write("oa-pack.json", pack(OA, keys));
+        FakeConfirmUi importing = approve();
+        assertTrue(ok(gated(importing).execute(importArgs(file.toString(), "userConfirmed", true))).get("saved").getAsBoolean());
+        assertEquals(1, importing.asked.size());
+        String card = importing.asked.get(0);
+        assertTrue("新建的卡片写明来源：" + card, card.contains("从已验签的能力包导入，新建站点档案「办公OA（oa）」：http://oa。"));
+        assertFalse("包文件的路径不上卡片：" + card, card.contains(file.toString()) || card.contains("oa-pack.json"));
+        // 修改已有的站点：「站点档案没有保存：…」这类回执里的卡片文案同样带着这一句
+        ToolResult r = gated(approve()).execute(importArgs(file.toString()));
+        assertFalse(r.output, r.ok);
+        assertTrue(r.output, r.output.contains("站点档案没有保存：从已验签的能力包导入，修改站点档案「办公OA（oa）」"));
+        // 同一份档案不带能力包（另一个空的档案库，同样是新建）：文案里没有这一句，其余和导入的卡片一字不差
+        BrowserSiteStore plain = new BrowserSiteStore(tmp.getRoot().toPath().resolve("plain"));
+        session.setSites(plain);
+        FakeConfirmUi handwritten = approve();
+        assertTrue(ok(gated(handwritten).execute(json("action", "site_save", "siteId", "oa", "site", JsonParser.parseString(OA), "userConfirmed", true)))
+                .get("saved").getAsBoolean());
+        assertEquals(1, handwritten.asked.size());
+        assertFalse("不带能力包的卡片没有这一句：" + handwritten.asked.get(0), handwritten.asked.get(0).contains("能力包"));
+        // 卡片在 what 前面本来就有确认门自己的「! 高危操作 」：那一句紧跟在它后面（上面的 contains 钉着），去掉之后和不带能力包的卡片一字不差
+        assertEquals(cardHead(handwritten.asked.get(0)), cardHead(card).replace("从已验签的能力包导入，", ""));
+        assertEquals("不带能力包的那次也存下了同一份档案", "办公OA", plain.get("oa").name);
+        assertEquals(1, plain.list().size());
     }
 
     // ==================== 5. 文件路径 ====================
@@ -792,7 +882,9 @@ public class SiteManifestImportTest {
         JsonObject out = ok(gated(approve()).execute(json("action", "help", "topic", "site")));
         String help = out.get("help").getAsString();
         for (String word : new String[]{"siteManifestPath", "browser.siteManifestEnabled", "browser.siteManifestPublicKey", "denyClickText 和 login 永远不从包里读",
-                "ignoredFields", "确认卡", "quickNote", "appendNote"}) {
+                "ignoredFields", "确认卡", "quickNote", "appendNote",
+                // P2-1 补丁的两点：不带 name 的新站点取 origins 第一项的主机名；确认卡上写明来源
+                "名字取 origins 第一项的主机名", "卡片上写明是从已验签的能力包导入", "旧的名字不变"}) {
             assertTrue("topic=site 缺少 " + word + "：" + help, help.contains(word));
         }
     }
