@@ -48,12 +48,13 @@ public class SqliteTool implements Tool {
         int limit=Math.max(1,Math.min(integer(args,"limit",200),1000));
         boolean withReceipt="query".equals(action)&&ToolArguments.bool(args,"withReceipt",false);
         Path helper=writeHelper();
+        Path sqlFile=writeSqlFile(sql);
         try {
-            PythonRuntime.RunResult r=python.runFile(helper, Arrays.asList(action,db.toString(),arg(sql),String.valueOf(limit),withReceipt?"1":"0"),workspace.cwd(),120);
+            PythonRuntime.RunResult r=python.runFile(helper, Arrays.asList(action,db.toString(),sqlFile.toString(),String.valueOf(limit),withReceipt?"1":"0"),workspace.cwd(),120);
             String out=r.output==null?"":r.output.trim();
             if(!r.ok())return ToolResult.error("SQLite 执行失败\n"+out);
             return withReceipt?receipt(out,sql,raw,db,limit):ToolResult.success(out.isEmpty()?"完成":out);
-        } finally { Files.deleteIfExists(helper); }
+        } finally { Files.deleteIfExists(sqlFile); Files.deleteIfExists(helper); }
     }
     /** withReceipt=true：行、列和 schemaHash 由 helper 算好送回，这里补上只有 Java 侧拿得到的 sqlHash、database、capturedAt。
      *  helper 的输出不是一份完整的回执 JSON（比如超过运行时的输出上限被截断）时不发回执。 */
@@ -117,11 +118,17 @@ public class SqliteTool implements Tool {
         Path dir=workspace.cwd().resolve(".minion").resolve("tmp"); Files.createDirectories(dir);
         Path p=Files.createTempFile(dir,"sqlite-",".py"); Files.write(p,SCRIPT.getBytes(java.nio.charset.StandardCharsets.UTF_8)); return p;
     }
+    private Path writeSqlFile(String sql) throws Exception {
+        Path dir=workspace.cwd().resolve(".minion").resolve("tmp"); Files.createDirectories(dir);
+        Path p=Files.createTempFile(dir,"sqlite-", ".sql");
+        Files.write(p,(sql==null?"":sql).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return p;
+    }
     /** 脚本里原有各条语句的行号和原文都不随回执挪动：SQL 出错时回溯里的行号和回显的源码行属于默认输出的一部分。
      *  带回执的查询在 finally 之后另起一段，自己以只读方式重连。 */
     private static final String SCRIPT=
-            "import sys,sqlite3,json,pathlib,hashlib\naction,path,sql,limit=sys.argv[1],sys.argv[2],sys.argv[3],int(sys.argv[4])\n"
-          + "sql='' if sql=='__MINION_EMPTY__' else sql\n"
+            "import sys,sqlite3,json,pathlib,hashlib\naction,path,sql_file,limit=sys.argv[1],sys.argv[2],sys.argv[3],int(sys.argv[4])\n"
+          + "with open(sql_file,encoding='utf-8') as sql_handle: sql=sql_handle.read()\n"
           + "read_only=action in ('schema','query');with_receipt=action=='query' and len(sys.argv)>5 and sys.argv[5]=='1'\n"
           + "con=sqlite3.connect(pathlib.Path(path).resolve().as_uri()+'?mode=ro' if read_only else path,uri=read_only)\ncon.row_factory=sqlite3.Row\n"
           + "try:\n"
