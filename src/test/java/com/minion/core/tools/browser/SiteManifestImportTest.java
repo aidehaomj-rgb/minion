@@ -40,9 +40,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import static org.junit.Assert.*;
@@ -300,6 +302,11 @@ public class SiteManifestImportTest {
         assertEquals(Collections.emptyList(), strings(out.getAsJsonArray("ignoredFields")));
         assertEquals("弹了一张卡，写明是新建哪个档案", 1, ui.asked.size());
         assertTrue(ui.asked.get(0), ui.asked.get(0).contains("新建站点档案「办公OA（oa）」"));
+        // 成功输出 = 原有的那些键 + 追加的五个，没有别的
+        Set<String> keys = new HashSet<String>(out.keySet());
+        for (String key : new String[]{"manifestImport", "siteId", "verified", "appliedFields", "ignoredFields"}) assertTrue("缺 " + key, keys.remove(key));
+        assertTrue("原有的键照旧: " + keys, keys.containsAll(Arrays.asList("saved", "created", "changed", "ignored", "site", "hint")));
+        assertTrue("没有多出来的键: " + keys, new HashSet<String>(Arrays.asList("saved", "created", "changed", "ignored", "site", "hint", "targetId")).containsAll(keys));
         // 经 site_get 读回各字段
         JsonObject back = ok(gated(ui).execute(json("action", "site_get", "siteId", "oa")));
         assertEquals("办公OA", back.get("name").getAsString());
@@ -401,6 +408,14 @@ public class SiteManifestImportTest {
         assertFalse(out.get("created").getAsBoolean());
         assertFalse(anyManifestKey(out));
         assertFalse(r.output.toLowerCase(Locale.ROOT).contains("manifest"));
+        // 开关开着、siteManifestPath 是空白（或者 null）：也当没带，报的仍是原来那句，不带任何 manifest 相关键
+        config.siteManifestEnabled = true;
+        for (Object blank : new Object[]{" \t ", JsonNull.INSTANCE}) {
+            r = gated(approve()).execute(json("action", "site_save", "siteManifestPath", blank));
+            assertFalse(r.output, r.ok);
+            assertTrue(r.output, r.output.contains("site_save 需要 site"));
+            assertFalse(r.output.toLowerCase(Locale.ROOT).contains("manifest"));
+        }
     }
 
     // ==================== 3. 字段：敏感的拒绝、未知的不认、类型不对的拒绝 ====================
@@ -577,6 +592,9 @@ public class SiteManifestImportTest {
         Files.write(outside, good.toString().getBytes(StandardCharsets.UTF_8));
         Path sibling = tmp.getRoot().toPath().resolve("pack.json");
         Files.write(sibling, good.toString().getBytes(StandardCharsets.UTF_8));
+        // siteManifestPath 不是字符串（数组 / 对象 / 数字）：不当成没带，按类型不对拒绝
+        for (JsonElement bad : new JsonElement[]{new JsonArray(), new JsonObject(), new JsonPrimitive(5)})
+            refused(gated(approve()).execute(importArgs(bad, "userConfirmed", true)), "manifest_rejected", "siteManifestPath");
         // 工作区外的绝对路径；用 .. 越出去（相对写法、带工作区前缀的写法、正反斜杠）
         for (String raw : new String[]{outside.toString(), "../pack.json", "..\\pack.json",
                 ws.resolve("..").resolve("pack.json").toString(), ws.resolve("sub").resolve("..").resolve("..").resolve("pack.json").toString()}) {
@@ -607,6 +625,12 @@ public class SiteManifestImportTest {
         Path exact = write("exact.json", padded(pack(OA, keys), LIMIT));
         assertEquals("ok", ok(gated(approve()).execute(importArgs(exact.toString(), "userConfirmed", true))).get("manifestImport").getAsString());
         assertEquals("ok", ok(gated(approve()).execute(importArgs(write("UPPER.JSON", good).toString(), "userConfirmed", true))).get("manifestImport").getAsString());
+        // 工作区里的相对路径
+        Files.createDirectory(ws.resolve("packs"));
+        Path relative = write("packs/oa.json", good);
+        assertEquals(relative, ws.resolve("packs").resolve("oa.json"));
+        assertEquals("ok", ok(gated(approve()).execute(importArgs("packs/oa.json", "userConfirmed", true))).get("manifestImport").getAsString());
+        assertEquals("ok", ok(gated(approve()).execute(importArgs("./packs/../packs/oa.json", "userConfirmed", true))).get("manifestImport").getAsString());
         assertEquals(Collections.singletonList("oa.json"), names(sitesDir));
         // 被别的程序锁住的文件读不出来（Windows 按字节范围锁；别的系统上读不受锁影响，不测这一段）
         if (File.separatorChar == '\\') {
@@ -679,6 +703,10 @@ public class SiteManifestImportTest {
             if (depth > 32) refused(r, "manifest_rejected", "嵌套");
             else assertEquals("ok", ok(r).get("manifestImport").getAsString());
         }
+        // 带 UTF-8 BOM 的文件（PowerShell 5.1 的 Out-File / Set-Content -Encoding UTF8 就这么写）照常认
+        Path bom = write("bom.json", "\uFEFF" + with);
+        assertArrayEquals(new byte[]{(byte) 0xef, (byte) 0xbb, (byte) 0xbf}, Arrays.copyOf(Files.readAllBytes(bom), 3));
+        assertEquals("ok", ok(gated(approve()).execute(importArgs(bom.toString(), "userConfirmed", true))).get("manifestImport").getAsString());
     }
 
     // ==================== 7. 规范化字节 ====================

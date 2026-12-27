@@ -213,7 +213,7 @@ final class SiteManifest {
         try {
             encoded = Base64.getDecoder().decode(base64);
         } catch (IllegalArgumentException notBase64) {
-            throw new Rejected(BAD_SIGNATURE, "browser.siteManifestPublicKey 不是合法的 Base64");
+            throw new Rejected(BAD_SIGNATURE, "browser.siteManifestPublicKey 不是合法的 Base64（要 X.509 SubjectPublicKeyInfo 的 Base64，不带 PEM 的起止行）");
         }
         try {
             return KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(encoded));
