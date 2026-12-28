@@ -338,6 +338,40 @@ public class FlowChatReplayGuidanceTest {
         }
     }
 
+    @Test public void replayFeedsZeroSteeringUserBlocksIntoTranscriptModelWhileSessionUntouched() {
+        List<Message> messages = Arrays.asList(
+                Message.user("原始任务"),
+                Message.userSupplement("第一条运行中插话"),
+                Message.userSupplement("第二条运行中插话"),
+                Message.assistant("处理后的最终答复"));
+        Gson gson = new Gson();
+        String snapshotBefore = gson.toJson(messages);
+
+        SessionController c = new SessionController();
+        c.replayHistory(messages);
+        TranscriptModel model = new TranscriptModel();
+        for (Ev e : c.eventList().snapshot()) model.accept(e);
+        model.finishReplay(false);
+
+        int normalUserBlocks = 0, steeringBlocks = 0;
+        boolean finalReplyVisible = false;
+        for (TranscriptModel.Block b : model.blocks()) {
+            if (b instanceof TranscriptModel.UserBlock) {
+                TranscriptModel.UserBlock u = (TranscriptModel.UserBlock) b;
+                if (u.supplement && !u.answer && !u.control) steeringBlocks++;
+                else normalUserBlocks++;
+            } else if (b instanceof TranscriptModel.ReplyBlock
+                    && ((TranscriptModel.ReplyBlock) b).text != null
+                    && ((TranscriptModel.ReplyBlock) b).text.contains("处理后的最终答复")) {
+                finalReplyVisible = true;
+            }
+        }
+        assertEquals(1, normalUserBlocks);
+        assertEquals("TranscriptModel 里没有任何运行中引导 UserBlock", 0, steeringBlocks);
+        assertTrue(finalReplyVisible);
+        assertEquals("session.messages 内容与条数零改动", snapshotBefore, gson.toJson(messages));
+    }
+
     @Test public void rowLayoutUsesStandardColumnAlignmentWithoutCapsuleInlineStyles() throws Exception {
         EventList events = new EventList();
         FlowChatView view = new FlowChatView(events, null);
