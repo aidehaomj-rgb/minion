@@ -228,7 +228,7 @@ public class FlowChatViewFxTest {
         });
     }
 
-    @Test public void reopenedIdleSteeringRendersAsCompactGuidanceChip() throws Exception {
+    @Test public void reopenedIdleSteeringRendersAsReadableSupplementBubble() throws Exception {
         Session session = Session.create(tmp.getRoot().toString(), "fake");
         Message oldSteering = Message.userSupplement("旧对话里的引导正文");
         oldSteering.steeringId = "old-guide";
@@ -246,11 +246,11 @@ public class FlowChatViewFxTest {
         fx(() -> view.bind(true));
         fx(() -> {
             FlowChatView.UserRow row = (FlowChatView.UserRow) blocks(view).get(0);
-            assertEquals("重开旧对话后引导仍是轻量胶囊条而不是整宽「你」气泡", "引导", row.tagLabel().getText());
-            assertTrue(row.isCompactGuidance());
+            assertEquals("重开旧对话后引导显示为可读补充气泡标签", "补充", row.tagLabel().getText());
+            assertTrue(row.isSupplementRow());
             assertTrue(row.getStyleClass().contains("flow-user-supplement"));
-            assertFalse(row.bodyPane().isVisible());
-            assertTrue(row.previewLabel().getText().contains("旧对话里的引导正文"));
+            assertTrue(row.bodyPane().isVisible() && row.bodyPane().isManaged());
+            assertEquals("旧对话里的引导正文", row.bodyPane().fullText());
             assertFalse(row.tagLabel().getTooltip().getText().contains("未读"));
         });
     }

@@ -12,12 +12,11 @@ import com.minion.gui.session.SessionController;
 import com.minion.gui.session.SessionHandle;
 import javafx.application.Platform;
 import javafx.embed.swing.JFXPanel;
-import javafx.event.EventHandler;
 import javafx.geometry.Insets;
+import javafx.geometry.Pos;
 import javafx.scene.Node;
-import javafx.scene.input.MouseButton;
-import javafx.scene.input.MouseEvent;
 import javafx.scene.layout.HBox;
+import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
 import org.junit.BeforeClass;
 import org.junit.Rule;
@@ -34,8 +33,8 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.Assert.*;
 
 /**
- * 重启恢复会话的展示投影（对齐主流 agent）：引导不画成整宽「你」主任务气泡，
- * 助手正文不被折叠时间轴藏光；模型历史 {@code session.messages} 与回执输入保持零修改。
+ * 重启恢复会话的展示投影：运行中补充以直接可读的用户气泡显示（正文默认可见、铺满阅读列、非单行小胶囊），
+ * 每个用户补充段的助手回复不被折叠时间轴全部吞掉；模型历史 session.messages 与回执输入保持零修改。
  */
 public class FlowChatReplayGuidanceTest {
     @BeforeClass public static void startFx() {
@@ -54,14 +53,6 @@ public class FlowChatReplayGuidanceTest {
 
     private static void settle() throws Exception {
         for (int i = 0; i < 4; i++) fx(() -> { });
-    }
-
-    @SuppressWarnings("unchecked")
-    private static void click(Node node) {
-        EventHandler<MouseEvent> handler = (EventHandler<MouseEvent>) node.getOnMouseClicked();
-        assertNotNull("节点应可点击", handler);
-        handler.handle(new MouseEvent(MouseEvent.MOUSE_CLICKED, 0, 0, 0, 0, MouseButton.PRIMARY, 1,
-                false, false, false, false, true, false, false, false, false, false, null));
     }
 
     private static List<Node> blocks(FlowChatView view) {
@@ -93,7 +84,7 @@ public class FlowChatReplayGuidanceTest {
         return model;
     }
 
-    @Test public void replayKeepsFinalSummaryVisibleAndGuidanceCompactWithoutMutatingSessionMessages() throws Exception {
+    @Test public void replayKeepsAssistantTextsAndReadableGuidanceBubblesWithoutMutatingSessionMessages() throws Exception {
         Session session = Session.create(tmp.getRoot().toString(), "fake");
         Message m0 = Message.user("帮我登录 H2025 并找到新版应用商城");
         m0.ts = 1000L;
@@ -111,7 +102,6 @@ public class FlowChatReplayGuidanceTest {
                 Message.toolResult("t1", "Read", "目录内容"), guide1, a2,
                 Message.toolResult("t2", "Read", "点击结果"), guide2, guide3, guide4, finalReply));
 
-        // g1 持久化状态还是 inserted（进程关掉时没收到响应）；g3 模拟超出 100 条上限后没有回执；g4 持久化成 unread
         List<SteeringReceipt> receipts = new ArrayList<SteeringReceipt>(Arrays.asList(
                 receipt("g1", "用你的专属标签", "inserted", 20),
                 receipt("g2", "新版应用商城是在云享那里", "read", 30),
@@ -142,9 +132,11 @@ public class FlowChatReplayGuidanceTest {
                 }
             }
         }
-        assertTrue("最终总结在顶层未折叠 ReplyBlock 100% 可见", !visibleReplies.isEmpty()
-                && visibleReplies.get(visibleReplies.size() - 1).contains("已完成登录并核对：新版应用商城在云享的 H2025 入口，最终总结如下。"));
-        assertTrue("中间过程说明保留在可展开时间轴里不丢文字", allModelText.indexOf("我先查看当前浏览器页签") >= 0
+        assertEquals("非补充主任务段、引导1段、最终收尾段各自的助手正文都留在顶层可见", 3, visibleReplies.size());
+        assertTrue(visibleReplies.get(0).contains("我先查看当前浏览器页签"));
+        assertTrue(visibleReplies.get(1).contains("收到，我改用专属标签再试一次"));
+        assertTrue("最终总结在顶层未折叠 ReplyBlock 100% 可见", visibleReplies.get(2).contains("已完成登录并核对：新版应用商城在云享的 H2025 入口，最终总结如下。"));
+        assertTrue("时间轴文字零丢失", allModelText.indexOf("我先查看当前浏览器页签") >= 0
                 && allModelText.indexOf("收到，我改用专属标签再试一次") >= 0);
 
         SessionHandle handle = new SessionHandle(session.id, "test", session, null, c, "历史", false, null);
@@ -156,20 +148,6 @@ public class FlowChatReplayGuidanceTest {
             final List<FlowChatView.UserRow> rows = new ArrayList<FlowChatView.UserRow>();
             final List<ReplyCard> replyCards = new ArrayList<ReplyCard>();
             fx(() -> {
-                for (Node node : blocks(view)) {
-                    if (node instanceof FlowChatView.UserRow) rows.add((FlowChatView.UserRow) node);
-                    else if (node instanceof ReplyCard) replyCards.add((ReplyCard) node);
-                }
-            });
-            assertEquals("4 条引导 + 1 条真实任务输入", 5, rows.size());
-            assertEquals("只出现一个整宽「你」主任务气泡", 1, countNormalUserRows(rows));
-            assertEquals(1, replyCards.size());
-            assertTrue("视图顶层回复卡完整保留最终正文",
-                    replyCards.get(0).textPane().fullText().contains("最终总结如下"));
-
-            final double[] normalHeight = new double[1];
-            final double[] maxCompactHeight = new double[1];
-            fx(() -> {
                 new javafx.scene.Scene(view, 900, 600);
                 view.resize(900, 600);
                 for (int pass = 0; pass < 5; pass++) {
@@ -177,51 +155,39 @@ public class FlowChatReplayGuidanceTest {
                     view.requestLayout();
                     view.layout();
                 }
-                FlowChatView.UserRow normal = normalRow(rows);
-                normalHeight[0] = normal.prefHeight(800);
-                assertTrue("普通用户行铺满阅读列", HBox.getHgrow(normal) == javafx.scene.layout.Priority.ALWAYS
-                        && normal.getParent() instanceof HBox);
-                maxCompactHeight[0] = 0;
-                for (FlowChatView.UserRow row : rows) {
-                    if (!row.isCompactGuidance()) continue;
-                    assertEquals("引导", row.tagLabel().getText());
+                for (Node node : blocks(view)) {
+                    if (node instanceof FlowChatView.UserRow) rows.add((FlowChatView.UserRow) node);
+                    else if (node instanceof ReplyCard) replyCards.add((ReplyCard) node);
+                }
+            });
+            assertEquals("4 条引导补充 + 1 条真实任务输入", 5, rows.size());
+            assertEquals("只出现一个普通「你」主任务标签", 1, countNormalUserRows(rows));
+            assertEquals("三段助手回复在视图上都有顶层回复卡", 3, replyCards.size());
+
+            List<String> supplementTexts = new ArrayList<String>();
+            for (FlowChatView.UserRow row : rows) {
+                assertEquals("所有用户行都铺满阅读列", Priority.ALWAYS, HBox.getHgrow(row));
+                assertTrue(row.getParent() instanceof HBox);
+                HBox parentRow = (HBox) row.getParent();
+                assertEquals("包装行对齐与经典 CSS 一致，不出现居中散落小胶囊", Pos.TOP_CENTER, parentRow.getAlignment());
+                assertFalse("不再使用胶囊专用收紧包装类", parentRow.getStyleClass().contains("flow-row-supplement"));
+                assertFalse("无内联胶囊小字号样式", row.getStyle().contains("-fx-font-size"));
+                assertTrue("正文气泡体默认完整可见", row.bodyPane().isVisible() && row.bodyPane().isManaged());
+                if (row.isSupplementRow()) {
+                    assertEquals("重开旧会话标签统一为补充", "补充", row.tagLabel().getText());
                     assertTrue(row.getStyleClass().contains("flow-user-supplement"));
-                    assertFalse("胶囊条默认收起正文气泡体", row.bodyPane().isVisible());
-                    assertFalse(row.bodyPane().isManaged());
-                    assertTrue(row.previewLabel().isVisible());
-                    assertFalse("预览超长文本省略号截断不折行", row.previewLabel().isWrapText());
-                    assertEquals(javafx.scene.control.OverrunStyle.ELLIPSIS, row.previewLabel().getTextOverrun());
-                    assertEquals("引导胶囊不横向拉满整列", javafx.scene.layout.Priority.NEVER,
-                            HBox.getHgrow(row));
-                    assertTrue("引导胶囊父包装行左对齐", ((HBox) row.getParent()).getAlignment() == javafx.geometry.Pos.CENTER_LEFT);
+                    assertFalse(row.getStyleClass().contains("flow-user-answer"));
                     assertNotNull(row.tagLabel().getTooltip());
                     assertFalse("重开旧会话不显示假未读", row.tagLabel().getTooltip().getText().contains("未读"));
                     assertFalse(row.tagLabel().getTooltip().getText().contains("待处理"));
-                    maxCompactHeight[0] = Math.max(maxCompactHeight[0], row.prefHeight(800));
+                    supplementTexts.add(row.bodyPane().fullText());
+                } else {
+                    assertEquals("你", row.tagLabel().getText());
+                    assertEquals("帮我登录 H2025 并找到新版应用商城", row.bodyPane().fullText());
                 }
-            });
-            assertTrue("紧凑引导胶囊高度显著小于普通用户气泡（实测 compact=" + maxCompactHeight[0]
-                            + ", normal=" + normalHeight[0] + "）",
-                    maxCompactHeight[0] > 0 && maxCompactHeight[0] < normalHeight[0] * 0.6 && maxCompactHeight[0] < 45);
-
-            // 展开全部引导：每条原文完整可读、一字不丢
-            for (final FlowChatView.UserRow row : rows) {
-                if (!row.isCompactGuidance()) continue;
-                fx(() -> click(row.headerNode()));
             }
-            List<String> expandedTexts = new ArrayList<String>();
-            for (final FlowChatView.UserRow row : rows) {
-                if (!row.isCompactGuidance()) continue;
-                fx(() -> {
-                    assertTrue(row.isCompactExpanded());
-                    assertTrue(row.bodyPane().isVisible() && row.bodyPane().isManaged());
-                    expandedTexts.add(row.bodyPane().fullText());
-                });
-            }
-            for (String original : Arrays.asList("用你的专属标签", "新版应用商城是在云享那里",
-                    "http://h2025.hg.cn/，H2025是这个，你搞对了吗", "再确认一下版本号")) {
-                assertTrue("展开后能找到引导原文「" + original + "」", expandedTexts.contains(original));
-            }
+            assertTrue(supplementTexts.equals(Arrays.asList("用你的专属标签", "新版应用商城是在云享那里",
+                    "http://h2025.hg.cn/，H2025是这个，你搞对了吗", "再确认一下版本号")));
         } finally {
             fx(() -> view.bind(false));
         }
@@ -265,7 +231,67 @@ public class FlowChatReplayGuidanceTest {
         assertTrue(sawFirstTurnIntermediate);
     }
 
-    @Test public void overHundredReceiptsFallbackWithoutReceiptStaysCompactAndNeverFakeUnread() throws Exception {
+    /** 复刻用户截图场景：几十条运行中插话与工具调用交替，重开旧会话不能只剩一屏小胶囊。 */
+    @Test public void manySteeringSupplementsReplayAsAlternatingReadableConversation() throws Exception {
+        Session session = Session.create(tmp.getRoot().toString(), "fake");
+        session.messages.add(Message.user("开始处理网站核对任务"));
+        List<String> expectedSupplementTexts = new ArrayList<String>();
+        int toolSeq = 0;
+        for (int i = 0; i < 32; i++) {
+            if (i % 4 == 3) {
+                // 模拟用户连续插两句，模型随后统一回应
+                String t1 = "连续补充A-" + i + "：顺便核对表格列宽与分页";
+                String t2 = "连续补充B-" + i + "：不要把我的原始配置删掉";
+                expectedSupplementTexts.add(t1);
+                expectedSupplementTexts.add(t2);
+                session.messages.add(Message.userSupplement(t1));
+                session.messages.add(Message.userSupplement(t2));
+            } else {
+                String t = "第 " + i + " 条补充：检查第 " + (i + 1) + " 个页面的筛选条件与导出按钮";
+                expectedSupplementTexts.add(t);
+                session.messages.add(Message.userSupplement(t));
+            }
+            String id = "tc-" + (++toolSeq);
+            session.messages.add(withCalls(Message.assistant("针对第 " + i + " 组补充的回应：我已调整检查逻辑并继续核对。"),
+                    call(id, "BrowserAction", "{\"action\":\"ax_snapshot\"}")));
+            session.messages.add(Message.toolResult(id, "BrowserAction", "ok snapshot"));
+        }
+        session.messages.add(Message.assistant("全部 32 组补充已逐项处理完毕，最终核对汇总如下。"));
+
+        SessionController c = new SessionController();
+        c.replayHistory(session.messages);
+        SessionHandle handle = new SessionHandle(session.id, "test", session, null, c, "长会话", false, null);
+        FlowChatView view = new FlowChatView(c.eventList(), handle);
+        fx(() -> view.bind(true));
+        settle();
+        try {
+            final List<FlowChatView.UserRow> rows = new ArrayList<FlowChatView.UserRow>();
+            final List<ReplyCard> replies = new ArrayList<ReplyCard>();
+            fx(() -> {
+                for (Node node : blocks(view)) {
+                    if (node instanceof FlowChatView.UserRow) rows.add((FlowChatView.UserRow) node);
+                    else if (node instanceof ReplyCard) replies.add((ReplyCard) node);
+                }
+            });
+            assertEquals(40, expectedSupplementTexts.size());
+            assertEquals("1 条主任务 + 40 个补充气泡（8 轮里各有一对相邻连发）", 41, rows.size());
+            assertEquals("前 31 组补充各恢复 1 条可见说明 + 最后一段保留最终总结共 32 条可见回复（修复前同场景只剩 1 条），绝不再只剩 1 条", 32, replies.size());
+            List<String> actualTexts = new ArrayList<String>();
+            for (FlowChatView.UserRow row : rows) {
+                assertTrue(row.bodyPane().isVisible() && row.bodyPane().isManaged());
+                if (row.isSupplementRow()) {
+                    assertEquals("补充", row.tagLabel().getText());
+                    assertEquals(Priority.ALWAYS, HBox.getHgrow(row));
+                }
+                if (!"你".equals(row.tagLabel().getText())) actualTexts.add(row.bodyPane().fullText());
+            }
+            assertEquals("32 条补充原文全部直接可见且顺序不变", expectedSupplementTexts, actualTexts);
+        } finally {
+            fx(() -> view.bind(false));
+        }
+    }
+
+    @Test public void overHundredReceiptsFallbackWithoutReceiptStaysReadableAndNeverFakeUnread() throws Exception {
         Session session = Session.create(tmp.getRoot().toString(), "fake");
         List<SteeringReceipt> lastHundred = new ArrayList<SteeringReceipt>();
         for (int i = 0; i < 130; i++) {
@@ -285,7 +311,7 @@ public class FlowChatReplayGuidanceTest {
         for (TranscriptModel.Block b : model.blocks()) {
             if (b instanceof TranscriptModel.UserBlock) {
                 TranscriptModel.UserBlock u = (TranscriptModel.UserBlock) b;
-                assertTrue("130 条引导全部是 supplement UserBlock，不会退化成普通新任务气泡", u.supplement);
+                assertTrue("130 条引导全部是 supplement UserBlock", u.supplement);
                 supplementBlocks++;
             }
         }
@@ -302,21 +328,21 @@ public class FlowChatReplayGuidanceTest {
                 for (Node node : blocks(view)) {
                     if (node instanceof FlowChatView.UserRow) {
                         FlowChatView.UserRow row = (FlowChatView.UserRow) node;
-                        assertTrue("无回执 fallback 的引导也走紧凑胶囊条", row.isCompactGuidance());
-                        assertEquals("引导", row.tagLabel().getText());
+                        assertTrue("引导走可读补充气泡", row.isSupplementRow());
+                        assertEquals("补充", row.tagLabel().getText());
+                        assertTrue("130 条补充正文无需点击直接可见", row.bodyPane().isVisible() && row.bodyPane().isManaged());
                         assertFalse(row.getStyleClass().contains("flow-user-answer"));
                         guidanceRows.add(row);
                     }
                 }
             });
             assertEquals(130, guidanceRows.size());
-            // 第一条是没有 receipt 的 fallback 引导：点击展开原文完整可读
-            final FlowChatView.UserRow fallbackRow = guidanceRows.get(0);
-            fx(() -> {
-                click(fallbackRow.headerNode());
-                assertTrue(fallbackRow.bodyPane().isVisible());
-            });
-            fx(() -> assertEquals("第 0 条运行中引导原文：http://h2025.hg.cn/ 专属路径", fallbackRow.bodyPane().fullText()));
+            fx(() -> assertEquals("第 0 条运行中引导原文：http://h2025.hg.cn/ 专属路径", guidanceRows.get(0).bodyPane().fullText()));
+            for (int i = 0; i < guidanceRows.size(); i++) {
+                final int idx = i;
+                final FlowChatView.UserRow r = guidanceRows.get(i);
+                fx(() -> assertEquals("第 " + idx + " 条运行中引导原文：http://h2025.hg.cn/ 专属路径", r.bodyPane().fullText()));
+            }
         } finally {
             fx(() -> view.bind(false));
         }
@@ -363,31 +389,31 @@ public class FlowChatReplayGuidanceTest {
                 assertTrue("渲染出「你的回答」块", answerIndex > 0);
                 assertTrue("提问卡紧邻回答块上方", nodes.get(answerIndex - 1) instanceof FlowChatView.AskRow);
                 FlowChatView.UserRow answerRow = (FlowChatView.UserRow) nodes.get(answerIndex);
-                assertFalse("回答不走引导胶囊分支", answerRow.isCompactGuidance());
+                assertFalse("回答不走补充气泡分支", answerRow.isSupplementRow());
                 assertTrue(answerRow.getStyleClass().contains("flow-user-answer"));
                 assertTrue(answerRow.bodyPane().isVisible());
                 assertEquals("用户选择了方案B，附带说明：只改配置", answerRow.bodyPane().fullText());
 
-                boolean sideGuideCompact = false;
+                boolean sideGuideReadable = false;
                 for (Node node : nodes) {
                     if (node instanceof FlowChatView.UserRow) {
                         FlowChatView.UserRow r = (FlowChatView.UserRow) node;
-                        if ("引导".equals(r.tagLabel().getText())) {
-                            assertTrue(r.isCompactGuidance());
-                            assertTrue(r.previewLabel().getText().contains("顺便把标签也用上"));
-                            sideGuideCompact = true;
+                        if (r.isSupplementRow()) {
+                            assertEquals("补充", r.tagLabel().getText());
+                            assertTrue(r.bodyPane().isVisible());
+                            assertEquals("顺便把标签也用上", r.bodyPane().fullText());
+                            sideGuideReadable = true;
                         }
                     }
                 }
-                assertTrue(sideGuideCompact);
+                assertTrue(sideGuideReadable);
             });
         } finally {
             fx(() -> view.bind(false));
         }
     }
 
-    @Test public void runtimeIncrementalDrainsWithSupplementsStayConsistentAndCompactOnScreenToo() throws Exception {
-        // 1) 纯模型层：连续 drain 维护镜像列表，逐事件验证 ADD/REMOVE/UPDATE 不越界、不漂移
+    @Test public void runtimeIncrementalDrainsWithSupplementsStayConsistentAndReadableOnScreen() throws Exception {
         final TranscriptModel model = new TranscriptModel();
         final List<TranscriptModel.Block> mirror = new ArrayList<TranscriptModel.Block>();
         List<Ev> live = new ArrayList<Ev>();
@@ -411,7 +437,6 @@ public class FlowChatReplayGuidanceTest {
             assertEquals("每次 drain 后镜像块序与模型 blocks 完全一致", model.blocks(), mirror);
         }
 
-        // 2) 视图层：会话正在运行（handle.running=true）时追加引导同样是紧凑胶囊条，回执刷新不打乱展开态
         Session session = Session.create(tmp.getRoot().toString(), "fake");
         SessionController c = new SessionController();
         SessionHandle handle = new SessionHandle(session.id, "test", session, null, c, "运行中", false, null);
@@ -426,23 +451,24 @@ public class FlowChatReplayGuidanceTest {
                 c.onSteeringReceipt(receipt("live-g", "运行中插一句", "unread", 10));
             });
             settle();
-            final FlowChatView.UserRow[] chip = new FlowChatView.UserRow[1];
+            final FlowChatView.UserRow[] bubble = new FlowChatView.UserRow[1];
             fx(() -> {
                 for (Node node : blocks(view)) {
-                    if (node instanceof FlowChatView.UserRow && ((FlowChatView.UserRow) node).isCompactGuidance())
-                        chip[0] = (FlowChatView.UserRow) node;
+                    if (node instanceof FlowChatView.UserRow && ((FlowChatView.UserRow) node).isSupplementRow())
+                        bubble[0] = (FlowChatView.UserRow) node;
                 }
-                assertNotNull("运行中引导也画成紧凑胶囊条而不是大蓝泡", chip[0]);
-                assertEquals("引导", chip[0].tagLabel().getText());
-                click(chip[0].headerNode());
-                assertTrue(chip[0].isCompactExpanded());
+                assertNotNull("运行中引导也是正文直接可见的补充气泡", bubble[0]);
+                assertEquals("运行中有回执时显示真实已读徽标", "【引导·未读】", bubble[0].tagLabel().getText());
+                assertTrue(bubble[0].bodyPane().isVisible());
+                assertEquals("运行中插一句", bubble[0].bodyPane().fullText());
             });
             fx(() -> c.onSteeringReceipt(receipt("live-g", "运行中插一句", "read", 11)));
             settle();
             fx(() -> {
-                assertTrue("STEERING_UPDATE 原地刷新不折叠已展开的胶囊", chip[0].isCompactExpanded());
-                assertTrue(chip[0].bodyPane().isVisible());
-                assertEquals("运行中插一句", chip[0].bodyPane().fullText());
+                assertEquals("STEERING_UPDATE 原地刷新徽标为已读", "【引导·已读】", bubble[0].tagLabel().getText());
+                assertTrue(bubble[0].bodyPane().isVisible());
+                assertEquals("运行中插一句", bubble[0].bodyPane().fullText());
+                assertNotNull("运行期已读状态可在 tooltip 中解释", bubble[0].tagLabel().getTooltip());
             });
         } finally {
             fx(() -> view.bind(false));
@@ -475,17 +501,11 @@ public class FlowChatReplayGuidanceTest {
 
     private static long countNormalUserRows(List<FlowChatView.UserRow> rows) {
         long n = 0;
-        for (FlowChatView.UserRow r : rows) if (!r.isCompactGuidance()) n++;
+        for (FlowChatView.UserRow r : rows) if (!r.isSupplementRow()) n++;
         return n;
     }
 
-    private static FlowChatView.UserRow normalRow(List<FlowChatView.UserRow> rows) {
-        for (FlowChatView.UserRow r : rows) if (!r.isCompactGuidance()) return r;
-        throw new AssertionError("缺少普通用户行");
-    }
-
-    /** 相邻引导胶囊包装行的上外边距收紧为 -8px，组与组之间保持默认行距 */
-    @Test public void consecutiveGuidanceChipsTightenVerticalGapsInView() throws Exception {
+    @Test public void consecutiveSupplementRowsUseNormalSpacingWithoutNegativeMargins() throws Exception {
         EventList events = new EventList();
         FlowChatView view = new FlowChatView(events, null);
         fx(() -> view.bind(true));
@@ -499,23 +519,18 @@ public class FlowChatReplayGuidanceTest {
             });
             settle();
             fx(() -> {
-                List<Node> children = view.getChildren();
-                int firstGuidance = -1, secondGuidance = -1;
-                for (int i = 0; i < children.size(); i++) {
-                    Node n = children.get(i);
-                    if (n instanceof HBox && n.getStyleClass().contains("flow-row-supplement")) {
-                        if (firstGuidance < 0) firstGuidance = i;
-                        else if (secondGuidance < 0) secondGuidance = i;
-                    }
+                List<Node> rows = blocks(view);
+                assertEquals(4, rows.size());
+                assertTrue(rows.get(1) instanceof FlowChatView.UserRow && rows.get(2) instanceof FlowChatView.UserRow);
+                for (int i = 1; i <= 2; i++) {
+                    Node row = rows.get(i);
+                    FlowChatView.UserRow u = (FlowChatView.UserRow) row;
+                    assertTrue(u.isSupplementRow() && u.bodyPane().isVisible());
+                    assertTrue(((HBox) row.getParent()).getStyleClass().contains("flow-row"));
+                    assertFalse(((HBox) row.getParent()).getStyleClass().contains("flow-row-supplement"));
+                    Insets margin = VBox.getMargin((HBox) row.getParent());
+                    assertTrue("不使用负边距挤压相邻行", margin == null || margin.getTop() >= 0.0);
                 }
-                assertTrue(firstGuidance > 0 && secondGuidance == firstGuidance + 1);
-                Insets firstMargin = VBox.getMargin(children.get(firstGuidance));
-                Insets secondMargin = VBox.getMargin(children.get(secondGuidance));
-                assertTrue(firstMargin == null || firstMargin.getTop() == 0.0);
-                assertNotNull(secondMargin);
-                assertEquals(-8.0, secondMargin.getTop(), 0.001);
-                assertEquals(0.0, VBox.getMargin(children.get(secondGuidance + 1)) == null
-                        ? 0.0 : VBox.getMargin(children.get(secondGuidance + 1)).getTop(), 0.001);
             });
         } finally {
             fx(() -> view.bind(false));
