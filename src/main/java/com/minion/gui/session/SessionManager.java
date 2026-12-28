@@ -306,6 +306,8 @@ public class SessionManager {
                 .mcpStatus(this::mcpStatusText)
                 // /sites（内网浏览器方案 BR15）：每次分发时取浏览器插件那一份档案目录；没装配插件 = 没接线
                 .siteStore(() -> plugins == null ? null : plugins.browserManager().sites())
+                // /preset office（2.4.44 M6）：显式 apply 才写 config.properties / tools.json，先备份到 .minion 下
+                .presetJarDir(() -> jarDir)
                 // /flow（内网浏览器方案 BR16）：同上，取浏览器插件那一份流程目录
                 .flowStore(() -> plugins == null ? null : plugins.browserManager().flows())
                 .skillEval(this::skillEvalCommand)

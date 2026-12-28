@@ -106,6 +106,14 @@ public class CommandDispatcher {
         return this;
     }
 
+    /** /preset office 的基准目录（config.properties 与 tools.json 所在目录；默认 Config.jarDir()，测试注入临时目录） */
+    private volatile java.util.function.Supplier<java.nio.file.Path> presetJarDir = com.minion.core.config.Config::jarDir;
+
+    public CommandDispatcher presetJarDir(java.util.function.Supplier<java.nio.file.Path> supplier) {
+        this.presetJarDir = supplier == null ? com.minion.core.config.Config::jarDir : supplier;
+        return this;
+    }
+
     /** /queue add 的优先发送通道（§2.3 now 含中断在途）；未接线时走普通入队 */
     public interface QueuePriority {
         void apply(SessionHandle h, String text, String priority);
@@ -312,6 +320,7 @@ public class CommandDispatcher {
         if ("/skills".equals(cmd)) return skillsText(h);
         if ("/browser".equals(cmd) || "/浏览器".equals(cmd)) return dispatchBrowser(h, arguments(input));
         if ("/sites".equals(cmd) || "/站点".equals(cmd)) return sitesText(arguments(input));
+        if ("/preset".equals(cmd)) return presetText(parts);
         if ("/flow".equals(cmd) || "/流程".equals(cmd)) return flowText(arguments(input));
         if ("/batch".equals(cmd) || "/批量".equals(cmd)) return dispatchBatch(h, arguments(input));
         if ("/skill-eval".equals(cmd) || "/技能评测".equals(cmd)) return skillEvalText(h, parts);
@@ -551,6 +560,7 @@ public class CommandDispatcher {
         return "可用命令：\n"
                 + "/help            显示本帮助\n"
                 + "/config [过滤]   查看行为开关的值、来源与生效范围\n"
+                + "/preset office   办公推荐预设：不带子命令或 preview 只读预览，apply 备份后写入白名单，reset 从备份回退\n"
                 + "/skills          列出可用技能\n"
                 + "/skill <名> [参数]  加载技能到当前会话（可附参数，下一轮请求生效）\n"
                 + "/skill-eval <名|all>  跑技能的金样例评测（golden.json；真实模型，结果稍后显示在这里）\n"
@@ -778,6 +788,18 @@ public class CommandDispatcher {
      * 存在 {@code <程序目录>/.minion/browser/sites/<id>.json}，全局共用。结果只回给用户，不发给模型。
      * 不带参数 = list。编辑直接改文件（edit 给出文件位置），保存后立即生效；新建走 browser 子 Agent 的 BrowserAction site_save（要用户在确认卡上同意）。
      */
+    /** 2.4.44 M6：/preset office [preview|apply|reset]；preview 只读，apply/reset 只在显式子命令时动文件 */
+    private String presetText(String[] parts) {
+        if (parts.length < 2 || parts.length > 3 || !"office".equalsIgnoreCase(parts[1])) return OfficePreset.usage();
+        String sub = parts.length < 3 ? "preview" : parts[2].toLowerCase(Locale.ROOT);
+        java.nio.file.Path dir = presetJarDir.get();
+        if (dir == null) dir = com.minion.core.config.Config.jarDir();
+        if ("preview".equals(sub)) return OfficePreset.preview(dir);
+        if ("apply".equals(sub)) return OfficePreset.apply(dir);
+        if ("reset".equals(sub)) return OfficePreset.reset(dir);
+        return OfficePreset.usage();
+    }
+
     private String sitesText(String args) {
         String[] parts = args == null ? new String[0] : args.trim().split("\\s+");
         String sub = parts.length == 0 || parts[0].isEmpty() ? "list" : parts[0].toLowerCase(Locale.ROOT);
