@@ -26,6 +26,9 @@ import java.util.concurrent.TimeUnit;
 /** OpenAI 兼容 Chat Completions 流式客户端（SSE），内置 deepseek/qwen 思考参数适配。 */
 public class DeepSeekClient implements LlmClient {
 
+    /** 通用提供方（设置里 provider 下拉的一项）：按 OpenAI 标准发请求，火山方舟这类服务直接可用 */
+    public static final String OPENAI_COMPATIBLE = "openai-compatible";
+
     private static final MediaType JSON = MediaType.parse("application/json; charset=utf-8");
     private static final int CONNECT_TIMEOUT = 30;
     private static final int READ_TIMEOUT = 300;
@@ -287,6 +290,11 @@ public class DeepSeekClient implements LlmClient {
             JsonObject so = new JsonObject();
             so.addProperty("include_usage", true);
             body.add("stream_options", so);
+        } else if (OPENAI_COMPATIBLE.equalsIgnoreCase(effectiveProvider)) {
+            // 通用提供方按 OpenAI 标准发：流式末帧带 usage（用量取服务端实数）；不带任何一家的专属参数，也不替用户限制并行工具调用
+            JsonObject so = new JsonObject();
+            so.addProperty("include_usage", true);
+            body.add("stream_options", so);
         }
         JsonArray msgs = new JsonArray();
         for (Message m : clampImages(messages, suppressImages)) msgs.add(m.toApiJson());
@@ -306,16 +314,28 @@ public class DeepSeekClient implements LlmClient {
         return rb.build();
     }
 
-    /** 兼容旧配置：模型名明确为 Qwen 时，即使 provider 误选 deepseek 也按 Qwen 协议发送。 */
+    /** 兼容旧配置：模型名明确为 Qwen 时，即使 provider 误选 deepseek 也按 Qwen 协议发送。
+     *  用户明确选了通用提供方 openai-compatible 时尊重用户的选择，不再按模型名改成 Qwen。 */
     private String effectiveProvider() {
+        if (OPENAI_COMPATIBLE.equalsIgnoreCase(provider)) return OPENAI_COMPATIBLE;
         if ("qwen".equalsIgnoreCase(provider)) return "qwen";
         return model != null && model.toLowerCase(java.util.Locale.ROOT).contains("qwen")
                 ? "qwen" : provider;
     }
 
     /** 按供应商生成思考参数；deepseek/未知关闭思考时返回 null（不发参数）。
-     *  qwen3 混合模型默认开思考，必须显式传 enable_thinking=false 才关，故关闭时也返回参数。 */
+     *  qwen3 混合模型默认开思考，必须显式传 enable_thinking=false 才关，故关闭时也返回参数。
+     *  openai-compatible 走 OpenAI 标准：开思考只发 thinking.type=enabled（DeepSeek 与火山方舟的豆包都认），
+     *  不带档位参数，也不发 qwen 专属的 enable_thinking。 */
     static JsonObject thinkingParams(String provider, boolean thinking, String reasoningEffort) {
+        if (OPENAI_COMPATIBLE.equalsIgnoreCase(provider)) {
+            if (!thinking) return null;
+            JsonObject o = new JsonObject();
+            JsonObject th = new JsonObject();
+            th.addProperty("type", "enabled");
+            o.add("thinking", th);
+            return o;
+        }
         if ("qwen".equalsIgnoreCase(provider)) {
             JsonObject o = new JsonObject();
             o.addProperty("enable_thinking", thinking);

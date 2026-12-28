@@ -347,6 +347,21 @@ public class SettingsDialog {
         return selectedName != null && !selectedName.equals(currentName);
     }
 
+    static final String URL_HINT = "只填到域名或 /v1 也可以，会自动补全成 …/chat/completions；"
+            + "火山方舟这类 OpenAI 兼容的服务，提供方选 openai-compatible，模型名填模型名或接入点 ID（例如 ep-…）";
+
+    /** 编辑旧配置时的提供方回填：忽略大小写匹配到下拉项就用那一项；非空但下拉里没有的（旧配置、命令行写进来的别的提供方）
+     *  把原值加进下拉并选中，保存时才不会把它悄悄换成 deepseek。只有提供方是空的才取默认值 deepseek。 */
+    static String prefillProvider(ComboBox<String> provider, String stored) {
+        String p = stored == null ? "" : stored.trim();
+        if (p.isEmpty()) return "deepseek";
+        for (String opt : provider.getItems()) {
+            if (opt.equalsIgnoreCase(p)) return opt;
+        }
+        provider.getItems().add(stored);
+        return stored;
+    }
+
     /** 新建（mc==null 带默认值）/ 修改（mc!=null 预填）表单；OK 返回配置，取消返回 null（迁移自 ModelDialog） */
     private static ModelConfig form(ModelConfig mc) {
         Dialog<ModelConfig> d = modelForm(mc);
@@ -377,17 +392,11 @@ public class SettingsDialog {
         TextField sessionId = new TextField(mc == null || mc.sessionId == null ? "" : mc.sessionId);
         sessionId.setPromptText("SFM Agent 必填；其他模型留空");
         ComboBox<String> provider = new ComboBox<String>();
-        provider.getItems().addAll("qwen", "deepseek", "sfm-agent");
+        provider.getItems().addAll("qwen", "deepseek", "sfm-agent", "openai-compatible");
         if (mc == null) {
             provider.setValue("deepseek");
         } else {
-            // 编辑旧配置：按原值忽略大小写回填，匹配不到取 deepseek
-            String p = mc.provider == null ? "deepseek" : mc.provider;
-            boolean hit = false;
-            for (String opt : provider.getItems()) {
-                if (opt.equalsIgnoreCase(p)) { provider.setValue(opt); hit = true; break; }
-            }
-            if (!hit) provider.setValue("deepseek");
+            provider.setValue(prefillProvider(provider, mc.provider));
         }
         CheckBox thinking = new CheckBox("深度思考");
         thinking.setSelected(mc != null && mc.thinking);
@@ -408,8 +417,11 @@ public class SettingsDialog {
 
         grid.addRow(0, new Label("标识名:"), displayName);
         // 输入框预填了完整地址，提示文字（promptText）永远显示不出来：补一行常驻的小字说明
-        Label urlHint = new Label("只填到域名或 /v1 也可以，会自动补全成 …/chat/completions");
+        Label urlHint = new Label(URL_HINT);
         urlHint.getStyleClass().add("settings-field-hint");
+        // 提示变长了：换行显示，宽度卡在原来单行提示的宽度附近，不把窗口撑宽
+        urlHint.setWrapText(true);
+        urlHint.setMaxWidth(380);
         grid.addRow(1, new Label("URL:"), new VBox(3, url, urlHint));
         grid.addRow(2, new Label("API Key:"), apiKey);
         grid.addRow(3, new Label("模型名:"), modelName);
