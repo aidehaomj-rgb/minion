@@ -79,7 +79,7 @@ public class SessionControllerSteeringReceiptTest {
         assertTrue(c.eventList().steeringReceipt("g").isRead());
     }
 
-    @Test public void replayMatchesOriginalUserPositionAndKeepsFullActualText() {
+    @Test public void replayHidesSteeringBubbleButKeepsFullActualTextInHistory() {
         String full = String.join("", Collections.nCopies(6000, "完整原文"));
         Message ordinary = Message.user("普通任务");
         Message guidance = Message.userSupplement(full); guidance.steeringId = "g";
@@ -93,18 +93,21 @@ public class SessionControllerSteeringReceiptTest {
         assertEquals(4, events.size());
         assertEquals(EventList.Kind.USER_MESSAGE, events.get(0).kind);
         assertNull(events.get(0).data);
-        assertEquals(EventList.Kind.USER_SUPPLEMENT, events.get(1).kind);
-        assertEquals(full, events.get(1).text);
-        assertTrue(((SteeringReceipt) events.get(1).data).isRead());
+        assertEquals(EventList.Kind.SYSTEM, events.get(1).kind);
+        assertTrue(events.get(1).text.contains("1 条运行中引导"));
         assertEquals(EventList.Kind.CONTENT, events.get(2).kind);
         assertEquals(EventList.Kind.RESPONSE_END, events.get(3).kind);
+        for (EventList.Ev e : events) {
+            assertNotEquals(full, e.text);
+            assertNotEquals("完整原文", e.text);
+        }
         assertEquals(3, messages.size());
         assertEquals(full, guidance.content);
         assertEquals("g", guidance.steeringId);
         assertEquals("完整原文…", read.text);
     }
 
-    @Test public void duplicateReceiptAndMessageIdsDoNotRepeatBodyAndPendingIsUiOnly() {
+    @Test public void replayOmitsDuplicateAndPendingSteeringBubblesAndLiveReceiptStillWorks() {
         Message inserted = Message.user("实际引导原文"); inserted.steeringId = "g";
         Message repeated = Message.userSupplement("重试相同引导"); repeated.steeringId = "g";
         SteeringReceipt pending = receipt("pending", "未插入引导", "unread", 1);
@@ -113,18 +116,20 @@ public class SessionControllerSteeringReceiptTest {
         c.replayHistory(source, Arrays.asList(receipt("g", "节选", "sending", 20),
                 receipt("g", "节选", "read", 30), pending, pending.copy()));
         List<EventList.Ev> events = c.eventList().snapshot();
-        assertEquals(2, events.size());
-        assertEquals("实际引导原文", events.get(0).text);
-        assertEquals("read", ((SteeringReceipt) events.get(0).data).state);
-        assertEquals("未插入引导", events.get(1).text);
-        assertEquals("pending", ((SteeringReceipt) events.get(1).data).id);
-        assertEquals(EventList.Kind.USER_SUPPLEMENT, events.get(1).kind);
+        assertEquals(1, events.size());
+        assertEquals(EventList.Kind.SYSTEM, events.get(0).kind);
+        assertTrue(events.get(0).text.contains("2 条运行中引导"));
         assertEquals(2, source.size());
+        assertNull(c.eventList().steeringReceipt("pending"));
+        // 会话打开后真实到达的新运行时回执仍照常实时显示，不被历史精简规则误伤
         c.onSteeringReceipt(receipt("pending", "节选", "inserted", 2));
-        assertEquals(EventList.Kind.STEERING_UPDATE, c.eventList().snapshot().get(2).kind);
+        List<EventList.Ev> after = c.eventList().snapshot();
+        assertEquals(2, after.size());
+        assertEquals(EventList.Kind.USER_SUPPLEMENT, after.get(1).kind);
+        assertEquals("pending", ((SteeringReceipt) after.get(1).data).id);
     }
 
-    @Test public void oldOverloadAndOrdinarySupplementsKeepLegacySemantics() {
+    @Test public void oldOverloadOmitsLegacySupplementBubbleButKeepsNormalUserWithUnmatchedSteeringId() {
         SessionController c = new SessionController();
         Message m = Message.user("没有回执的普通用户消息"); m.steeringId = "unmatched";
         c.replayHistory(Arrays.asList(m, Message.userSupplement("旧版补充")));
@@ -132,6 +137,10 @@ public class SessionControllerSteeringReceiptTest {
         List<EventList.Ev> events = c.eventList().snapshot();
         assertEquals(3, events.size());
         assertEquals(EventList.Kind.USER_MESSAGE, events.get(0).kind);
+        assertEquals("没有回执的普通用户消息", events.get(0).text);
+        assertEquals(EventList.Kind.SYSTEM, events.get(1).kind);
+        assertEquals(EventList.Kind.USER_SUPPLEMENT, events.get(2).kind);
+        assertEquals("提问回答", events.get(2).text);
         for (EventList.Ev e : events) assertNull(e.data);
         assertNull(c.eventList().steeringReceipt("unmatched"));
     }

@@ -115,15 +115,16 @@ public class SessionController implements AgentUi {
 
     public EventList eventList() { return events; }
 
-    /** 恢复会话时把历史消息灌入事件流：USER→USER_MESSAGE、ASSISTANT→THINKING/CONTENT/TOOL_CALL、
-     *  TOOL→TOOL_RESULT；SYSTEM 跳过。思考与工具过程随历史重演——重启恢复后正文/工具调用不缺失 */
+    /** 恢复会话时把历史消息灌入事件流：正常 USER→USER_MESSAGE、ASSISTANT→THINKING/CONTENT/TOOL_CALL、
+     *  TOOL→TOOL_RESULT；运行中引导精简为原位说明（详见双参重载），SYSTEM 跳过。模型正文与工具过程随历史重演 */
     public void replayHistory(List<Message> messages) {
         replayHistory(messages, null);
     }
 
-    /** 按稳定 ID 在原 USER 消息位置恢复回执；正文优先使用实际消息，而非 receipt.text 节选。
-     * 未匹配的回执只补一条 GUI 行（包括尚未插入的引导），不重发模型，也不触发运行时 listener。
-     */
+    /** 重放历史到 GUI 事件流：只投影正常「用户↔助手」对话（AskUserQuestion 回答对与系统控制提示照常）。
+     * 运行中引导/补充（m.supplement=true 或命中回执）原话保留在 session.messages 供模型上下文使用，回放时不逐条生成用户气泡；
+     * 连续一串引导在原位合并成一条精简灰字说明（对齐 Claude Code 普通视图过滤 isMeta/isVisibleInTranscriptOnly、ZCode model-only 的模型/界面可见性分离）。
+     * 绝不修改 session.messages 或调用方回执列表，也不触发运行时 listener。 */
     public synchronized void replayHistory(List<Message> messages, List<SteeringReceipt> receipts) {
         synchronized (runningChildIds) { runningChildIds.clear(); }
         Map<String, SteeringReceipt> byId = new LinkedHashMap<String, SteeringReceipt>();
@@ -132,33 +133,26 @@ public class SessionController implements AgentUi {
             SteeringReceipt previous = byId.get(receipt.id);
             if (previous == null || !EventList.olderReceipt(receipt, previous)) byId.put(receipt.id, receipt.copy());
         }
-        Set<String> restored = new HashSet<String>();
+        int skippedSteeringRun = 0;
         if (messages == null) messages = Collections.emptyList();
         for (Message m : messages) {
             if (m == null || m.role == null) continue;
             if (m.role == Message.Role.USER) {
                 // 回答已由对应 TOOL 重演一次；这条消息只承载像素，不重复显示为新用户任务。
                 if (m.toolImage && m.replyToToolCallId != null) continue;
-                SteeringReceipt receipt = byId.get(m.steeringId);
-                if (receipt != null) {
-                    if (restored.add(receipt.id)) {
-                        String text = ImagePart.displayText(m.images, m.content);
-                        SteeringReceipt shown = receipt.copy();
-                        // 已写入 session.messages 的引导就是已落盘插入历史的引导：重放展示不保留运行期未读/待处理状态
-                        if (!shown.isRead()) shown.state = "read";
-                        recordSteering(shown, text == null || text.isEmpty() ? receipt.text : text);
-                    }
-                    continue;
-                }
-                // 带图消息事件文本拼图片占位（聊天区不渲染图片本体）。
-                // 内核控制消息（技能激活提示、后台子Agent返回通知等）不是用户输入：打标记，由视图决定怎么展示
                 boolean control = m.origin == Message.Origin.TASK_CONTROL
                         || m.origin == Message.Origin.HISTORY_RECALL;
-                events.add(new EventList.Ev(m.supplement
-                        ? EventList.Kind.USER_SUPPLEMENT : EventList.Kind.USER_MESSAGE,
+                // 运行中引导（无论带 supplement 标志还是仅靠 steeringId 命中回执）：模型上下文里保留，历史回放不生成引导气泡
+                if (!control && (m.supplement || byId.get(m.steeringId) != null)) {
+                    skippedSteeringRun++;
+                    continue;
+                }
+                if (skippedSteeringRun > 0) { emitReplaySteeringSummary(skippedSteeringRun); skippedSteeringRun = 0; }
+                events.add(new EventList.Ev(EventList.Kind.USER_MESSAGE,
                         ImagePart.displayText(m.images, m.content), null, null, null,
                         System.currentTimeMillis(), control));
             } else if (m.role == Message.Role.ASSISTANT) {
+                if (skippedSteeringRun > 0) { emitReplaySteeringSummary(skippedSteeringRun); skippedSteeringRun = 0; }
                 if (m.reasoningContent != null && !m.reasoningContent.isEmpty()) {
                     events.add(new EventList.Ev(EventList.Kind.THINKING, m.reasoningContent, null));
                 }
@@ -193,9 +187,13 @@ public class SessionController implements AgentUi {
                 events.add(new EventList.Ev(EventList.Kind.TOOL_RESULT, m.name, out, null, m.toolCallId));
             }
         }
-        for (SteeringReceipt receipt : byId.values()) {
-            if (!restored.contains(receipt.id)) recordSteering(receipt, receipt.text);
-        }
+        if (skippedSteeringRun > 0) emitReplaySteeringSummary(skippedSteeringRun);
+        // 未写入 session.messages 的残留排队回执同样不在历史回放末尾补成假用户气泡（内容仍在 steeringSnapshot 中）
+    }
+
+    private void emitReplaySteeringSummary(int count) {
+        events.add(new EventList.Ev(EventList.Kind.SYSTEM,
+                count + " 条运行中引导已并入上下文（原文保留，回放不逐条展开）", null));
     }
 
     @Override public void onUserMessage(String text) {

@@ -252,7 +252,7 @@ final class TranscriptModel {
         }
     }
 
-    /** 重放收尾：折叠已完成时间轴；每条用户输入或运行中补充各自的分段都至少保留一条非空顶层回复可见 */
+    /** 重放收尾：折叠已完成时间轴；每个任务轮次至少保留一条非空顶层回复可见，不让正文全被收进折叠时间轴 */
     void finishReplay(boolean turnRunning) {
         Block last = blocks.isEmpty() ? null : blocks.get(blocks.size() - 1);
         for (Block b : blocks) {
@@ -276,9 +276,8 @@ final class TranscriptModel {
         }
     }
 
-    /** 回放回复保留的分段边界：真实用户输入与运行中补充都算（补充也是用户说的话，后面对应的助手说明不能全被折进时间轴）；系统控制与提问回答不切段 */
     private static boolean isTurnStart(Block b) {
-        return b instanceof UserBlock && !((UserBlock) b).control && !((UserBlock) b).answer;
+        return b instanceof UserBlock && !((UserBlock) b).supplement && !((UserBlock) b).control;
     }
 
     private static void keepTurnReplyVisible(List<Block> list, int from, int to) {

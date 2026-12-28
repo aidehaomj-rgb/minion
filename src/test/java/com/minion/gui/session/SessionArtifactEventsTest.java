@@ -5,13 +5,16 @@ import java.util.*;
 import static org.junit.Assert.*;
 
 public class SessionArtifactEventsTest {
-    @Test public void orphanGuidanceIsRecoveredBeforeHistoryCreatesItsSingleRow() {
+    @Test public void orphanGuidanceKeptInHistoryButNotRenderedAsBubbleOnReplay() {
         com.minion.core.agent.Session s=com.minion.core.agent.Session.create(".","test");s.taskState.id="task";
         com.minion.core.llm.Message m=com.minion.core.llm.Message.realUser("这是原始完整引导");m.steeringId="orphan";m.eventId="event-orphan";m.taskId="task";m.taskRevision=1L;s.messages.add(m);
         String original=new com.google.gson.Gson().toJson(m);s.recoverSteeringReceipts();s.recoverSteeringReceipts();
         SessionController controller=new SessionController();controller.replayHistory(s.messages,s.steeringSnapshot());
-        assertEquals(1,controller.eventList().snapshot().stream().filter(e->e.kind==EventList.Kind.USER_SUPPLEMENT).count());
-        assertEquals(1,controller.eventList().size());assertEquals("这是原始完整引导",controller.eventList().snapshot().get(0).text);
+        assertEquals(0,controller.eventList().snapshot().stream().filter(e->e.kind==EventList.Kind.USER_SUPPLEMENT).count());
+        assertEquals(1,controller.eventList().size());
+        assertEquals(EventList.Kind.SYSTEM,controller.eventList().snapshot().get(0).kind);
+        assertFalse(controller.eventList().snapshot().get(0).text.contains("这是原始完整引导"));
+        assertEquals(1,s.messages.size());assertEquals("这是原始完整引导",s.messages.get(0).content);
         assertEquals(original,new com.google.gson.Gson().toJson(m));
     }
     @Test public void createdFilePublishesUiLinkBeforeListenerWithoutFakeUserMessage() {
