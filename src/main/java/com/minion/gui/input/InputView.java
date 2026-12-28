@@ -12,6 +12,7 @@ import com.minion.gui.session.SessionManager;
 import javafx.application.Platform;
 import javafx.geometry.Pos;
 import javafx.scene.Node;
+import javafx.scene.Scene;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
 import javafx.scene.control.Dialog;
@@ -101,6 +102,8 @@ public class InputView extends VBox {
     /** 占位符 → 最近被移除的粘贴块：文本撤销（Ctrl+Z）使占位符重现时恢复块，避免占位文本原样发出 */
     private final Map<String, InputChip> droppedPastes = new LinkedHashMap<String, InputChip>();
     private final Map<SessionHandle,ComposerDraft> drafts=new WeakHashMap<SessionHandle,ComposerDraft>();
+    /** M2-2：每个会话一个暂存槽（Ctrl+S 存 / 取），只留内存；键是会话句柄，句柄回收后随之释放 */
+    private final Map<SessionHandle,ComposerDraft> stashes=new WeakHashMap<SessionHandle,ComposerDraft>();
     private boolean restoringComposer;
     private long appliedBinding;
     /** reconcile 重入锁：清理占位残片改文本会再触发文本监听 */
@@ -277,6 +280,13 @@ public class InputView extends VBox {
                 }
                 return;
             }
+            // M2-2：Ctrl+S 暂存 / 恢复草稿。焦点在输入框里就归这里（主窗口看见焦点在输入框里时不拦）；
+            // 补全弹层开着时上面已经 return，不抢
+            if (e.getCode() == KeyCode.S && ctrl && !shift && !alt && !meta) {
+                e.consume();
+                toggleStashDraft();
+                return;
+            }
             // 空文本时 Backspace/Delete 删除最后一个块
             if ((e.getCode() == KeyCode.BACK_SPACE || e.getCode() == KeyCode.DELETE)
                     && !chips.isEmpty() && input.getText().isEmpty()) {
@@ -314,8 +324,8 @@ public class InputView extends VBox {
                         }
                 }
             }
-            // Esc：终止当前运行（提问挂起时亦可终止）
-            if (e.getCode() == KeyCode.ESCAPE && current != null && running) {
+            // Esc：终止当前运行（提问挂起时亦可终止）。输入法组合中只取消输入法的组合，不终止（输入法没吞掉 Esc 时也一样）
+            if (e.getCode() == KeyCode.ESCAPE && current != null && running && !composing) {
                 e.consume();
                 manager.stop(current);
             }
@@ -1025,10 +1035,15 @@ public class InputView extends VBox {
     private void saveDraft(SessionHandle owner){
         if(owner==null)return;
         if(owner.deleted||input.getText().isEmpty()&&chips.isEmpty()){drafts.remove(owner);return;}
-        drafts.put(owner,new ComposerDraft(input.getText(),input.getAnchor(),input.getCaretPosition(),input.getScrollTop(),input.getScrollLeft(),pasteSeq,inlineJustInserted,chips,droppedPastes));
+        drafts.put(owner,snapshot());
     }
     private void restoreDraft(SessionHandle owner){
-        ComposerDraft draft=owner==null||owner.deleted?null:drafts.remove(owner);
+        applyDraft(owner==null||owner.deleted?null:drafts.remove(owner));
+    }
+
+    /** 把一份草稿（null = 空输入框）整个换进输入区：块、占位符计数、正文、选区和滚动位置一起换。
+     *  setText 会重置撤销历史，Ctrl+Z 不会把别的会话（或已暂存）的正文带回来。切换会话与暂存恢复共用 */
+    private void applyDraft(ComposerDraft draft){
         restoringComposer=true;
         try{
             chips.clear();chipRow.getChildren().clear();droppedPastes.clear();pasteSeq=0;inlineJustInserted=null;
@@ -1044,6 +1059,49 @@ public class InputView extends VBox {
             refreshChipRow();
         }finally{restoringComposer=false;resetNavigation();}
     }
+
+    // ==================== M2-2：Ctrl+S 暂存与恢复草稿 ====================
+
+    /** Ctrl+S 暂存 / 恢复草稿（单槽切换）：只动输入框里的草稿，不碰系统剪贴板，不弹任何对话框。
+     *  输入框有内容（正文或块）→ 存进本会话的暂存槽并清空输入框，槽里原有的被覆盖；
+     *  输入框为空、槽里有 → 恢复到输入框（选区也恢复）并清空槽；两边都空 → 什么也不做。
+     *  没有打开的会话时没有暂存槽，同样什么也不做。返回是否做了动作。
+     *  焦点在输入框里时由按键过滤器调；不在时由主窗口调（恢复后把焦点放回输入框） */
+    public boolean toggleStashDraft() {
+        if(!Platform.isFxApplicationThread()){Platform.runLater(this::toggleStashDraft);return true;}
+        SessionHandle owner=current;
+        if(owner==null||owner.deleted||appliedBinding!=bindingGeneration.get())return false;
+        if(!composerEmpty()){
+            stashes.put(owner,snapshot());
+            drafts.remove(owner);
+            applyDraft(null);
+            updateButton();
+            owner.controller.onSystem("已暂存草稿（Ctrl+S 恢复）");
+            return true;
+        }
+        ComposerDraft held=stashes.remove(owner);
+        if(held==null)return false;
+        applyDraft(held);
+        updateButton();
+        owner.controller.onSystem("已恢复暂存草稿");
+        if(!ownsFocus())focusInput();
+        return true;
+    }
+
+    /** 输入框里既没有正文也没有块（与内存草稿同一口径：空白字符也算有内容） */
+    private boolean composerEmpty(){return input.getText().isEmpty()&&chips.isEmpty();}
+
+    private ComposerDraft snapshot(){
+        return new ComposerDraft(input.getText(),input.getAnchor(),input.getCaretPosition(),input.getScrollTop(),input.getScrollLeft(),pasteSeq,inlineJustInserted,chips,droppedPastes);
+    }
+
+    /** 焦点在不在输入框里（输入框自己或它内部的节点）。主窗口据此决定 Ctrl+Home/End、Ctrl+S 留给输入框还是自己处理 */
+    public boolean ownsFocus(){
+        Scene scene=input.getScene();
+        return input.isFocused()||focusWithin(scene==null?null:scene.getFocusOwner(),input);
+    }
+
+    static boolean focusWithin(Node focusOwner,Node input){return focusOwner!=null&&containsNode(input,focusOwner);}
 
     public void onRunningChanged(SessionHandle h, boolean running) {
         final long binding=bindingGeneration.get();

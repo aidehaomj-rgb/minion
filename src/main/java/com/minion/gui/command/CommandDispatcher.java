@@ -291,7 +291,8 @@ public class CommandDispatcher {
         if ("/default".equals(cmd) || "/逐次确认".equals(cmd)) return permissionText("default");
         if ("/effort".equals(cmd)) return "推理力度切换：请在设置窗口（模型配置）调整 model.reasoningEffort\n当前: " + (h.loop != null ? h.session.modelName : "未知");
         if ("/status".equals(cmd) || "/状态".equals(cmd)) return statusText(h);
-        if ("/vim".equals(cmd)) return "Vim 模式：V68 输入框已内嵌 Emacs 快捷键子集；Vim 完整键位待 UI 切片";
+        // 2.4.44 M2-4：不带参数的 /vim 是开关，会话层直接翻转；走到这里的给一句与实际行为一致的说明
+        if ("/vim".equals(cmd)) return "Vim 模式：/vim 是开关，不带参数，再输一次 /vim 开启或关闭。开启后先是 NORMAL，按 i 进入插入模式输入，Esc 回到 NORMAL；NORMAL 下 ← →（或 h l）移动光标，Home / End（或 0 / $）到行首、行尾";
         if ("/add-dir".equals(cmd)) return addDirText(parts);
         if ("/resume".equals(cmd) || "/continue".equals(cmd) || "/恢复".equals(cmd)) return resumeText(h, parts);
         if ("/rename".equals(cmd) || "/改名".equals(cmd)) return renameText(h, parts);

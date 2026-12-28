@@ -746,93 +746,9 @@ public class MainWindow {
 
         // §10.1 快捷键注册表驱动（keybindings.json 可覆盖；切片 34）：
         // Ctrl+T/B 任务与后台面板、Ctrl+O 转录、Alt+T 思考开关、Shift+Tab 权限模式循环、
-        // Alt+P 模型选择（提示经 /model）、Ctrl+R 历史搜索（提示经 /resume）；Esc 序列独立处理；
+        // Alt+P 模型选择（命令面板只列模型）、Ctrl+R 历史搜索（提示经 /resume）；Esc 序列独立处理；
         // Ctrl+K 命令面板（路线图 T10）、Ctrl+N 新建对话（选项目）不需要活动会话
-        scene.addEventFilter(javafx.scene.input.KeyEvent.KEY_PRESSED, e -> {
-            if(chatFindBar.isVisible()&&e.getCode()==javafx.scene.input.KeyCode.ESCAPE
-                    &&(globalSearch==null||!globalSearch.isShowing())
-                    &&(palette==null||!palette.isShowing())){
-                e.consume();hideChatFind();return;
-            }
-            String action = manager.keyBindings().match(e.isControlDown(), e.isAltDown(),
-                    e.isShiftDown(), e.getCode().getName().toLowerCase());
-            if ("global_search".equals(action)) {
-                e.consume();
-                if (globalSearch != null && globalSearch.isShowing()) globalSearch.hide();
-                else showGlobalSearch();
-                return;
-            }
-            if (globalSearch != null && globalSearch.isShowing()) {
-                if (globalSearch.handle(e)) e.consume();
-                return;
-            }
-            if ("command_palette".equals(action)) {
-                // 两种对话界面都可用：classic 顶栏没有面板入口，加 flowUi 判断会让 classic 用户彻底失去面板
-                e.consume();
-                if (palette.isShowing()) palette.hide(); else showPalette();
-                return;
-            }
-            if ("quick_open".equals(action)) {
-                if(!flowUi)return;
-                e.consume();
-                if (palette.isShowing()) palette.hide(); else showPalette();
-                return;
-            }
-            if (palette.isShowing()) {
-                // 面板打开期间：上下键/回车/Esc 归面板，其余按键不触发主窗口快捷键（含双击 Esc 回退）
-                if (palette.handle(e)) e.consume();
-                return;
-            }
-            if ("chat_find".equals(action)) {
-                // 排在全局搜索与命令面板之后：它们显示着的时候 Ctrl+F 不抢走焦点
-                if(!flowUi)return;
-                e.consume();
-                showChatFind();
-                return;
-            }
-            if ("new_session".equals(action)) {
-                e.consume();
-                if (projectSidebar != null) projectSidebar.showNewConversationMenu();
-                return;
-            }
-            // 只吞主窗口真的处理的动作。以前凡是注册表认得的组合键一律 consume：Ctrl+Z 撤销、Ctrl+Shift+C 复制、
-            // Ctrl+Home/End 滚动被吞掉却什么也不做（输入框无法撤销）；Esc（注册为 interrupt）也在这一步被吞，
-            // 输入框里“Esc 终止当前运行”和下面的双击 Esc 回退都收不到（2026-12-02 审查）
-            if (handlesRegisteredAction(action)) {
-                SessionHandle h = manager.currentSession();
-                if (h == null) return;
-                // 查找框里 Shift+Tab 是普通的焦点移动，不能顺手改写全局权限（那还会落盘）
-                if ("permission_mode_cycle".equals(action) && chatFindBar.isVisible()) return;
-                e.consume();
-                if ("task_panel".equals(action) || "background_panel".equals(action)) {
-                    new TaskDashboard(stage, manager, h).show();
-                } else if ("transcript_toggle".equals(action)) {
-                    manager.dispatchCommand(h, "/verbose");
-                } else if ("thinking_toggle".equals(action)) {
-                    manager.toggleThinking();
-                } else if ("permission_mode_cycle".equals(action)) {
-                    h.controller.onSystem("权限模式循环: " + manager.cyclePermissionMode());
-                    afterCommand.run(); // 自动审批开着时下拉显示的级别由全局模式反推，Shift+Tab 换了模式要跟着刷新
-                } else if ("model_select".equals(action)) {
-                    manager.dispatchCommand(h, "/model");
-                } else if ("history_search".equals(action)) {
-                    manager.dispatchCommand(h, "/resume");
-                }
-                return;
-            }
-            // §9.3 双击 Esc（400ms 内两次）= Rewind 选择器
-            if (e.getCode() == javafx.scene.input.KeyCode.ESCAPE) {
-                long now = System.currentTimeMillis();
-                if (now - lastEscAt < 400) {
-                    e.consume();
-                    SessionHandle h = manager.currentSession();
-                    if (h != null) com.minion.gui.dialog.RewindSelector.show(stage, manager, h);
-                    lastEscAt = 0;
-                } else {
-                    lastEscAt = now;
-                }
-            }
-        });
+        scene.addEventFilter(javafx.scene.input.KeyEvent.KEY_PRESSED, this::sceneKeyFilter);
 
         // 系统关闭事件（Alt+F4/任务栏关闭）与自绘 ✕ 共用 confirmClose
         stage.setOnCloseRequest(e -> {
@@ -854,6 +770,108 @@ public class MainWindow {
             if (width > 0) center.setDividerPositions(SidebarSplit.defaultSidebarWidth(width) / width);
         });
         WindowsTaskbar.install(stage);
+    }
+
+    /** 场景级按键过滤器（§10.1 快捷键注册表驱动，keybindings.json 可覆盖；切片 34）：show() 把它挂在场景的 KEY_PRESSED 上，
+     *  两种对话界面共用。Ctrl+T/B 任务与后台面板、Ctrl+O 转录、Alt+T 思考开关、Shift+Tab 权限模式循环、
+     *  Alt+P 模型选择（命令面板）、Ctrl+R 历史搜索（提示经 /resume）、Esc 序列；2.4.44 M2 起另有按焦点分派的
+     *  Ctrl+Home/End 滚动和 Ctrl+S 暂存。单独成方法是为了不装舞台也能直接调（测试用） */
+    void sceneKeyFilter(javafx.scene.input.KeyEvent e) {
+        if(chatFindBar.isVisible()&&e.getCode()==javafx.scene.input.KeyCode.ESCAPE
+                &&(globalSearch==null||!globalSearch.isShowing())
+                &&(palette==null||!palette.isShowing())){
+            e.consume();hideChatFind();return;
+        }
+        String action = manager.keyBindings().match(e.isControlDown(), e.isAltDown(),
+                e.isShiftDown(), e.getCode().getName().toLowerCase());
+        if ("global_search".equals(action)) {
+            e.consume();
+            if (globalSearch != null && globalSearch.isShowing()) globalSearch.hide();
+            else showGlobalSearch();
+            return;
+        }
+        if (globalSearch != null && globalSearch.isShowing()) {
+            if (globalSearch.handle(e)) e.consume();
+            return;
+        }
+        if ("command_palette".equals(action)) {
+            // 两种对话界面都可用：classic 顶栏没有面板入口，加 flowUi 判断会让 classic 用户彻底失去面板
+            e.consume();
+            if (palette.isShowing()) palette.hide(); else showPalette();
+            return;
+        }
+        if ("quick_open".equals(action)) {
+            if(!flowUi)return;
+            e.consume();
+            if (palette.isShowing()) palette.hide(); else showPalette();
+            return;
+        }
+        if (palette.isShowing()) {
+            // 面板打开期间：上下键/回车/Esc 归面板，其余按键不触发主窗口快捷键（含双击 Esc 回退）
+            if (palette.handle(e)) e.consume();
+            return;
+        }
+        if ("chat_find".equals(action)) {
+            // 排在全局搜索与命令面板之后：它们显示着的时候 Ctrl+F 不抢走焦点
+            if(!flowUi)return;
+            e.consume();
+            showChatFind();
+            return;
+        }
+        if ("new_session".equals(action)) {
+            e.consume();
+            if (projectSidebar != null) projectSidebar.showNewConversationMenu();
+            return;
+        }
+        // 2.4.44 M2-1 / M2-2：按焦点分派的动作。焦点在输入框里时留给输入框自己的过滤器（正文首尾、Ctrl+S 暂存）；
+        // 命令面板、全局搜索显示着时上面已经把按键交给它们并返回，走不到这里
+        boolean inComposer = inputView != null && inputView.ownsFocus();
+        if ("scroll_top".equals(action) || "scroll_bottom".equals(action)) {
+            if (scrollChat(action, inComposer, palette.isShowing(), chatFindBar.isVisible(),
+                    chatScroll.getContent() != null, v -> chatScroll.setVvalue(v))) e.consume();
+            return;
+        }
+        if ("stash_prompt".equals(action)) {
+            if (!inComposer && inputView != null && inputView.toggleStashDraft()) e.consume();
+            return;
+        }
+        // 只吞主窗口真的处理的动作。以前凡是注册表认得的组合键一律 consume：Ctrl+Z 撤销、Ctrl+Shift+C 复制、
+        // Ctrl+Home/End 滚动被吞掉却什么也不做（输入框无法撤销）；Esc（注册为 interrupt）也在这一步被吞，
+        // 输入框里“Esc 终止当前运行”和下面的双击 Esc 回退都收不到（2026-12-02 审查）
+        if (handlesRegisteredAction(action)) {
+            SessionHandle h = manager.currentSession();
+            if (h == null) return;
+            // 查找框里 Shift+Tab 是普通的焦点移动，不能顺手改写全局权限（那还会落盘）
+            if ("permission_mode_cycle".equals(action) && chatFindBar.isVisible()) return;
+            e.consume();
+            if ("task_panel".equals(action) || "background_panel".equals(action)) {
+                new TaskDashboard(stage, manager, h).show();
+            } else if ("transcript_toggle".equals(action)) {
+                manager.dispatchCommand(h, "/verbose");
+            } else if ("thinking_toggle".equals(action)) {
+                manager.toggleThinking();
+            } else if ("permission_mode_cycle".equals(action)) {
+                h.controller.onSystem("权限模式循环: " + manager.cyclePermissionMode());
+                afterCommand.run(); // 自动审批开着时下拉显示的级别由全局模式反推，Shift+Tab 换了模式要跟着刷新
+            } else if ("model_select".equals(action)) {
+                showModelPalette(palette, manager, h, afterCommand);
+            } else if ("history_search".equals(action)) {
+                manager.dispatchCommand(h, "/resume");
+            }
+            return;
+        }
+        // §9.3 双击 Esc（400ms 内两次）= Rewind 选择器
+        if (e.getCode() == javafx.scene.input.KeyCode.ESCAPE) {
+            long now = System.currentTimeMillis();
+            if (now - lastEscAt < 400) {
+                e.consume();
+                SessionHandle h = manager.currentSession();
+                if (h != null) com.minion.gui.dialog.RewindSelector.show(stage, manager, h);
+                lastEscAt = 0;
+            } else {
+                lastEscAt = now;
+            }
+        }
     }
 
     private void configureWelcome() {
@@ -939,18 +957,7 @@ public class MainWindow {
             palette.show(items);
             return;
         }
-        ModelConfig selected = manager.modelForSession(current);
-        for (ModelConfig model : manager.models().list()) {
-            final String name = model.displayName;
-            boolean currentModel = selected != null && name.equals(selected.displayName);
-            // 走 /model 命令：与手输同一条路，成功或被拒（任务运行中）都在对话里回一句
-            items.add(new com.minion.gui.command.PaletteModel.Item("模型", name + (currentModel ? "（当前）" : ""),
-                    "切换当前会话的模型", () -> {
-                        if (current.deleted) return;
-                        manager.dispatchCommand(current, "/model " + name);
-                        afterCommand.run();
-                    }));
-        }
+        items.addAll(modelPaletteItems(manager, current, afterCommand));   // 与 Alt+P 同一份模型条目
         int artifacts = 0;
         for (com.minion.core.agent.GeneratedArtifact artifact : com.minion.gui.artifact.ArtifactSelection.ordered(current.session)) {
             if (artifacts++ >= PALETTE_RECENT_ARTIFACTS) break;
@@ -1849,10 +1856,55 @@ public class MainWindow {
         }
     }
 
-    /** 主窗口的快捷键分发真正处理的动作；其它注册过的组合键（撤销 / 复制 / 滚动 / Esc 中断）留给获得焦点的控件 */
+    /** 主窗口的快捷键分发无条件处理的动作；其它注册过的组合键（撤销 / 复制 / Esc 中断）留给获得焦点的控件。
+     *  Ctrl+Home/End 滚动和 Ctrl+S 暂存不在名单里：它们按焦点分派（见 sceneKeyFilter），焦点在输入框里时同样留给输入框 */
     static boolean handlesRegisteredAction(String action) {
         return action != null && java.util.Arrays.asList("task_panel", "background_panel", "transcript_toggle",
                 "thinking_toggle", "permission_mode_cycle", "model_select", "history_search").contains(action);
+    }
+
+    /** 2.4.44 M2-1：Ctrl+Home / Ctrl+End 的分派（纯逻辑）。焦点在输入框里、命令面板或全局搜索开着、聊天查找条开着、
+     *  拿不到滚动容器——这几种都不拦（返回 false，留给获得焦点的控件）；其余把主聊天区滚到顶（0.0）或底（1.0）
+     *  并返回 true，调用方据此消费按键 */
+    static boolean scrollChat(String action, boolean focusInComposer, boolean overlayOpen, boolean findBarOpen,
+                              boolean scrollable, java.util.function.DoubleConsumer scrollTo) {
+        if (!"scroll_top".equals(action) && !"scroll_bottom".equals(action)) return false;
+        if (focusInComposer || overlayOpen || findBarOpen || !scrollable) return false;
+        scrollTo.accept("scroll_bottom".equals(action) ? 1.0 : 0.0);
+        return true;
+    }
+
+    /** 2.4.44 M2-3：模型条目（命令面板用，纯组装；Ctrl+K 和 Alt+P 共用）。文字是「显示名 · provider」（没有 provider
+     *  就只有显示名）；说明位上，当前会话在用的标「当前」，新会话的默认模型标「默认」，同一个模型标「当前 · 默认」，
+     *  其余写「切换当前会话的模型」。选中后走 /model 命令：与手输同一条路，成功或被拒（任务运行中）都在对话里回一句。
+     *  没有活动会话时没有可切的，不列 */
+    static List<com.minion.gui.command.PaletteModel.Item> modelPaletteItems(SessionManager manager, SessionHandle current,
+                                                                            Runnable after) {
+        List<com.minion.gui.command.PaletteModel.Item> items = new ArrayList<com.minion.gui.command.PaletteModel.Item>();
+        if (manager == null || manager.models() == null || current == null || current.deleted) return items;
+        ModelConfig selected = manager.modelForSession(current);
+        ModelConfig defaults = manager.models().defaultModel();
+        for (ModelConfig model : manager.models().list()) {
+            final String name = model.displayName;
+            if (name == null) continue;
+            String provider = model.provider == null || model.provider.trim().isEmpty() ? "" : " · " + model.provider.trim();
+            boolean inUse = selected != null && name.equals(selected.displayName);
+            boolean byDefault = defaults != null && name.equals(defaults.displayName);
+            String hint = inUse && byDefault ? "当前 · 默认" : inUse ? "当前" : byDefault ? "默认" : "切换当前会话的模型";
+            items.add(new com.minion.gui.command.PaletteModel.Item("模型", name + provider, hint, () -> {
+                if (current.deleted) return;
+                manager.dispatchCommand(current, "/model " + name);
+                if (after != null) after.run();
+            }));
+        }
+        return items;
+    }
+
+    /** 2.4.44 M2-3：Alt+P 打开命令面板、只列模型条目；上下选择、回车切换、Esc 关闭都沿用面板原有的按键处理 */
+    static void showModelPalette(com.minion.gui.command.CommandPalette palette, SessionManager manager,
+                                 SessionHandle current, Runnable after) {
+        List<com.minion.gui.command.PaletteModel.Item> items = modelPaletteItems(manager, current, after);
+        if (!items.isEmpty()) palette.show(items);
     }
 
     private void closeArtifactPreview() {
