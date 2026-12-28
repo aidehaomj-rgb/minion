@@ -228,7 +228,7 @@ public class FlowChatViewFxTest {
         });
     }
 
-    @Test public void reopenedIdleSteeringOmittedFromBubblesWithSummaryOnly() throws Exception {
+    @Test public void reopenedIdleSteeringOmittedFromBubblesOnlyNormalUserShown() throws Exception {
         Session session = Session.create(tmp.getRoot().toString(), "fake");
         Message oldSteering = Message.userSupplement("旧对话里的引导正文");
         oldSteering.steeringId = "old-guide";
@@ -247,10 +247,9 @@ public class FlowChatViewFxTest {
         fx(() -> view.bind(true));
         fx(() -> {
             List<Node> rendered = blocks(view);
-            assertEquals("只剩一条精简说明和一个正常用户气泡", 2, rendered.size());
-            assertTrue(rendered.get(0) instanceof FlowChatView.SystemRow);
-            assertTrue(rendered.get(1) instanceof FlowChatView.UserRow);
-            FlowChatView.UserRow user = (FlowChatView.UserRow) rendered.get(1);
+            assertEquals("只剩正常用户气泡，没有任何引导行或额外说明条", 1, rendered.size());
+            assertTrue(rendered.get(0) instanceof FlowChatView.UserRow);
+            FlowChatView.UserRow user = (FlowChatView.UserRow) rendered.get(0);
             assertFalse(user.isSupplementRow());
             assertEquals("你", user.tagLabel().getText());
             assertEquals("这才是正常新任务", user.bodyPane().fullText());

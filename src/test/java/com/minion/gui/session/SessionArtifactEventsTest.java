@@ -11,9 +11,7 @@ public class SessionArtifactEventsTest {
         String original=new com.google.gson.Gson().toJson(m);s.recoverSteeringReceipts();s.recoverSteeringReceipts();
         SessionController controller=new SessionController();controller.replayHistory(s.messages,s.steeringSnapshot());
         assertEquals(0,controller.eventList().snapshot().stream().filter(e->e.kind==EventList.Kind.USER_SUPPLEMENT).count());
-        assertEquals(1,controller.eventList().size());
-        assertEquals(EventList.Kind.SYSTEM,controller.eventList().snapshot().get(0).kind);
-        assertFalse(controller.eventList().snapshot().get(0).text.contains("这是原始完整引导"));
+        assertEquals(0,controller.eventList().size());
         assertEquals(1,s.messages.size());assertEquals("这是原始完整引导",s.messages.get(0).content);
         assertEquals(original,new com.google.gson.Gson().toJson(m));
     }

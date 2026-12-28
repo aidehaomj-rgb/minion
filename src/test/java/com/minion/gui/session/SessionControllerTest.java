@@ -169,21 +169,18 @@ public class SessionControllerTest {
         assertEquals("补充内容", evs.get(0).text);
     }
 
-    /** 历史回放：supplement=true 的 USER 消息不再画成引导气泡，只在原位合并一条精简说明，普通用户消息正常显示 */
+    /** 历史回放：supplement=true 的 USER 消息完全不生成回放事件，普通用户消息正常显示 */
     @Test
-    public void replayHistory_userSupplementCollapsedToSummaryAndNormalUserKept() {
+    public void replayHistory_userSupplementOmittedAndNormalUserKept() {
         SessionController c = new SessionController();
         List<Message> msgs = new ArrayList<Message>();
         msgs.add(Message.userSupplement("历史补充"));
         msgs.add(Message.user("普通消息"));
         c.replayHistory(msgs);
         List<Ev> evs = c.eventList().snapshot();
-        assertEquals(2, evs.size());
-        assertEquals(EventList.Kind.SYSTEM, evs.get(0).kind);
-        assertTrue(evs.get(0).text.contains("1 条运行中引导"));
-        assertFalse(evs.get(0).text.contains("历史补充"));
-        assertEquals(EventList.Kind.USER_MESSAGE, evs.get(1).kind);
-        assertEquals("普通消息", evs.get(1).text);
+        assertEquals(1, evs.size());
+        assertEquals(EventList.Kind.USER_MESSAGE, evs.get(0).kind);
+        assertEquals("普通消息", evs.get(0).text);
     }
 
     /** AskUserQuestion 回答显示（设计 2026-08-16）：回答经 USER_SUPPLEMENT 事件入流（【输入】段），

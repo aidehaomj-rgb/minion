@@ -102,15 +102,13 @@ public class FlowChatReplayGuidanceTest {
         c.replayHistory(session.messages, receipts);
 
         List<EventList.Ev> evs = c.eventList().snapshot();
-        assertEquals(8, evs.size());
+        assertEquals(6, evs.size());
         assertEquals(Kind.USER_MESSAGE, evs.get(0).kind);
-        assertEquals(Kind.SYSTEM, evs.get(1).kind);
-        assertEquals(Kind.CONTENT, evs.get(2).kind);
-        assertEquals(Kind.RESPONSE_END, evs.get(3).kind);
-        assertEquals(Kind.USER_MESSAGE, evs.get(4).kind);
-        assertEquals(Kind.SYSTEM, evs.get(5).kind);
-        assertEquals(Kind.CONTENT, evs.get(6).kind);
-        assertEquals(Kind.RESPONSE_END, evs.get(7).kind);
+        assertEquals(Kind.CONTENT, evs.get(1).kind);
+        assertEquals(Kind.RESPONSE_END, evs.get(2).kind);
+        assertEquals(Kind.USER_MESSAGE, evs.get(3).kind);
+        assertEquals(Kind.CONTENT, evs.get(4).kind);
+        assertEquals(Kind.RESPONSE_END, evs.get(5).kind);
 
         SessionHandle handle = new SessionHandle(session.id, "test", session, null, c, "历史", false, null);
         FlowChatView view = new FlowChatView(c.eventList(), handle);
@@ -119,22 +117,20 @@ public class FlowChatReplayGuidanceTest {
         try {
             final List<Node> rendered = new ArrayList<Node>();
             fx(() -> rendered.addAll(blocks(view)));
-            assertEquals("重开后只渲染 2 个正常用户气泡、2 个助手回复卡与 2 条精简说明", 6, rendered.size());
+            assertEquals("重开后只渲染 2 个正常用户气泡和 2 个助手回复卡，没有任何引导行或提示行", 4, rendered.size());
             assertTrue(rendered.get(0) instanceof FlowChatView.UserRow);
-            assertTrue(rendered.get(1) instanceof FlowChatView.SystemRow);
-            assertTrue(rendered.get(2) instanceof ReplyCard);
-            assertTrue(rendered.get(3) instanceof FlowChatView.UserRow);
-            assertTrue(rendered.get(4) instanceof FlowChatView.SystemRow);
-            assertTrue(rendered.get(5) instanceof ReplyCard);
+            assertTrue(rendered.get(1) instanceof ReplyCard);
+            assertTrue(rendered.get(2) instanceof FlowChatView.UserRow);
+            assertTrue(rendered.get(3) instanceof ReplyCard);
 
             FlowChatView.UserRow u1 = (FlowChatView.UserRow) rendered.get(0);
-            FlowChatView.UserRow u2 = (FlowChatView.UserRow) rendered.get(3);
+            FlowChatView.UserRow u2 = (FlowChatView.UserRow) rendered.get(2);
             assertEquals("你", u1.tagLabel().getText());
             assertEquals("任务A", u1.bodyPane().fullText());
             assertEquals("你", u2.tagLabel().getText());
             assertEquals("任务B", u2.bodyPane().fullText());
-            assertEquals("答复A：已完成第一部分。", ((ReplyCard) rendered.get(2)).textPane().fullText());
-            assertEquals("答复B：已完成第二部分。", ((ReplyCard) rendered.get(5)).textPane().fullText());
+            assertEquals("答复A：已完成第一部分。", ((ReplyCard) rendered.get(1)).textPane().fullText());
+            assertEquals("答复B：已完成第二部分。", ((ReplyCard) rendered.get(3)).textPane().fullText());
         } finally {
             fx(() -> view.bind(false));
         }
@@ -192,26 +188,23 @@ public class FlowChatReplayGuidanceTest {
             fx(() -> rendered.addAll(blocks(view)));
             List<String> userTexts = new ArrayList<String>();
             List<String> replyTexts = new ArrayList<String>();
-            int summaryBars = 0;
             for (Node n : rendered) {
-                assertFalse("历史回放不再产生 supplement 引导气泡", n instanceof FlowChatView.UserRow && ((FlowChatView.UserRow) n).isSupplementRow());
+                assertTrue("回放渲染区只允许正常用户气泡、助手回复卡与折叠时间轴，不得有引导气泡或提示条",
+                        n instanceof FlowChatView.UserRow || n instanceof ReplyCard || n instanceof TimelineCard);
                 if (n instanceof FlowChatView.UserRow) {
                     FlowChatView.UserRow u = (FlowChatView.UserRow) n;
+                    assertFalse(u.isSupplementRow());
                     assertEquals("你", u.tagLabel().getText());
                     assertTrue(u.bodyPane().isVisible() && u.bodyPane().isManaged());
                     userTexts.add(u.bodyPane().fullText());
                 } else if (n instanceof ReplyCard) {
                     replyTexts.add(((ReplyCard) n).textPane().fullText());
-                } else if (n instanceof FlowChatView.SystemRow) {
-                    summaryBars++;
                 }
             }
             assertEquals("只有 5 个正常用户任务气泡", 5, userTexts.size());
             for (int i = 0; i < 5; i++) assertEquals("第 " + i + " 个正常任务", userTexts.get(i));
             assertEquals("5 轮最终答复全部在顶层可见（不丢总结）", 5, replyTexts.size());
             for (int i = 0; i < 5; i++) assertTrue(replyTexts.get(i).contains("第 " + i + " 轮最终答复：任务已全部完成。"));
-            // 每轮 2 小串引导之间夹了一个助手工具说明，原位灰字说明最多 10 条，且内容里绝不含引导原文
-            assertTrue("精简说明条数量远小于 40 条引导（实测 " + summaryBars + "）", summaryBars >= 5 && summaryBars <= 10);
             // 严格顺序校验：第 i 个用户气泡之后、第 i+1 个用户气泡之前必须恰好有第 i 轮最终答复卡
             int cursor = 0;
             for (int i = 0; i < 5; i++) {
