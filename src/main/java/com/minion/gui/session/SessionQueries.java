@@ -245,6 +245,8 @@ final class SessionQueries {
         boolean wasUnread = h.completionUnread || h.pauseUnread;
         h.completionUnread = false; // 用户点击查看后清除绿色完成提示；重复激活同样生效
         h.pauseUnread = false;
+        // 2.4.44 M7：用户打开查看该会话后，当前未消费子结果不再重复弹 NeedsYou 待回看提示（不触发任何消费/续接）
+        try { com.minion.gui.ChildResultReviewHints.markViewedFromLoop(h.loop); } catch (Throwable ignored) { }
         if (manager.currentSession == h) {
             if (wasUnread) for (SessionManager.Listener l : manager.listenersForCollaborator()) l.onSessionViewed(h);
             if (forceNotify) manager.notifyActivated(h);

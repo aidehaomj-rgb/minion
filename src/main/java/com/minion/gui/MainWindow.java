@@ -1517,6 +1517,10 @@ public class MainWindow {
             else if (inputView != null) inputView.focusInput();
         } else if (item.kind == NeedsYouModel.Kind.QUESTION) {
             if (inputView != null) inputView.focusInput();
+        } else if (item.kind == NeedsYouModel.Kind.CHILD_RESULT) {
+            // M7：点击待回看项跳到对应会话（上面已切换），把当前已入账未消费的通知记为已看并立即刷新角标；不重放不续接
+            try { ChildResultReviewHints.markViewedFromLoop(target.loop); } catch (Throwable ignored) { }
+            if (inputView != null) inputView.focusInput();
         }
         requestNeedsYouRefresh();
     }

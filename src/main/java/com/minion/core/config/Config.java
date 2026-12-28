@@ -639,6 +639,8 @@ public class Config {
     /** 草稿跨重启落盘（2.4.44 M3）：输入框里没发出去的草稿记在程序目录 .minion/drafts；false 时既不读也不写磁盘，
      *  并删掉这个会话已经落盘的草稿。每次用到时现读 */
     public boolean composerDraftPersistEnabled() { return Boolean.parseBoolean(get("composer.draft.persist.enabled", "true")); }
+    /** 子任务成果待回看提示（2.4.44 M7）：父会话空闲且有未消费子结果时在 NeedsYou 角标提示；默认 true，每次采集现读 */
+    public boolean childResultReviewHintEnabled() { return Boolean.parseBoolean(get("ui.childResultReviewHint.enabled", "true")); }
     /** 工作台主题 id；未知值由 Theme 统一回落深夜黑。 */
     public String uiTheme() { return get("ui.theme", "obsidian"); }
     /** 对话界面：flow=新对话界面（执行时间轴/富文本回复/子Agent矩阵卡）；classic=原控制台式消息区 */

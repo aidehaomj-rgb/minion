@@ -208,6 +208,9 @@ public final class FeatureFlags {
             // ===== 2026-12-28 2.4.44 M3：输入框草稿跨重启落盘（程序目录 .minion/drafts） =====
             // 草稿每次变化、切换会话、退出时都现读配置，所以是「立即」
             {"composer.draft.persist.enabled", "true", "2.4.44-M3", "立即", false},
+            // ===== 2026-12-28 2.4.44 M7：子任务成果待回看提示（复用 NeedsYou 角标，无新按钮） =====
+            // 每秒采集时现读配置，所以是「立即」
+            {"ui.childResultReviewHint.enabled", "true", "2.4.44-M7", "立即", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

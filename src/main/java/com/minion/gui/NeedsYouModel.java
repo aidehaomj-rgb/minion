@@ -31,7 +31,8 @@ public final class NeedsYouModel {
         CONFIRM("等待确认", true),
         QUESTION("等待回答", true),
         BROWSER("浏览器等待处理", false),
-        DESKTOP("桌面等待接管", false);
+        DESKTOP("桌面等待接管", false),
+        CHILD_RESULT("子任务结果待回看", false);
 
         public final String label;
         public final boolean urgent;
@@ -48,12 +49,19 @@ public final class NeedsYouModel {
         public final String sessionTitle;
         public final Kind kind;
         public final int count;
+        /** 可选的短摘要（仅 CHILD_RESULT 填，已清洗截断；其它类型恒为空串） */
+        public final String detail;
 
         public Signal(String sessionId, String sessionTitle, Kind kind, int count) {
+            this(sessionId, sessionTitle, kind, count, "");
+        }
+
+        public Signal(String sessionId, String sessionTitle, Kind kind, int count, String detail) {
             this.sessionId = sessionId;
             this.sessionTitle = sessionTitle;
             this.kind = kind;
             this.count = count;
+            this.detail = detail == null ? "" : detail;
         }
     }
 
@@ -63,19 +71,26 @@ public final class NeedsYouModel {
         public final String title;
         public final Kind kind;
         public final int count;
+        public final String detail;
 
         Item(String sessionId, String title, Kind kind, int count) {
+            this(sessionId, title, kind, count, "");
+        }
+
+        Item(String sessionId, String title, Kind kind, int count, String detail) {
             this.sessionId = sessionId;
             this.title = title;
             this.kind = kind;
             this.count = Math.max(1, Math.min(MAX_SIGNAL_COUNT, count));
+            this.detail = detail == null ? "" : detail;
         }
 
         public String key() { return sessionId + "\u0000" + kind.name(); }
 
         /** 给角标 tooltip / 菜单用的安全摘要：标题 + 类型 + 数量（不含任何确认正文） */
         public String line() {
-            return title + " · " + kind.label + (count > 1 ? " ×" + count : "");
+            String base = title + " · " + kind.label + (count > 1 ? " ×" + count : "");
+            return kind == Kind.CHILD_RESULT && !detail.isEmpty() ? base + "：" + detail : base;
         }
     }
 
@@ -127,12 +142,13 @@ public final class NeedsYouModel {
             String key = sessionId + "\u0000" + signal.kind.name();
             int count = Math.min(MAX_SIGNAL_COUNT, signal.count);
             String title = cleanTitle(signal.sessionTitle);
+            String detail = signal.kind == Kind.CHILD_RESULT ? cleanDetail(signal.detail) : "";
             Item prior = items.get(key);
             if (prior == null) {
                 if (items.size() >= MAX_ITEMS) continue;
-                items.put(key, new Item(sessionId, title, signal.kind, count));
-            } else if (count > prior.count) {
-                items.put(key, new Item(sessionId, prior.title, signal.kind, count));
+                items.put(key, new Item(sessionId, title, signal.kind, count, detail));
+            } else if (count > prior.count || (count == prior.count && detail.length() > prior.detail.length())) {
+                items.put(key, new Item(sessionId, prior.title, signal.kind, count, detail));
             }
         }
     }
@@ -203,6 +219,23 @@ public final class NeedsYouModel {
         if (clean.isEmpty()) return "未命名会话";
         if (clean.length() > MAX_TITLE_CHARS) clean = clean.substring(0, MAX_TITLE_CHARS - 1) + "…";
         return clean;
+    }
+
+    /** 清洗待回看摘要：去控制符/BiDi/零宽、合并空白，最长 60 字 */
+    static String cleanDetail(String raw) {
+        if (raw == null) return "";
+        StringBuilder out = new StringBuilder();
+        boolean space = false;
+        for (int i = 0; i < raw.length() && out.length() < 68; i++) {
+            char c = raw.charAt(i);
+            if (Character.isISOControl(c) || isInvisible(c)) { space = out.length() > 0; continue; }
+            if (Character.isWhitespace(c)) { space = out.length() > 0; continue; }
+            if (space && out.length() > 0) out.append(' ');
+            space = false;
+            out.append(c);
+        }
+        String clean = out.toString().trim();
+        return clean.length() > 60 ? clean.substring(0, 59) + "…" : clean;
     }
 
     private static boolean isInvisible(char c) {

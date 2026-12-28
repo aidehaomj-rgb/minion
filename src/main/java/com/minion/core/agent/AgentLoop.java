@@ -954,6 +954,27 @@ public class AgentLoop {
         return store == null ? 0 : store.pending(session.taskState.id, session.taskState.revision()).size();
     }
 
+    /** 根模型回合是否正在进行（只读，供界面判断「父 Agent 正在跑、即将在检查点消费子结果」） */
+    public boolean isInRootTurn() { return rootTurnActive; }
+
+    /** 一条未排空进父对话的子 Agent 结果通知的只读摘要视图（供界面待回看提示用） */
+    public static final class ChildNoticeView {
+        public final String noticeId, childId, status, text;
+        public ChildNoticeView(String noticeId, String childId, String status, String text) {
+            this.noticeId = noticeId; this.childId = childId; this.status = status; this.text = text;
+        }
+    }
+
+    /** 当前任务/修订下已入账、仍为 admitted（未 promoted 进对话）的通知只读快照；不触发排空或续接 */
+    public List<ChildNoticeView> unreviewedChildNoticeSnapshot() {
+        List<ChildNoticeView> out = new ArrayList<ChildNoticeView>();
+        ParentNotificationStore store = childNotifications;
+        if (store == null || session == null || session.taskState == null) return out;
+        for (ParentNotificationStore.Notice n : store.pending(session.taskState.id, session.taskState.revision()))
+            if (n != null) out.add(new ChildNoticeView(n.id, n.childId, n.status, n.text));
+        return out;
+    }
+
     /** 当前任务还在排队或执行的后台子 Agent 数 */
     public int runningBackgroundChildren() {
         String task = session.taskState.id;
