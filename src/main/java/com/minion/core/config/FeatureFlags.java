@@ -202,6 +202,9 @@ public final class FeatureFlags {
             // 开关每次工具调用、每次 metrics-export 时现读，所以是「立即」；容量在新建会话装配工具时读，所以是「新会话」
             {"diagnostic.ring.enabled", "false", "P2-3", "立即", false},
             {"diagnostic.ring.capacity", "256", "P2-3", "新会话", false},
+            // ===== 2026-12-28 2.4.44 M1：输入框空时上、下键翻已发送的正文（程序目录 .minion/prompt-history.json） =====
+            // 发送时和按键时都现读配置，所以是「立即」
+            {"input.promptHistory.enabled", "true", "2.4.44-M1", "立即", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

@@ -4,6 +4,8 @@ import com.minion.core.config.Config;
 import com.minion.core.llm.ImagePart;
 import com.minion.core.tools.ToolResult;
 import com.minion.core.tools.ViewImageTool;
+import com.minion.core.ui.input.InputNavPolicy;
+import com.minion.core.ui.input.PromptHistoryStore;
 import com.minion.gui.icon.IconFactory;
 import com.minion.gui.session.SessionHandle;
 import com.minion.gui.session.SessionManager;
@@ -20,6 +22,7 @@ import javafx.scene.control.Tooltip;
 import javafx.scene.input.Clipboard;
 import javafx.scene.input.DragEvent;
 import javafx.scene.input.Dragboard;
+import javafx.scene.input.InputMethodEvent;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
 import javafx.scene.input.MouseEvent;
@@ -135,11 +138,26 @@ public class InputView extends VBox {
     private boolean askPending;
     private String askQuestion;
     private String askQuestionId;
+    /** M1 导航策略（方向键首尾、Home/End 走逻辑行、空输入翻历史）：状态只在界面线程读写 */
+    private final InputNavPolicy navPolicy = new InputNavPolicy();
+    /** 放行给原生的普通上、下键：按下时记下键和光标，释放时交给策略看动没动 */
+    private KeyCode navKeyDown;
+    private int navKeyDownCaret;
+    /** 输入法组合中（组合文本非空）：回车一律消费（不发送、不插换行，选字交给输入法），导航策略不介入；失焦清成假 */
+    private boolean composing;
+    private PromptHistoryStore promptHistory;
+    /** 历史浏览中：当前显示的条目下标，以及进入历史前保存的草稿 */
+    private int historyIndex = -1;
+    private String historyDraft = "";
     /** 运行中用户先暂存、尚未点击“立即引导”的内容；不得提前进入模型或聊天事件流。 */
 
-    public InputView(final SessionManager manager, final Config config) {
+    public InputView(final SessionManager manager, final Config config) { this(manager, config, null); }
+
+    /** @param promptHistory 历史输入存储；null = 用到时按配置取程序目录下的默认位置（测试指向临时目录） */
+    InputView(SessionManager manager, Config config, PromptHistoryStore promptHistory) {
         this.manager = manager;
         this.config = config;
+        this.promptHistory = promptHistory;
         getStyleClass().addAll("panel-dark", "workbench-composer");
         setAlignment(Pos.TOP_CENTER);
 
@@ -151,10 +169,14 @@ public class InputView extends VBox {
         input.setFocusTraversable(true);
         input.addEventHandler(MouseEvent.MOUSE_PRESSED, e -> {
             if(!input.isFocused())input.requestFocus();
+            resetNavigation();
         });
         // reconcile 先于补全解析：占位符增删同步粘贴块后再解析，弹层与发送按钮基于最终文本
-        input.textProperty().addListener((obs, ov, nv) -> { if(!restoringComposer){updateButton();reconcilePasteChips();onTextChanged();} });
+        input.textProperty().addListener((obs, ov, nv) -> { if(!restoringComposer){ navPolicy.onTextChanged(nv); updateButton();reconcilePasteChips();onTextChanged(); } });
         input.caretPositionProperty().addListener((obs, ov, nv) -> {if(!restoringComposer)onTextChanged();});
+        // 输入法组合态：组合文本非空即组合中；提交或取消后输入法会再来一个空组合的事件
+        input.addEventHandler(InputMethodEvent.INPUT_METHOD_TEXT_CHANGED,
+                e -> composing = e.getComposed() != null && !e.getComposed().isEmpty());
         // 弹层显示改为输入内容驱动：输入框失焦（点击聊天区/侧栏）时关闭，点击输入框本身不关；
         // 焦点进入时刷新文案——设置窗勾选发送键后点回输入框，提示与 tooltip 立即正确
         // 聚焦边框：聚焦时大框边框 #f48771，失焦还原 #232733（frame 构造晚于本监听注册，判空）
@@ -163,7 +185,7 @@ public class InputView extends VBox {
                 if (nv) frame.getStyleClass().add("input-frame-focused");
                 else frame.getStyleClass().remove("input-frame-focused");
             }
-            if (!nv) { popup.hide(); lastToken = null; }
+            if (!nv) { popup.hide(); lastToken = null; composing = false; }
             else { updateButton(); updatePrompt(); }
         });
 
@@ -208,6 +230,8 @@ public class InputView extends VBox {
         input.addEventFilter(KeyEvent.KEY_PRESSED, e -> {
             boolean ctrl = e.isControlDown(), shift = e.isShiftDown(), alt = e.isAltDown(), meta = e.isMetaDown();
             boolean enterSends = config.enterSends();
+            // M1：按了方向键、Home/End 和修饰键以外的键，上、下键的待机作废（历史浏览不受影响）
+            if (!isNavigationKey(e.getCode()) && !isModifierKey(e.getCode())) navPolicy.onOtherKey();
             // §10.1 Vim 模式（/vim 开关）：NORMAL 下拦截可打印键与方向键走状态机；
             // INSERT 放行原生输入（中文输入法不受干扰）；Esc 回 NORMAL。发送键仍优先。
             if (vimActive()) {
@@ -221,6 +245,8 @@ public class InputView extends VBox {
                     return;
                 }
             }
+            // 输入法组合中：回车一律交给输入法（选字）。消费掉——不发送，也不让原生插进一个换行（2026-12-28 协调方裁决）
+            if (composing && e.getCode() == KeyCode.ENTER) {e.consume();return;}
             // 发送键：默认模式优先于弹层（同现状：弹层开着 Ctrl+Enter 也发送）；
             // Enter 发送模式弹层打开时不发送，Enter/Ctrl+Enter 均走弹层确认
             if (isSendKey(e.getCode(), ctrl, shift, alt, meta, enterSends) && !(enterSends && popup.isShowing())) {
@@ -258,11 +284,47 @@ public class InputView extends VBox {
                 e.consume();
                 return;
             }
+            // M1 导航策略（排在 Vim、发送键、粘贴、弹层之后）：方向键首尾、Home/End 走逻辑行、空输入翻历史
+            if (isNavigationKey(e.getCode())) {
+                InputNavPolicy.Decision nav = navPolicy.decide(navKeyOf(e.getCode()), ctrl, shift, alt, meta,
+                        input.getText(), input.getCaretPosition(), input.getAnchor(), !chips.isEmpty(), popup.isShowing(),
+                        composing, historyCanPrevious(), historyCanNext());
+                switch (nav.action) {
+                    case MOVE_CARET:
+                        e.consume();
+                        if (nav.extendSelection) input.selectRange(nav.anchor, nav.targetCaret);
+                        else input.positionCaret(nav.targetCaret);
+                        return;
+                    case HISTORY_PREVIOUS:
+                        e.consume();
+                        browseHistory(true);
+                        return;
+                    case HISTORY_NEXT:
+                        e.consume();
+                        browseHistory(false);
+                        return;
+                    case CONSUME_NOOP:
+                        e.consume();
+                        return;
+                    default:
+                        // 普通上、下键放行给原生：记下按下时的光标，释放时看动没动
+                        if ((e.getCode() == KeyCode.UP || e.getCode() == KeyCode.DOWN) && !ctrl && !alt && !meta && !composing) {
+                            navKeyDown = e.getCode();
+                            navKeyDownCaret = input.getCaretPosition();
+                        }
+                }
+            }
             // Esc：终止当前运行（提问挂起时亦可终止）
             if (e.getCode() == KeyCode.ESCAPE && current != null && running) {
                 e.consume();
                 manager.stop(current);
             }
+        });
+        // M1 释放观察：放行给原生的普通上、下键，释放时光标和按下时一样 = 已经在视觉边界
+        input.addEventFilter(KeyEvent.KEY_RELEASED, e -> {
+            if (navKeyDown != e.getCode()) return;
+            navKeyDown = null;
+            navPolicy.onRelease(e.getCode() == KeyCode.UP, navKeyDownCaret, input.getCaretPosition());
         });
 
         // 大框：上=块行+输入框，下=底部操作行（上传按钮左 + 弹性空白 + 发送按钮右）
@@ -980,7 +1042,7 @@ public class InputView extends VBox {
                 input.setScrollTop(draft.scrollTop);input.setScrollLeft(draft.scrollLeft);
             }
             refreshChipRow();
-        }finally{restoringComposer=false;}
+        }finally{restoringComposer=false;resetNavigation();}
     }
 
     public void onRunningChanged(SessionHandle h, boolean running) {
@@ -1096,10 +1158,100 @@ public class InputView extends VBox {
         inlineJustInserted = null;
         input.clear();
         updateButton();
+        resetNavigation();
     }
 
     private boolean hasContent() {
         return !chips.isEmpty() || (input.getText() != null && !input.getText().trim().isEmpty());
+    }
+
+    // ==================== M1：方向键首尾、逻辑行 Home/End、空输入翻历史输入 ====================
+
+    private static boolean isNavigationKey(KeyCode code) {
+        return code == KeyCode.UP || code == KeyCode.DOWN || code == KeyCode.HOME || code == KeyCode.END;
+    }
+
+    /** 单按修饰键不算「按了别的键」：先按上再按 Shift 扩选时不至于把待机清掉 */
+    private static boolean isModifierKey(KeyCode code) {
+        return code == KeyCode.SHIFT || code == KeyCode.CONTROL || code == KeyCode.ALT || code == KeyCode.META;
+    }
+
+    private static InputNavPolicy.Key navKeyOf(KeyCode code) {
+        if (code == KeyCode.UP) return InputNavPolicy.Key.UP;
+        if (code == KeyCode.DOWN) return InputNavPolicy.Key.DOWN;
+        if (code == KeyCode.HOME) return InputNavPolicy.Key.HOME;
+        return InputNavPolicy.Key.END;
+    }
+
+    /** 导航状态全部归零：待机、释放观察、历史浏览（切会话、恢复草稿、发送清空、鼠标点击时调用） */
+    private void resetNavigation() {
+        navPolicy.reset();
+        navKeyDown = null;
+        historyIndex = -1;
+        historyDraft = "";
+    }
+
+    /** 历史输入存储：开关关着时为 null（不读不写磁盘、不翻历史），每次用到时现读配置 */
+    private PromptHistoryStore promptHistory() {
+        if (!config.promptHistoryEnabled()) return null;
+        if (promptHistory == null)
+            promptHistory = PromptHistoryStore.open(Config.jarDir().resolve(".minion").resolve("prompt-history.json"));
+        return promptHistory;
+    }
+
+    private boolean historyBrowsing() { return navPolicy.isHistoryBrowsing(); }
+
+    private boolean historyCanPrevious() {
+        List<String> entries = historyEntries();
+        return historyBrowsing() ? historyIndex > 0 && historyIndex < entries.size() : !entries.isEmpty();
+    }
+
+    /** 没在浏览时向下没有更新的历史；浏览中向下总能走一步（越过最新一条就回到草稿） */
+    private boolean historyCanNext() { return historyBrowsing(); }
+
+    private List<String> historyEntries() {
+        PromptHistoryStore store = promptHistory();
+        return store == null ? Collections.<String>emptyList() : store.entries();
+    }
+
+    /** 上、下键翻历史输入：older=true 往前翻；越过最新一条时恢复进入历史前保存的草稿 */
+    private void browseHistory(boolean older) {
+        List<String> entries = historyEntries();
+        if (!historyBrowsing()) {
+            historyIndex = entries.size();
+            historyDraft = input.getText();
+        }
+        historyIndex += older ? -1 : 1;
+        if (historyIndex >= entries.size()) {
+            showHistory(historyDraft);
+            navPolicy.exitHistory();
+            return;
+        }
+        if (historyIndex < 0) return;
+        String entry = entries.get(historyIndex);
+        navPolicy.enterHistory(entry); // 先登记再换文本：这次替换不算手动改动
+        showHistory(entry);
+    }
+
+    private void showHistory(String text) {
+        input.setText(text); // setText 会重置撤销历史：翻出来的条目 Ctrl+Z 不会退回上一条
+        input.positionCaret(text.length());
+    }
+
+    /** 发送成功后记一条历史：只记输入框原文（块不展开）；记不下也不能影响发送 */
+    private void recordPrompt(String raw) {
+        try {
+            if (isControlCommand(raw)) return;
+            PromptHistoryStore store = promptHistory();
+            if (store != null) store.add(raw);
+        } catch (RuntimeException failure) {
+            // 历史输入只是便利功能
+        }
+    }
+
+    /** 以 / 开头的都是斜杠命令（本地执行的控制命令，或展开后才发给模型）：不进历史输入 */
+    static boolean isControlCommand(String text) {
+        return text != null && text.trim().startsWith("/");
     }
 
     private void updatePrompt() {
@@ -1261,7 +1413,7 @@ public class InputView extends VBox {
                 String text = composedText();
                 List<ImagePart> images = composedImages();
                 if ((text == null || text.trim().isEmpty()) && images.isEmpty()) return;
-                if (manager.sendAnswer(current, text, images, askQuestionId)) clearComposer();
+                if (manager.sendAnswer(current, text, images, askQuestionId)) {recordPrompt(input.getText());clearComposer();}
                 else notifyChat("回答未发送：提问已结束、状态已改变或附件无效。文字和附件已保留，请检查后重试。");
                 break;
             }
@@ -1278,6 +1430,7 @@ public class InputView extends VBox {
         String text = composedText();
         List<ImagePart> images = composedImages();
         if ((text == null || text.trim().isEmpty()) && images.isEmpty()) return;
+        String rawInput = input.getText(); // 历史输入记的是输入框原文，要在清空之前取
         clearComposer();
         SessionHandle target = current;
         if (target == null) {
@@ -1292,6 +1445,7 @@ public class InputView extends VBox {
             if (target == null) return;
             manager.activateSession(target);
         }
+        recordPrompt(rawInput);
         // 做到底已是默认行为（普通任务模式 = 原 GOAL），不再有“护航”开关；/plan 武装的模式照常生效
         // 带图消息不走斜杠命令分发（图片无法本地处理，照发普通消息）
         if (images.isEmpty()) {

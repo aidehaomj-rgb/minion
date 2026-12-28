@@ -634,6 +634,8 @@ public class Config {
     public String contextReadMode() { return get("context.readMode", "chunked"); }
     /** 输入框发送键：true=Enter 发送（Ctrl+Enter 换行）；false=Ctrl+Enter 发送（Enter 换行）；无键（空/旧配置）默认 true */
     public boolean enterSends() { return Boolean.parseBoolean(get("input.enterSends", "true")); }
+    /** 历史输入（2.4.44 M1）：输入框为空时上、下键翻已发送的正文；false 时既不读也不写磁盘、也不翻历史。每次用到时现读 */
+    public boolean promptHistoryEnabled() { return Boolean.parseBoolean(get("input.promptHistory.enabled", "true")); }
     /** 工作台主题 id；未知值由 Theme 统一回落深夜黑。 */
     public String uiTheme() { return get("ui.theme", "obsidian"); }
     /** 对话界面：flow=新对话界面（执行时间轴/富文本回复/子Agent矩阵卡）；classic=原控制台式消息区 */
