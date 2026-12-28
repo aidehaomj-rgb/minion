@@ -548,8 +548,8 @@ public class DeepSeekClient implements LlmClient {
             }
         } catch (IOException e) {
             if (watchdogFired[0]) throw new LlmException(LlmException.Type.TIMEOUT,
-                    "请求超时：" + thresholdText() + "内未收到模型输出", true);
-            if (isTimeout(e)) throw new LlmException(LlmException.Type.TIMEOUT, "请求超时: " + e.getMessage(), true);
+                    ModelErrorAdvisor.firstTokenTimeoutMessage(thresholdText()), true);
+            if (isTimeout(e)) throw new LlmException(LlmException.Type.TIMEOUT, ModelErrorAdvisor.timeoutMessage(e.getMessage()), true);
             throw networkFailure(e);
         } finally {
             metric.networkEnd();
@@ -776,12 +776,12 @@ public class DeepSeekClient implements LlmClient {
             // 也分不清是看门狗还是用户中断——故必须最先查 watchdogFired 标志
             if (watchdogFired[0]) {
                 throw new LlmException(LlmException.Type.TIMEOUT,
-                        "请求超时：" + thresholdText() + "内未收到模型输出", true);
+                        ModelErrorAdvisor.firstTokenTimeoutMessage(thresholdText()), true);
             }
             if (call.isCanceled()) throw new LlmRecovery.Failure(LlmRecovery.Category.CANCELLED,
                     LlmException.Type.NETWORK, "请求已取消", false, 0, null);
             if (isTimeout(e)) {
-                throw new LlmException(LlmException.Type.TIMEOUT, "请求超时: " + e.getMessage(), true);
+                throw new LlmException(LlmException.Type.TIMEOUT, ModelErrorAdvisor.timeoutMessage(e.getMessage()), true);
             }
             throw networkFailure(e);
             }
@@ -885,7 +885,7 @@ public class DeepSeekClient implements LlmClient {
             if(source.buffer().size()>STOP_REVIEW_MAX_BODY_BYTES)throw new LlmException(LlmException.Type.OTHER,"结束核验响应过长",false);
             String raw=source.readUtf8();
             metric.networkEnd();
-            if(!response.isSuccessful())throw LlmException.of(response.code(),raw);
+            if(!response.isSuccessful())throw ModelErrorAdvisor.withoutSecret(LlmException.of(response.code(),raw),apiKey);
             JsonObject json=JsonParser.parseString(raw).getAsJsonObject();
             throwIfBusinessError(json,raw);
             JsonObject choice=json.getAsJsonArray("choices").get(0).getAsJsonObject();
@@ -935,7 +935,7 @@ public class DeepSeekClient implements LlmClient {
             BufferedSource source=response.body().source();source.request(STOP_REVIEW_MAX_BODY_BYTES+1);
             if(source.buffer().size()>STOP_REVIEW_MAX_BODY_BYTES)throw new LlmException(LlmException.Type.OTHER,"短问答响应过长",false);
             String raw=source.readUtf8();
-            if(!response.isSuccessful())throw LlmException.of(response.code(),raw);
+            if(!response.isSuccessful())throw ModelErrorAdvisor.withoutSecret(LlmException.of(response.code(),raw),apiKey);
             JsonObject json=JsonParser.parseString(raw).getAsJsonObject();
             throwIfBusinessError(json,raw);
             JsonObject choice=json.getAsJsonArray("choices").get(0).getAsJsonObject();
@@ -988,11 +988,12 @@ public class DeepSeekClient implements LlmClient {
                 ? (firstTokenTimeoutMs / 1000) + " 秒" : firstTokenTimeoutMs + " 毫秒";
     }
 
-    /** 将网络异常映射为统一重试语义；独立方法便于不依赖本机 DNS/代理环境做确定性测试。 */
+    /** 将网络异常映射为统一重试语义；独立方法便于不依赖本机 DNS/代理环境做确定性测试。
+     *  消息末尾带一句排障建议（ModelErrorAdvisor）；retryable 的定法不变。 */
     static LlmException networkFailure(IOException e) {
         if (isDnsFailure(e)) return new LlmException(LlmException.Type.NETWORK,
-                "网络错误: " + e.getMessage() + "（域名无法解析，请检查设置中的 API 地址）", false);
-        return new LlmException(LlmException.Type.NETWORK, "网络错误: " + e.getMessage(), true);
+                "网络错误: " + e.getMessage() + "（域名无法解析，请检查设置中的 API 地址）。" + ModelErrorAdvisor.CHECKLIST, false);
+        return new LlmException(LlmException.Type.NETWORK, ModelErrorAdvisor.networkMessage(String.valueOf(e.getMessage())), true);
     }
 
     /** 域名解析失败（API 地址配错 / 本机断网）：永久性故障，标记 retryable=false 交调用方短路。
@@ -1019,7 +1020,7 @@ public class DeepSeekClient implements LlmClient {
         DiagnosticLog.warn("llm", "HTTP " + response.code() + " "
                 + response.request().url().newBuilder().query(null).build()
                 + " body=" + logBody);
-        return LlmException.of(response.code(), body, retryAfterMs(response));
+        return ModelErrorAdvisor.withoutSecret(LlmException.of(response.code(), body, retryAfterMs(response)), apiKey);
     }
 
     /** Retry-After 头：秒数或 HTTP-date；非法/负值/超过 5 分钟一律忽略（防异常值把重试挂死）。 */
