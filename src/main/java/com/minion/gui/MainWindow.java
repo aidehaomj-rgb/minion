@@ -306,6 +306,9 @@ public class MainWindow {
         setupAutoScroll();
         WheelScrollAccelerator.attach(chatScroll); // 滚轮加速：每格固定像素滚动（替换 JavaFX 8 默认慢速比例滚动）
         inputView = new InputView(manager, MinionApp.config());
+        // 2.4.44 M3：草稿跨重启落盘到程序目录 .minion/drafts（回退开关 composer.draft.persist.enabled 在输入框里每次用到时现读）
+        inputView.setDraftStore(com.minion.core.ui.input.ComposerDraftStore.open(
+                com.minion.core.config.Config.jarDir().resolve(".minion").resolve("drafts")));
         // 运行状态指示器：独占输入框上方的一行，不覆盖流式输出。
         runningIndicator = new RunningIndicator();
         inputView.setStatusNode(runningIndicator);
@@ -721,6 +724,7 @@ public class MainWindow {
                     removeTab(h);
                     openedIds.remove(h);
                     viewCache.remove(h); // 死页签清理（幂等：与 SessionListView.onDeleted 回调共存）
+                    if (inputView != null) inputView.forgetDraft(h); // 2.4.44 M3：会话没了，它落盘的草稿一并删掉
                     if (chatView != null && chatView.handle() == h) clearChatPane();
                 });
             }
@@ -1715,6 +1719,8 @@ public class MainWindow {
     }
 
     private void confirmClose() {
+        // 2.4.44 M3：退出前把还没到点的草稿落盘，再关掉防抖定时器（取消退出的话，定时器下次改动时照常重新计时）
+        if (inputView != null) inputView.closeDrafts();
         if (!manager.hasRunning()) {
             manager.shutdown();
             stage.close();

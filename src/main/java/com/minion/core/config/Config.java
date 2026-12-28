@@ -636,6 +636,9 @@ public class Config {
     public boolean enterSends() { return Boolean.parseBoolean(get("input.enterSends", "true")); }
     /** 历史输入（2.4.44 M1）：输入框为空时上、下键翻已发送的正文；false 时既不读也不写磁盘、也不翻历史。每次用到时现读 */
     public boolean promptHistoryEnabled() { return Boolean.parseBoolean(get("input.promptHistory.enabled", "true")); }
+    /** 草稿跨重启落盘（2.4.44 M3）：输入框里没发出去的草稿记在程序目录 .minion/drafts；false 时既不读也不写磁盘，
+     *  并删掉这个会话已经落盘的草稿。每次用到时现读 */
+    public boolean composerDraftPersistEnabled() { return Boolean.parseBoolean(get("composer.draft.persist.enabled", "true")); }
     /** 工作台主题 id；未知值由 Theme 统一回落深夜黑。 */
     public String uiTheme() { return get("ui.theme", "obsidian"); }
     /** 对话界面：flow=新对话界面（执行时间轴/富文本回复/子Agent矩阵卡）；classic=原控制台式消息区 */

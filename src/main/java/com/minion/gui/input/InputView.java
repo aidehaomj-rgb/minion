@@ -4,11 +4,13 @@ import com.minion.core.config.Config;
 import com.minion.core.llm.ImagePart;
 import com.minion.core.tools.ToolResult;
 import com.minion.core.tools.ViewImageTool;
+import com.minion.core.ui.input.ComposerDraftStore;
 import com.minion.core.ui.input.InputNavPolicy;
 import com.minion.core.ui.input.PromptHistoryStore;
 import com.minion.gui.icon.IconFactory;
 import com.minion.gui.session.SessionHandle;
 import com.minion.gui.session.SessionManager;
+import javafx.animation.PauseTransition;
 import javafx.application.Platform;
 import javafx.geometry.Pos;
 import javafx.scene.Node;
@@ -37,6 +39,7 @@ import javafx.scene.layout.VBox;
 import javafx.scene.shape.SVGPath;
 import javafx.stage.FileChooser;
 import javafx.stage.FileChooser.ExtensionFilter;
+import javafx.util.Duration;
 import javafx.embed.swing.SwingFXUtils;
 import javax.imageio.ImageIO;
 import java.io.ByteArrayOutputStream;
@@ -149,6 +152,12 @@ public class InputView extends VBox {
     /** 输入法组合中（组合文本非空）：回车一律消费（不发送、不插换行，选字交给输入法），导航策略不介入；失焦清成假 */
     private boolean composing;
     private PromptHistoryStore promptHistory;
+    /** 草稿跨重启落盘（2.4.44 M3）：由主窗口接线；没接线时只留内存草稿，不读写 .minion/drafts */
+    private ComposerDraftStore draftStore;
+    /** 草稿变化后的防抖落盘的定时来源（用到时才建，不另起线程） */
+    private DraftDelay draftDelay;
+    /** 草稿变化后隔这么久落盘一次（这期间再变就重新计时，合并成一次写） */
+    static final long COMPOSER_DRAFT_DEBOUNCE_MILLIS = 800;
     /** 历史浏览中：当前显示的条目下标，以及进入历史前保存的草稿 */
     private int historyIndex = -1;
     private String historyDraft = "";
@@ -175,7 +184,7 @@ public class InputView extends VBox {
             resetNavigation();
         });
         // reconcile 先于补全解析：占位符增删同步粘贴块后再解析，弹层与发送按钮基于最终文本
-        input.textProperty().addListener((obs, ov, nv) -> { if(!restoringComposer){ navPolicy.onTextChanged(nv); updateButton();reconcilePasteChips();onTextChanged(); } });
+        input.textProperty().addListener((obs, ov, nv) -> { if(!restoringComposer){ navPolicy.onTextChanged(nv); updateButton();reconcilePasteChips();onTextChanged();draftChanged(); } });
         input.caretPositionProperty().addListener((obs, ov, nv) -> {if(!restoringComposer)onTextChanged();});
         // 输入法组合态：组合文本非空即组合中；提交或取消后输入法会再来一个空组合的事件
         input.addEventHandler(InputMethodEvent.INPUT_METHOD_TEXT_CHANGED,
@@ -554,6 +563,7 @@ public class InputView extends VBox {
         chipRow.getChildren().add(chipView(chip));
         refreshChipRow();
         updateButton();
+        if(!restoringComposer)draftChanged();
     }
 
     /** 删除第 i 个块（越界静默忽略） */
@@ -563,6 +573,7 @@ public class InputView extends VBox {
         chipRow.getChildren().remove(i);
         refreshChipRow();
         updateButton();
+        if(!restoringComposer)draftChanged();
     }
 
     /** 删除最后一个块（Backspace 用）；无块返回 false */
@@ -1034,11 +1045,23 @@ public class InputView extends VBox {
 
     private void saveDraft(SessionHandle owner){
         if(owner==null)return;
-        if(owner.deleted||input.getText().isEmpty()&&chips.isEmpty()){drafts.remove(owner);return;}
-        drafts.put(owner,snapshot());
+        if(owner.deleted||input.getText().isEmpty()&&chips.isEmpty()){drafts.remove(owner);forgetDiskDraft(owner);return;}
+        ComposerDraft draft=snapshot();
+        drafts.put(owner,draft);
+        ComposerDraftStore store=draftStore();
+        if(store!=null){cancelDraftDelay();store.save(owner.id,toSaved(draft));}   // 切会话：上一个会话的草稿立刻落盘
     }
     private void restoreDraft(SessionHandle owner){
-        applyDraft(owner==null||owner.deleted?null:drafts.remove(owner));
+        ComposerDraft draft=null;
+        if(owner!=null&&!owner.deleted){
+            draft=drafts.remove(owner);                                      // 内存里的热缓存优先
+            ComposerDraftStore store=draftStore();
+            if(draft==null&&store!=null){
+                ComposerDraftStore.Saved saved=store.load(owner.id);         // 上次运行留下的草稿
+                if(saved!=null)draft=fromSaved(saved);
+            }
+        }
+        applyDraft(draft);
     }
 
     /** 把一份草稿（null = 空输入框）整个换进输入区：块、占位符计数、正文、选区和滚动位置一起换。
@@ -1076,6 +1099,7 @@ public class InputView extends VBox {
             drafts.remove(owner);
             applyDraft(null);
             updateButton();
+            forgetDiskDraft(owner);
             owner.controller.onSystem("已暂存草稿（Ctrl+S 恢复）");
             return true;
         }
@@ -1083,6 +1107,7 @@ public class InputView extends VBox {
         if(held==null)return false;
         applyDraft(held);
         updateButton();
+        draftChanged();
         owner.controller.onSystem("已恢复暂存草稿");
         if(!ownsFocus())focusInput();
         return true;
@@ -1102,6 +1127,123 @@ public class InputView extends VBox {
     }
 
     static boolean focusWithin(Node focusOwner,Node input){return focusOwner!=null&&containsNode(input,focusOwner);}
+
+    // ==================== M3：草稿跨重启落盘 ====================
+
+    /** 草稿防抖落盘的延时来源。生产实现是 FX 的 PauseTransition（跟着界面线程，不另起线程，关掉即停，不阻塞退出）；
+     *  测试换成可手动触发的替身，不靠计时 */
+    interface DraftDelay {
+        /** 重新计时：上一次还没到点的作废 */
+        void schedule(long delayMillis,Runnable fire);
+        /** 作废还没到点的那一次 */
+        void cancel();
+        /** 关掉定时器 */
+        void close();
+    }
+
+    private static final class FxDraftDelay implements DraftDelay {
+        private final PauseTransition timer=new PauseTransition(Duration.millis(COMPOSER_DRAFT_DEBOUNCE_MILLIS));
+        private Runnable pending;
+        FxDraftDelay(){timer.setOnFinished(e->{Runnable fire=pending;pending=null;if(fire!=null)fire.run();});}
+        @Override public void schedule(long delayMillis,Runnable fire){pending=fire;timer.setDuration(Duration.millis(delayMillis));timer.playFromStart();}
+        @Override public void cancel(){pending=null;timer.stop();}
+        @Override public void close(){cancel();}
+    }
+
+    private DraftDelay draftDelay(){if(draftDelay==null)draftDelay=new FxDraftDelay();return draftDelay;}
+    private void cancelDraftDelay(){if(draftDelay!=null)draftDelay.cancel();}
+
+    /** 接上草稿存储（主窗口：程序目录 .minion/drafts）。不接就只留内存草稿 */
+    public void setDraftStore(ComposerDraftStore store){this.draftStore=store;}
+
+    /** 测试用：换掉防抖的定时来源 */
+    void setDraftDelay(DraftDelay delay){this.draftDelay=delay;}
+
+    /** 草稿存储：宿主没接线 → null（只留内存草稿）；接了线每次用到时现读配置。
+     *  开关（composer.draft.persist.enabled）关着时存储自己不读不写，只把这个会话已经落盘的删掉 */
+    private ComposerDraftStore draftStore(){
+        if(draftStore==null)return null;
+        draftStore.enabled(config.composerDraftPersistEnabled());
+        return draftStore;
+    }
+
+    /** 草稿变了（正文或块）：输入框空了就删掉落盘的那份，否则防抖落盘 */
+    private void draftChanged(){
+        SessionHandle owner=current;
+        if(owner==null||owner.deleted)return;
+        ComposerDraftStore store=draftStore();
+        if(store==null)return;
+        if(composerEmpty()){forgetDiskDraft(owner);return;}
+        draftDelay().schedule(COMPOSER_DRAFT_DEBOUNCE_MILLIS,this::flushDrafts);
+    }
+
+    /** 删掉这个会话落盘的草稿，并作废还没到点的那次写入 */
+    private void forgetDiskDraft(SessionHandle owner){
+        cancelDraftDelay();
+        ComposerDraftStore store=draftStore();
+        if(owner!=null&&store!=null)store.delete(owner.id);
+    }
+
+    /** 把当前会话的草稿立刻落盘（到点、退出时调用）：作废防抖；输入框空了就删掉落盘的那份 */
+    public void flushDrafts(){
+        if(!Platform.isFxApplicationThread()){Platform.runLater(this::flushDrafts);return;}
+        SessionHandle owner=current;
+        ComposerDraftStore store=draftStore();
+        if(owner==null||store==null)return;
+        cancelDraftDelay();
+        if(owner.deleted||composerEmpty())store.delete(owner.id);
+        else store.save(owner.id,toSaved(snapshot()));
+    }
+
+    /** 窗口关闭：先把还没到点的草稿落盘，再关掉防抖定时器 */
+    public void closeDrafts(){
+        if(!Platform.isFxApplicationThread()){Platform.runLater(this::closeDrafts);return;}
+        flushDrafts();
+        if(draftDelay!=null)draftDelay.close();
+    }
+
+    /** 会话被删除：它的内存草稿、暂存槽和落盘的那份一并清掉 */
+    public void forgetDraft(SessionHandle h){
+        if(h==null)return;
+        if(!Platform.isFxApplicationThread()){Platform.runLater(()->forgetDraft(h));return;}
+        drafts.remove(h);
+        stashes.remove(h);
+        if(h==current)cancelDraftDelay();
+        ComposerDraftStore store=draftStore();
+        if(store!=null)store.delete(h.id);
+    }
+
+    /** 草稿 → 可落盘的纯数据。文本型的块（命令、技能、粘贴）连内容一起落盘；
+     *  图片、上传文档、IDE 选区是外部内容的副本，不写内容，只留显示文案里的名字 */
+    private static ComposerDraftStore.Saved toSaved(ComposerDraft d){
+        List<ComposerDraftStore.Chip> kept=new ArrayList<ComposerDraftStore.Chip>();
+        List<String> missing=new ArrayList<String>();
+        for(InputChip c:d.chips){
+            if(c==null)continue;
+            if(ComposerDraftStore.persistable(c.type.name()))kept.add(new ComposerDraftStore.Chip(c.type.name(),c.content,c.placeholder));
+            else missing.add(attachmentName(c.display));
+        }
+        return new ComposerDraftStore.Saved(d.text,d.anchor,d.caret,d.pasteSeq,kept,missing);
+    }
+
+    /** 落盘的纯数据 → 草稿：恢复不出来的附件在正文末尾留占位说明，不恢复成指向空路径的块 */
+    private static ComposerDraft fromSaved(ComposerDraftStore.Saved saved){
+        List<InputChip> restored=new ArrayList<InputChip>();
+        for(ComposerDraftStore.Chip c:saved.chips){
+            if("PASTE".equals(c.type))restored.add(c.placeholder==null?InputChip.pasteChip(c.content):InputChip.pasteChip(c.content,c.placeholder));
+            else restored.add(InputChip.textChip(InputChip.Type.valueOf(c.type),c.content));
+        }
+        return new ComposerDraft(ComposerDraftStore.restoredText(saved),ComposerDraftStore.clampPosition(saved,saved.anchor),
+                ComposerDraftStore.clampPosition(saved,saved.caret),0,0,saved.pasteSeq,null,restored,
+                Collections.<String,InputChip>emptyMap());
+    }
+
+    /** 附件块显示文案里的名字：「图片：a.png」「文件：a.pdf」→ 全角冒号之后；没有冒号就原样 */
+    static String attachmentName(String display){
+        if(display==null)return "";
+        int at=display.indexOf('：');
+        return at<0||at==display.length()-1?display:display.substring(at+1);
+    }
 
     public void onRunningChanged(SessionHandle h, boolean running) {
         final long binding=bindingGeneration.get();
@@ -1206,6 +1348,7 @@ public class InputView extends VBox {
     /** 发送后清空：块 + 文本区 + 弹层（块行 unmanaged 自动归位）；占位符状态一并重置 */
     private void clearComposer() {
         drafts.remove(current);
+        forgetDiskDraft(current);   // 发出去的不再是草稿：落盘的那份一并删掉
         chips.clear();
         chipRow.getChildren().clear();
         droppedPastes.clear();

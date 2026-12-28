@@ -205,6 +205,9 @@ public final class FeatureFlags {
             // ===== 2026-12-28 2.4.44 M1：输入框空时上、下键翻已发送的正文（程序目录 .minion/prompt-history.json） =====
             // 发送时和按键时都现读配置，所以是「立即」
             {"input.promptHistory.enabled", "true", "2.4.44-M1", "立即", false},
+            // ===== 2026-12-28 2.4.44 M3：输入框草稿跨重启落盘（程序目录 .minion/drafts） =====
+            // 草稿每次变化、切换会话、退出时都现读配置，所以是「立即」
+            {"composer.draft.persist.enabled", "true", "2.4.44-M3", "立即", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));
