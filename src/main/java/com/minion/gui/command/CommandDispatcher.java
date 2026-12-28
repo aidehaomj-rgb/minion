@@ -98,6 +98,14 @@ public class CommandDispatcher {
         return this;
     }
 
+    /** /sites 健康摘要读取的浏览器开关实时配置（tools.json browser 段；null = 按 BrowserConfig 默认值显示） */
+    private volatile java.util.function.Supplier<com.minion.core.tools.plugin.BrowserConfig> browserConfig = () -> null;
+
+    public CommandDispatcher browserConfig(java.util.function.Supplier<com.minion.core.tools.plugin.BrowserConfig> supplier) {
+        this.browserConfig = supplier == null ? () -> null : supplier;
+        return this;
+    }
+
     /** /flow：可复用流程目录（内网浏览器方案 BR16；装配方接上浏览器插件那一份）。null = 这个界面没有挂流程目录 */
     private volatile java.util.function.Supplier<com.minion.core.tools.browser.BrowserFlowStore> flowStore = () -> null;
 
@@ -843,7 +851,10 @@ public class CommandDispatcher {
             sb.append("\n读不出来的档案（已跳过）:");
             for (String problem : problems) sb.append("\n  ").append(problem);
         }
-        return sb.toString();
+        // 2.4.44 M8：只在原列表后追加只读健康摘要段，不改原行；开关取浏览器插件实时 BrowserConfig
+        com.minion.core.tools.plugin.BrowserConfig cfg = null;
+        try { cfg = browserConfig.get(); } catch (Throwable ignored) { }
+        return sb.toString() + "\n" + SitesHealthSummary.render(sites, cfg, store);
     }
 
     private static final String FLOW_NOT_WIRED = "流程没有接线：这个界面没有挂上流程目录（浏览器插件未装配时会出现）";

@@ -178,7 +178,10 @@ public class BrowserSiteCommandTest {
     @Test public void manySitesStayOnOneLineEach() throws Exception {
         for (int i = 0; i < 12; i++) store.save(site("s" + String.format("%02d", i), "站点" + i));
         String[] lines = dispatcher.dispatch(h, "/sites").split("\n");
-        assertEquals("一行标题 + 一行一个站点", 13, lines.length);
+        // 2.4.44 M8：原 13 行清单不变，末尾追加「1 行摘要头 + 每站一行简况」共 13 行
+        assertEquals("原一行标题 + 一行一个站点（前 13 行不变），其后为 M8 健康摘要 13 行", 26, lines.length);
         for (int i = 0; i < 12; i++) assertTrue(lines[i + 1], lines[i + 1].startsWith("  s" + String.format("%02d", i) + "  站点" + i + "  http://s"));
+        assertTrue(lines[13], lines[13].startsWith("站点健康摘要："));
+        for (int i = 0; i < 12; i++) assertTrue(lines[14 + i], lines[14 + i].startsWith("  - id=s" + String.format("%02d", i) + " "));
     }
 }
