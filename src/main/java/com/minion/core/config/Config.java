@@ -644,6 +644,7 @@ public class Config {
     /** 子任务结构化成果清单（2.4.45 B1）：子任务返回的 *.manifest.json 经核对后记入协调记录/通知台账；默认 true，false 恢复纯摘要 */
     public boolean structuredArtifactsEnabled() { return Boolean.parseBoolean(get("agent.structuredArtifacts.enabled", "true")); }
     public boolean partialResultsEnabled() { return Boolean.parseBoolean(get("agent.partialResults.enabled", "true")); }
+    public boolean procedureRecallEnabled() { return Boolean.parseBoolean(get("memory.procedureRecall.enabled", "true")); }
     /** 工作台主题 id；未知值由 Theme 统一回落深夜黑。 */
     public String uiTheme() { return get("ui.theme", "obsidian"); }
     /** 对话界面：flow=新对话界面（执行时间轴/富文本回复/子Agent矩阵卡）；classic=原控制台式消息区 */

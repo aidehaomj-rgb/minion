@@ -47,6 +47,10 @@ final class PromptAssembler {
     private final AgentLoop agentLoop;
 
     PromptAssembler(AgentLoop agentLoop) { this.agentLoop = agentLoop; }
+    /** 流程召回读取的流程目录（只读）；null = 整个 minion 共用的那一份 */
+    com.minion.core.tools.browser.BrowserFlowStore flowStore;
+    /** 开关 memory.procedureRecall.enabled（默认开）：每次召回现读 */
+    private boolean procedureRecallEnabled(){return agentLoop.confirmGate==null||agentLoop.confirmGate.config()==null||agentLoop.confirmGate.config().procedureRecallEnabled();}
 
     public void setInstructionLoader(com.minion.core.context.InstructionLoader loader) {
         agentLoop.instructionLoader = loader;
@@ -132,6 +136,13 @@ final class PromptAssembler {
                         .append(" / 来源: ").append(clipMemorySource(entry.source)).append("] ")
                         .append(entry.text, 0, Math.min(500, entry.text.length()));
             }
+            // 第三种召回来源：已有的浏览器流程。只给流程 id、名称、站点和更新时间，让主 Agent 自己去 flow_get 核对；这里不执行任何流程
+            if(procedureRecallEnabled())try{
+                com.minion.core.context.ProcedureRecallAdapter procedures=flowStore!=null?new com.minion.core.context.ProcedureRecallAdapter(flowStore)
+                        :new com.minion.core.context.ProcedureRecallAdapter(com.minion.core.tools.browser.BrowserFlowStore.shared(),com.minion.core.tools.browser.BrowserSiteStore.shared());
+                for(com.minion.core.context.ProcedureRecallAdapter.ProcedureHint hint:procedures.recall(recallQueries,com.minion.core.context.ProcedureRecallAdapter.MAX_HINTS))
+                    memoryRecalled.append("\n").append(com.minion.core.context.ProcedureRecallAdapter.promptLine(hint));
+            }catch(RuntimeException ignored){/* 流程目录读不了不影响其它召回 */}
             if (agentLoop.globalMemoryRoot != null && ProjectMemoryStore.global(agentLoop.globalMemoryRoot).globalUseEnabled()) {
                 ProjectMemoryStore global = ProjectMemoryStore.global(agentLoop.globalMemoryRoot).viewing(java.nio.file.Paths.get(agentLoop.workspace.workDir()));
                 java.util.Set<String> shownGlobal = new java.util.HashSet<String>();
