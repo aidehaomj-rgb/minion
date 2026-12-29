@@ -214,23 +214,50 @@ public class BrowserSteerAbortTest {
 
     private static ToolResult slowToolExecute(BrowserTool tool) { return tool.execute(new JsonObject()); }
 
-    /** P1-2：同一共享页签上 A、B 两个句柄的活跃 CallScope，按句柄 A 请求中止绝不把同页 B 的 scope 标中止 */
-    @Test public void handleAbortDoesNotMarkAnotherSessionsScopeOnTheSameSharedTabAborted() throws Exception {
-        BrowserTabHandle ha = new BrowserTabHandle(); ha.own("sess-A"); ha.bind("P1");
-        BrowserTabHandle hb = new BrowserTabHandle(); hb.own("sess-B"); hb.bind("P1");
-        session.withHandle(ha, () -> {
-            session.withHandle(hb, () -> {
-                session.requestAbortForHandle(ha, "只中止句柄 A");
-                try { session.checkWait(false); }
-                catch (java.io.IOException wrong) { throw new IllegalStateException("共享同一页的 B 会话被误伤中止", wrong); }
+    /**
+     * P1-2：按句柄 A 请求中止，绝不把别的句柄的活跃 CallScope 标中止。
+     * 严格隔离下两个对话各有各的专属页签（不会再落到同一张共用页签上），所以分两段验：
+     * 另一个对话的调用在飞时只中止 A；同一张专属页签上同一对话的两个句柄，按 A 请求中止不误伤同页的另一个句柄。
+     */
+    @Test public void handleAbortDoesNotMarkAnotherHandlesScopeAborted() throws Exception {
+        BrowserTabHandle a = conversation("sess-A"), b = conversation("sess-B");
+        assertTrue(open(a, "http://oa.corp/a").ok);
+        assertTrue(open(b, "http://oa.corp/b").ok);
+        String tabA = a.targetId(), tabB = b.targetId();
+        assertNotEquals("严格隔离：两个对话各用各的专属页签", tabA, tabB);
+        assertEquals("sess-A", session.leases().ownerOf(tabA));
+        assertEquals("sess-B", session.leases().ownerOf(tabB));
+        // 另一个对话 B 的调用在飞（外层），A 的调用进来了（内层）：按句柄 A 请求中止，只中止 A
+        session.withHandle(b, () -> {
+            session.withHandle(a, () -> {
+                BrowserSession.AbortTicket ticket = session.requestAbortForHandle(a, "只中止句柄 A");
+                assertEquals("只看着 A 的那一次调用", 1, ticket.count());
+                try { session.checkWait(false); fail("句柄 A 自己的 scope 应该已被标记中止"); }
+                catch (BrowserSession.BrowserActionAborted expected) { /* A 自己被中止 */ }
                 return null;
             });
-            try {
-                session.checkWait(false);
-                fail("外层句柄 A 自己的 scope 应该已被标记中止");
-            } catch (BrowserSession.BrowserActionAborted expected) { /* A 自己被中止 */ }
+            try { session.checkWait(false); }
+            catch (java.io.IOException wrong) { throw new IllegalStateException("另一个对话的 scope 被误伤中止", wrong); }
             return null;
         });
+        // 同一张专属页签上、同一对话的两个句柄：按句柄 A 请求中止，同页的另一个句柄的 scope 不被误伤
+        BrowserTabHandle a2 = new BrowserTabHandle();
+        manager.bindTabHandle("sess-A", a2);
+        session.bindHandleAndLease(a2, tabA);
+        session.withHandle(a, () -> {
+            session.withHandle(a2, () -> {
+                BrowserSession.AbortTicket ticket = session.requestAbortForHandle(a, "只中止句柄 A");
+                assertEquals("只看着句柄 A 的那一次调用（同一个对话的另一个句柄不算）", 1, ticket.count());
+                try { session.checkWait(false); }
+                catch (java.io.IOException wrong) { throw new IllegalStateException("同一页上另一个句柄的 scope 被误伤中止", wrong); }
+                return null;
+            });
+            try { session.checkWait(false); fail("外层句柄 A 自己的 scope 应该已被标记中止"); }
+            catch (BrowserSession.BrowserActionAborted expected) { /* A 自己被中止 */ }
+            return null;
+        });
+        assertEquals("中止没有动任何租约", "sess-A", session.leases().ownerOf(tabA));
+        assertEquals("中止没有动任何租约", "sess-B", session.leases().ownerOf(tabB));
     }
 
     @Test public void whenTheBrowserCannotStopLoadingTheAbortStillEndsTheWait() throws Exception {

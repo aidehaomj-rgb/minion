@@ -122,8 +122,9 @@ public class BrowserSessionNarrowingTest {
         bothConversationsOpened(a, b);
         final FakeBrowserCdp.Page slow = fake.pages.get(a.targetId());
         slow.evaluateDelayMs = 600;
+        int navigated = fake.commandsOn("S-" + a.targetId(), "Page.navigate");   // 前面两次 open 已经各发过一次：要从这以后才算「这一次调用进来了」
         Future<ToolResult> slowCall = pool.submit(() -> open(a, "http://oa.corp/a2"));
-        until(() -> slow.evaluates.get() >= 1, "A 的调用已经进到它的慢页面里");
+        until(() -> fake.commandsOn("S-" + a.targetId(), "Page.navigate") > navigated, "A 的调用已经把导航发到它的慢页面上（这一次调用真的进来了）");
         Future<ToolResult> queued = pool.submit(() -> new BrowserTool(manager, b).execute(json("action", "status")));
         Thread.sleep(350);
         assertFalse("关着收窄：还是整段串行，B 的调用排在 A 后面", queued.isDone());
