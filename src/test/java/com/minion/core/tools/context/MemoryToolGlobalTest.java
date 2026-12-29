@@ -74,11 +74,11 @@ public class MemoryToolGlobalTest {
         Session user=Session.create(one.toString(),"fake");user.taskState.begin("请开启自动记忆提取",false);
         Message instruction=Message.user("请开启自动记忆提取");instruction.userAuthored=true;user.messages.add(instruction);
         MemoryTool a=new MemoryTool(new Workspace(one.toString()),null,null,null,user,app);
-        assertFalse(new ProjectMemoryStore(one).autoExtractEnabled());
+        assertTrue("没有开关文件的项目默认开启",new ProjectMemoryStore(one).autoExtractEnabled());
         JsonObject on=action("auto_extract",null);on.addProperty("mode","on");
         assertTrue(a.isHighRisk(on));assertTrue(a.execute(on).ok);
         assertTrue(new ProjectMemoryStore(one).autoExtractEnabled());
-        assertFalse(new ProjectMemoryStore(two).autoExtractEnabled());
+        assertTrue("开关只作用于当前项目，别的项目仍是默认开启",new ProjectMemoryStore(two).autoExtractEnabled());
         JsonObject off=action("auto_extract",null);off.addProperty("mode","off");
         assertTrue(a.execute(off).ok);
         assertFalse(new ProjectMemoryStore(one).autoExtractEnabled());

@@ -34,6 +34,9 @@ public final class MemoryTool implements Tool {
     private final String sessionId;
     private final com.minion.core.agent.Session session;
     private final Path globalRoot;
+    private com.minion.core.config.Config config;
+    /** 让 status 能说明哪些召回来源被配置关掉了；不绑定则只按记忆文件本身汇报 */
+    public void setConfig(com.minion.core.config.Config config){this.config=config;}
     /** 外置工具结果的读回来源：宿主装配后绑定（只认当前会话作用域内的句柄）；没绑定就一律读不到。 */
     private volatile ExternalResultReader externalResults;
     public interface ExternalResultReader {
@@ -52,6 +55,19 @@ public final class MemoryTool implements Tool {
                       com.minion.core.agent.Session session,Path globalRoot){
         this.workspace=workspace;this.checkpoints=checkpoints;this.sessions=sessions;this.sessionId=sessionId;this.session=session;
         this.globalRoot=globalRoot;
+    }
+    private static int pendingCandidates(ProjectMemoryStore store) throws java.io.IOException {
+        int count=0;for(ProjectMemoryStore.Entry entry:store.list())if(!entry.verified&&!entry.disabled)count++;return count;
+    }
+    private static int verifiedEntries(ProjectMemoryStore store) throws java.io.IOException {
+        int count=0;for(ProjectMemoryStore.Entry entry:store.list())if(entry.verified&&!entry.disabled)count++;return count;
+    }
+    private List<String> recallDisabledReasons() throws java.io.IOException {
+        List<String> reasons=new ArrayList<String>();
+        if(config!=null&&!config.procedureRecallEnabled())reasons.add("流程召回已关闭（memory.procedureRecall.enabled=false）");
+        if(config!=null&&!config.episodeMemoryEnabled())reasons.add("历史任务摘要召回已关闭（memory.episodes.enabled=false）");
+        if(globalRoot!=null&&!ProjectMemoryStore.global(globalRoot).globalUseEnabled())reasons.add("跨项目个人记忆未注入（全局记忆注入关闭）");
+        return reasons;
     }
     @Override public String name(){return "Memory";}
     @Override public String description(){return "长期记忆：remember/global_remember 保存（mode=rule 登记带来源规则），用户明确要求记住时直录，否则待核验；list/search/read 查询，verify/forget/edit 管理；read_tool_result 读回外置结果。拒绝凭据与注入文本。";}
@@ -133,7 +149,7 @@ public final class MemoryTool implements Tool {
             if("on".equals(mode) && !explicitUserRequest("auto"))
                 return ToolResult.error("开启自动记忆提取须由当前用户明确提出；模型不能自行开启");
             if("on".equals(mode)||"off".equals(mode)) typed.setAutoExtractEnabled("on".equals(mode));
-            else if(!"status".equals(mode))return ToolResult.error("mode 需为 on/off/status；默认关闭");
+            else if(!"status".equals(mode))return ToolResult.error("mode 需为 on/off/status；默认开启");
             return ToolResult.success("本项目自动候选提取: "+(typed.autoExtractEnabled()?"开启":"关闭")
                     +"；仅保存待核验候选，不自动写入跨项目记忆");
         }
@@ -369,7 +385,9 @@ public final class MemoryTool implements Tool {
                     +start+"-"+end+"/"+original.length()+"；继续读取请设置 offset="+end+"\n"
                     +original.substring(start,end));
         }
-        if("status".equals(a))return ToolResult.success("记忆目录: "+root()+"\n项目自动候选提取: "+(typed.autoExtractEnabled()?"开启（仅待核验）":"关闭")+"\n全局个人记忆: "+(globalRoot==null?"未配置":globalRoot.resolve(".minion/memory/global-entries"))+"\n全局候选提取: "+(globalRoot==null?"未配置":ProjectMemoryStore.global(globalRoot).globalGenerateEnabled()?"开启":"关闭")+"\n全局记忆注入: "+(globalRoot==null?"未配置":ProjectMemoryStore.global(globalRoot).globalUseEnabled()?"开启":"关闭")+"\n项目记忆: "+describe(root().resolve("project.md"))+"\n交接记录: "+describe(root().resolve("handoff.md")));
+        if("status".equals(a))return ToolResult.success("记忆目录: "+root()+"\n项目自动候选提取: "+(typed.autoExtractEnabled()?"开启（仅待核验）":"关闭")+"\n全局个人记忆: "+(globalRoot==null?"未配置":globalRoot.resolve(".minion/memory/global-entries"))+"\n全局候选提取: "+(globalRoot==null?"未配置":ProjectMemoryStore.global(globalRoot).globalGenerateEnabled()?"开启":"关闭")+"\n全局记忆注入: "+(globalRoot==null?"未配置":ProjectMemoryStore.global(globalRoot).globalUseEnabled()?"开启":"关闭")+"\n项目记忆: "+describe(root().resolve("project.md"))+"\n交接记录: "+describe(root().resolve("handoff.md"))
+                +"\n待核验候选: "+pendingCandidates(typed)+" 条\n已核验: "+verifiedEntries(typed)+" 条"
+                +"\n召回禁用原因: "+(recallDisabledReasons().isEmpty()?"无":String.join("；",recallDisabledReasons())));
         if("read".equals(a)&&!text(args,"id").isEmpty()){
             ProjectMemoryStore.Entry entry=typed.read(memoryId(args,typed));
             return ToolResult.success(entry.id+" ["+state(entry)+"] "+entry.text+"\n来源: "+entry.source+"\n原文: "+entry.location+":"+entry.line);

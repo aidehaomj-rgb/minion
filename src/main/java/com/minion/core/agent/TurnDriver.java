@@ -251,7 +251,7 @@ final class TurnDriver {
     }
 
     /**
-     * Turn-end memory extraction is deterministic and opt-in. It never consumes a model call and
+     * Turn-end memory extraction is deterministic and on unless the project turned it off. It never consumes a model call and
      * never verifies a candidate; the memory pane remains the only approval surface.
      */
     void extractTurnMemoryCandidates(boolean taskCompleted, int rounds, boolean automatic,

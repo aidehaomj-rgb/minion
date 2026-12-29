@@ -108,11 +108,13 @@ public final class ProjectMemoryStore {
         return MemorySafetyGuard.unsafeGlobalText(text);
     }
 
-    /** Extraction is opt-in per project and produces only unverified candidates. */
+    /** Extraction is on for a project until it is explicitly turned off, and produces only unverified candidates. */
     public boolean autoExtractEnabled() throws IOException {
+        if (global) return false;
         Path flag = entries.getParent().resolve("auto-extract.enabled");
-        return !global && Files.isRegularFile(flag)
-                && "on".equals(new String(Files.readAllBytes(flag), StandardCharsets.UTF_8).trim());
+        // 项目里没有开关文件时默认开启；文件里写了什么就以文件为准
+        return !Files.isRegularFile(flag)
+                || "on".equals(new String(Files.readAllBytes(flag), StandardCharsets.UTF_8).trim());
     }
 
     public void setAutoExtractEnabled(boolean enabled) throws IOException {

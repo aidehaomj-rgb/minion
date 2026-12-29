@@ -23,7 +23,10 @@ public class AutoMemoryExtractorTest {
         assertEquals("user_correction", candidates.get(0).trigger);
 
         ProjectMemoryStore store = new ProjectMemoryStore(tmp.getRoot().toPath());
-        assertNull("自动提炼默认关闭", store.proposeCandidate(candidates.get(0), "s1"));
+        ProjectMemoryStore.Entry byDefault=store.proposeCandidate(candidates.get(0), "s1");
+        assertNotNull("项目里没有开关文件时默认开启", byDefault);
+        assertTrue(byDefault.candidate);assertFalse(byDefault.verified);
+        assertTrue(store.search("先写结论",5).isEmpty());
         store.setAutoExtractEnabled(true);
         ProjectMemoryStore.Entry entry = store.proposeCandidate(candidates.get(0), "s1");
         assertNotNull(entry);

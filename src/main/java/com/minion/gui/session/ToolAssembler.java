@@ -246,7 +246,9 @@ final class ToolAssembler {
         if (manager.config.knowledgeSiteEnabled())
             registry.register(new com.minion.core.tools.knowledge.SiteSearchTool(workspace, manager.config,
                     new com.minion.core.tools.IntranetWebFetchPolicy(manager.config.toolsWebfetchIntranetAllowlist())));
-        registry.register(new MemoryTool(workspace, checkpoints, ctx.store, session.id, session, manager.jarDir));
+        MemoryTool memoryTool=new MemoryTool(workspace, checkpoints, ctx.store, session.id, session, manager.jarDir);
+        memoryTool.setConfig(manager.config);
+        registry.register(memoryTool);
         // 三批 B3：会话历史主动召回（只读，session.recall.enabled 默认 true，仅当前项目）
         if (manager.config.sessionRecallEnabled())
             registry.register(new com.minion.core.tools.context.SessionRecallTool(ctx.store, workspace.workDir()));

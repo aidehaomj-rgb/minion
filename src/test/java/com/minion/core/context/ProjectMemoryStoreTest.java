@@ -95,7 +95,10 @@ public class ProjectMemoryStoreTest {
     }
     @Test public void optInExtractionOnlyProposesDurableUserPreferenceAndNeedsReview() throws Exception {
         ProjectMemoryStore first = new ProjectMemoryStore(temp.getRoot().toPath());
-        assertNull(first.proposeFromUser("以后都先核对文件再修改", "session-a"));
+        // 项目里没有开关文件时默认开启：只产生待核验候选，不进入检索
+        ProjectMemoryStore.Entry byDefault=first.proposeFromUser("以后都先核对文件再修改", "session-a");
+        assertNotNull(byDefault);assertFalse(byDefault.verified);
+        assertTrue(first.search("先核对文件",5).isEmpty());
         first.setAutoExtractEnabled(true);
         assertTrue(new ProjectMemoryStore(temp.getRoot().toPath()).autoExtractEnabled());
         assertNull(first.proposeFromUser("分析这份 Excel", "session-a"));
