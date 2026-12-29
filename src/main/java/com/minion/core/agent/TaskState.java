@@ -109,6 +109,8 @@ public final class TaskState {
         /** 已返回后的显式续跑次数与最近一次补充；失败重试不计入。 */
         public int continuations;
         public String lastContinuation;
+        /** 2.4.45 B1：成果出处的只读摘要（协调器核对后的清单，或未采纳的原因）；没有清单的子任务为 null，随会话落盘 */
+        public String artifactSummary;
     }
 
     /** begin() 的判定本身、不改状态：这条输入是否沿用它所属的任务。意图守卫据此决定要不要为新输入花一次小调用。 */
@@ -564,6 +566,10 @@ public final class TaskState {
         }return out;
     }
     public synchronized Child child(String childId) { for(Child c:children) if(c.id.equals(childId)) return copy(c); return null; }
+    /** 记下子任务成果出处的只读摘要；子 Agent 不存在时不做任何事。 */
+    public synchronized void setChildArtifactSummary(String childId,String summary){
+        List<Child> next=new ArrayList<Child>();for(Child old:children){Child c=copy(old);if(c.id.equals(childId))c.artifactSummary=summary;next.add(c);}children=next;
+    }
     public synchronized void setChildStatus(String childId,String status){
         List<Child> next=new ArrayList<Child>();for(Child old:children){Child c=copy(old);if(c.id.equals(childId))c.status=status;next.add(c);}children=next;
     }

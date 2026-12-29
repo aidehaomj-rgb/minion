@@ -172,4 +172,38 @@ public class ParentNotificationStoreTest {
         assertNull("旧事件不带这个字段",legacy.noticeIds);
         assertTrue(new com.google.gson.Gson().toJson(legacy).contains("\"content\":\"old\""));
     }
+
+    /** 2.4.45 B1：带证据范围与结构化成果清单的通知落盘，重启后仍在；同一执行重复发布不产生第二条。 */
+    @Test public void manifestAndEvidencePathsSurviveRestartAndDuplicatePublishIsIgnored()throws Exception{
+        Path root=tmp.newFolder("manifest").toPath();
+        ChildArtifactManifest manifest=new ChildArtifactManifest();
+        manifest.schemaVersion=1;manifest.siteId="portal-east";manifest.kind="table";manifest.status="complete";
+        manifest.childId="child-1";manifest.attempt=1;manifest.rowCount=12;manifest.queryDigest=ChildArtifactValidator.queryDigest("region=华东");
+        ParentNotificationStore store=store(root);
+        ParentNotificationStore.Notice notice=store.publish("task-1",1,"execution-1","child-1","returned_needs_review","result","transcript.json","task-1",1,
+                java.util.Arrays.asList("out/east.csv","out/east.manifest.json"),manifest);
+        assertNotNull(notice);
+        assertEquals(2,notice.evidencePaths.size());
+        assertEquals("portal-east",notice.artifactManifest.siteId);
+        assertNull("同一执行重复发布不产生第二条",store.publish("task-1",1,"execution-1","child-1","returned_needs_review","result","transcript.json","task-1",1,null,manifest));
+        assertEquals(1,store(root).snapshot().size());
+        ParentNotificationStore.Notice reloaded=store(root).snapshot().get(0);
+        assertEquals(java.util.Arrays.asList("out/east.csv","out/east.manifest.json"),reloaded.evidencePaths);
+        assertEquals(12,reloaded.artifactManifest.rowCount);
+        assertEquals("child-1",reloaded.artifactManifest.childId);
+        assertEquals(ChildArtifactValidator.queryDigest("region=华东"),reloaded.artifactManifest.queryDigest);
+    }
+
+    /** 清单字段出现之前写下的台账：读出来两个新字段都是 null，通知照常可以进入对话。 */
+    @Test public void noticesWrittenWithoutAManifestStillLoadAndDeliver()throws Exception{
+        Path root=tmp.newFolder("legacy-manifest").toPath();
+        ParentNotificationStore legacy=store(root);publish(legacy,"task-1",1,"task-1");
+        String json=new String(Files.readAllBytes(legacy.file()),java.nio.charset.StandardCharsets.UTF_8);
+        assertFalse(json,json.contains("evidencePaths"));assertFalse(json,json.contains("artifactManifest"));
+        ParentNotificationStore.Notice old=store(root).snapshot().get(0);
+        assertNull(old.evidencePaths);assertNull(old.artifactManifest);
+        assertEquals(1,store(root).pending("task-1",1).size());
+        ParentNotificationStore.Notice plain=publish(store(root),"task-2",1,"task-2");
+        assertNull("不带清单的旧口径发布结果里也没有这两个字段",plain.evidencePaths);assertNull(plain.artifactManifest);
+    }
 }

@@ -35,6 +35,10 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
         public boolean success;
         public String summary, acceptanceReport;
         public List<String> evidencePaths=new ArrayList<String>();
+        /** 可选：子Agent写出的成果清单路径（*.manifest.json），由协调器核对后才记入记录；不改任何工具的入参/返回结构 */
+        public String artifactManifestPath;
+        /** 部分返回（B2）：仍有真实证据，等待主Agent决定接受不完整范围还是按失败处理 */
+        public boolean partial;
         public static Outcome returned(String summary,String report,List<String> paths){Outcome o=new Outcome();o.success=true;o.summary=summary;o.acceptanceReport=report;o.evidencePaths=new ArrayList<String>(paths);return o;}
         public static Outcome failed(String reason){Outcome o=new Outcome();o.summary=reason;return o;}
     }
@@ -52,6 +56,9 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
         public List<FileEvidence> evidence=new ArrayList<FileEvidence>(), mergedFiles=new ArrayList<FileEvidence>();
         public List<String> reviewReceiptIds=new ArrayList<String>(), validationReceiptIds=new ArrayList<String>();
         public List<Attempt> previousAttempts=new ArrayList<Attempt>();
+        /** 已核对通过的结构化成果清单；未采纳时为 null，原因见 artifactProblem。开关关闭时两者都为 null。 */
+        public ChildArtifactManifest artifactManifest;
+        public String artifactProblem;
     }
     public static final class Attempt {
         public int number;
@@ -92,6 +99,8 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     private final int maximum;
     private final Runner runner;
     private final Runnable externalWake;
+    private final java.util.function.BooleanSupplier structuredArtifacts;
+    private boolean structuredArtifactsOn(){return structuredArtifacts==null||structuredArtifacts.getAsBoolean();}
     private final Gson gson=new Gson();
     private final Map<String,Record> records=new LinkedHashMap<String,Record>();
     private final Map<String,Running> running=new HashMap<String,Running>();
@@ -106,9 +115,15 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     private long dirtyDueAt;
 
     public ChildTaskCoordinator(Path root,String taskId,long revision,int maxConcurrency,Runner runner)throws IOException{
-        this(root,taskId,revision,maxConcurrency,runner,null);
+        this(root,taskId,revision,maxConcurrency,runner,null,null);
     }
     public ChildTaskCoordinator(Path root,String taskId,long revision,int maxConcurrency,Runner runner,Runnable externalWake)throws IOException{
+        this(root,taskId,revision,maxConcurrency,runner,externalWake,null);
+    }
+    /** @param structuredArtifacts 开关 agent.structuredArtifacts.enabled；null 表示开启（旧构造器的默认值） */
+    public ChildTaskCoordinator(Path root,String taskId,long revision,int maxConcurrency,Runner runner,Runnable externalWake,
+                                java.util.function.BooleanSupplier structuredArtifacts)throws IOException{
+        this.structuredArtifacts=structuredArtifacts;
         this.root=root.toRealPath();this.taskId=required(taskId,"taskId");this.revision=revision;
         if(revision<1||maxConcurrency<1||maxConcurrency>16)throw new IllegalArgumentException("revision/concurrency非法（1..16）");
         this.maximum=maxConcurrency;this.capacity=maxConcurrency;this.runner=Objects.requireNonNull(runner);
@@ -238,8 +253,9 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     }
     private void execute(String step,int attempt,Running active){
         Outcome outcome=null;List<FileEvidence> evidence=new ArrayList<FileEvidence>();Throwable error=null;
+        ChildArtifactValidator.Result artifact=null;
         try{
-            Assignment assignment; synchronized(this){assignment=copy(records.get(step).assignment,Assignment.class);}
+            Assignment assignment;Record current; synchronized(this){current=records.get(step);assignment=copy(current.assignment,Assignment.class);}
             active.cancellation.check();outcome=runner.execute(assignment,active.cancellation);active.cancellation.check();
             if(outcome==null||!outcome.success)throw new IOException(outcome==null?"Runner未返回结构化结果":String.valueOf(outcome.summary));
             required(outcome.summary,"结果摘要");required(outcome.acceptanceReport,"验收报告");
@@ -250,6 +266,9 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
                 total+=Files.size(p);if(total>50L*1024*1024)throw new IOException("证据总量超过50MB，请只提交精简报告/关键文件");
                 FileEvidence e=FileEvidence.capture(p);if(!paths.add(e.path.toLowerCase(Locale.ROOT)))throw new IOException("证据重复: "+p);evidence.add(e);
             }
+            // 结构化成果清单只做核对与登记：清单不合规不影响“子任务已返回、待主Agent按证据复核”的结论
+            if(structuredArtifactsOn()&&outcome.artifactManifestPath!=null)
+                artifact=ChildArtifactValidator.validate(root,current.taskId,step,current.childId,attempt,current.executionRoot,outcome.evidencePaths,outcome.artifactManifestPath);
         }catch(InterruptedException e){Thread.currentThread().interrupt();error=e;}catch(Throwable e){error=e;}
         finally{synchronized(this){
             Record r=records.get(step);
@@ -257,7 +276,8 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
             if(r!=null&&r.attempt==attempt&&"running".equals(r.status)){
                 r.finishedAt=System.currentTimeMillis();r.outcome=outcome==null?null:copy(outcome,Outcome.class);
                 if(error!=null){r.status="failed";r.error=error.getClass().getSimpleName()+": "+error.getMessage();}
-                else{r.status="returned_needs_review";r.evidence=evidence;}
+                else{r.status="returned_needs_review";r.evidence=evidence;
+                    if(artifact!=null){r.artifactManifest=artifact.manifest;r.artifactProblem=artifact.problem;}}
             }
             running.remove(step);release(active.lease);
             try{persist();}catch(Exception e){failControl(e);}

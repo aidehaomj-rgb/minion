@@ -25,12 +25,18 @@ public final class ChildTaskHost implements AutoCloseable {
 
     public ChildTaskHost(Path root,String sessionId,TaskState state,int capacity,
                          ChildTaskCoordinator.Runner runner,Runnable save)throws Exception {
-        this(root,sessionId,state,capacity,runner,save,null);
+        this(root,sessionId,state,capacity,runner,save,null,null);
     }
     public ChildTaskHost(Path root,String sessionId,TaskState state,int capacity,
                          ChildTaskCoordinator.Runner runner,Runnable save,Runnable externalWake)throws Exception {
+        this(root,sessionId,state,capacity,runner,save,externalWake,null);
+    }
+    /** @param structuredArtifacts 开关 agent.structuredArtifacts.enabled；null 表示开启 */
+    public ChildTaskHost(Path root,String sessionId,TaskState state,int capacity,
+                         ChildTaskCoordinator.Runner runner,Runnable save,Runnable externalWake,
+                         java.util.function.BooleanSupplier structuredArtifacts)throws Exception {
         this.state=state;this.taskId=state.id;this.revision=state.revision();this.save=save;this.root=root;this.sessionId=sessionId;
-        coordinator=new ChildTaskCoordinator(root,taskId,revision,capacity,runner,externalWake);
+        coordinator=new ChildTaskCoordinator(root,taskId,revision,capacity,runner,externalWake,structuredArtifacts);
         Path journal=root.resolve(".minion/child-coordination").resolve(component(sessionId))
                 .resolve(component(taskId)+"-r"+revision+".json");
         try{if(Files.exists(journal)){coordinator.restoreFromFile(journal);recovered=true;}else coordinator.journal(journal);}
@@ -148,6 +154,7 @@ public final class ChildTaskHost implements AutoCloseable {
                 }
             }
             if(r.outcome!=null){item.addProperty("summary",clip(r.outcome.summary,2000));item.addProperty("acceptanceReport",clip(r.outcome.acceptanceReport,2000));item.add("evidencePaths",gson.toJsonTree(r.outcome.evidencePaths));}
+            String artifactSummary=ChildResultPresenter.line(r);if(artifactSummary!=null)item.addProperty("artifactSummary",artifactSummary);
             records.add(item);
         }out.add("records",records);out.addProperty("nextOffset",end);return out;
     }

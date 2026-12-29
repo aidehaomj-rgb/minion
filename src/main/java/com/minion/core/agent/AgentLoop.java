@@ -1223,15 +1223,21 @@ public class AgentLoop {
     }
 
     boolean publishChildCompletion(BackgroundChild job,String result){
+        return publishChildCompletion(job,result,null,null,null);
+    }
+    /** @param artifactLine 成果出处的只读摘要（ChildResultPresenter）；开关关闭或无清单时为 null */
+    boolean publishChildCompletion(BackgroundChild job,String result,List<String> evidencePaths,ChildArtifactManifest manifest,String artifactLine){
         if(!job.completionNotified.compareAndSet(false,true))return true;
         TaskState.Child child=session.taskState.child(job.childId);
         String text="[后台子Agent返回] childId="+job.childId+" mode="+job.mode+" 状态="
                 +(child==null||child.status==null?"":child.status)+"\n"+clipNotice(result)
+                +(artifactLine==null?"":"\n[成果出处] "+artifactLine+"\n")
                 +"\n请实际核对后用 AgentControl review(childId,note) 复核；子Agent自报不是核验事实。";
         try{
             if(childNotifications!=null){
                 ParentNotificationStore.Notice notice=childNotifications.publish(job.taskId,job.revision,job.executionId,job.childId,
-                        child==null?null:child.status,text,child==null?null:child.transcript,session.taskState.id,session.taskState.revision());
+                        child==null?null:child.status,text,child==null?null:child.transcript,session.taskState.id,session.taskState.revision(),
+                        evidencePaths,manifest);
                 if(notice!=null&&!ParentNotificationStore.DISCARDED.equals(notice.state)){
                     // 被取消的子任务不算新进展：用户停止 / 换模型 / 关会话时的收尾只入账，不据此续接
                     if(!job.cancelled.get()){

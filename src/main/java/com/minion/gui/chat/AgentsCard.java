@@ -297,12 +297,19 @@ final class AgentsCard extends VBox implements BlockView {
     }
 
     static String detailText(AgentCell cell, String mode, int contextTokens, List<String> steers) {
+        return detailText(cell, mode, contextTokens, steers, null);
+    }
+
+    /** @param artifactSummary 子任务成果出处的只读摘要（2.4.45 B1）；没有清单时为 null，不显示这一段 */
+    static String detailText(AgentCell cell, String mode, int contextTokens, List<String> steers, String artifactSummary) {
         StringBuilder out = new StringBuilder();
         out.append(cell.running ? "运行中" : "已返回").append(" · ").append(modeLabel(mode));
         String meter = meter(elapsed(cell), cell.running, contextTokens);
         if (!meter.isEmpty()) out.append(" · ").append(meter);
         out.append("\n分工：").append(cell.label).append("\n\n—— 输出 ——\n");
         out.append(cell.text.length() == 0 ? "（尚无输出）" : cell.text.toString());
+        if (artifactSummary != null && !artifactSummary.trim().isEmpty())
+            out.append("\n—— 成果出处 ——\n").append(artifactSummary.trim()).append('\n');
         out.append("\n\n—— 工具记录 ——\n");
         if (cell.toolLog.isEmpty()) out.append("（尚未调用工具）");
         for (String line : cell.toolLog) out.append("· ").append(line).append('\n');
@@ -322,7 +329,8 @@ final class AgentsCard extends VBox implements BlockView {
         if (details == null || detailsCell == null || !details.isShowing()) return;
         TaskState.Child state = child(detailsCell.id);
         String next = detailText(detailsCell, state == null ? null : state.mode,
-                state == null ? 0 : state.contextTokens, state == null ? null : state.steers);
+                state == null ? 0 : state.contextTokens, state == null ? null : state.steers,
+                state == null ? null : state.artifactSummary);
         // 每秒刷新时：用户正在往上翻或选中了文字，就不再强行拉到底（以前每秒 setScrollTop(MAX)，运行期间没法看前面的输出）
         double height = detailsText.getHeight();
         javafx.scene.Node contentNode = detailsText.lookup(".content");

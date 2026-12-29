@@ -36,9 +36,14 @@ final class ParentNotificationStore {
     static final class Notice {
         String id,executionId,childId,taskId,status,text,transcript,state,reason,promotedMessageId;
         long revision,createdAt;
+        /** 可选：子任务返回的真实证据路径与已核对的结构化成果清单；旧台账记录没有这两个字段，读出来是 null。 */
+        List<String> evidencePaths;
+        ChildArtifactManifest artifactManifest;
         Notice copy(){Notice n=new Notice();n.id=id;n.executionId=executionId;n.childId=childId;n.taskId=taskId;n.status=status;
             n.text=text;n.transcript=transcript;n.state=state;n.reason=reason;n.promotedMessageId=promotedMessageId;
-            n.revision=revision;n.createdAt=createdAt;return n;}
+            n.revision=revision;n.createdAt=createdAt;
+            n.evidencePaths=evidencePaths==null?null:new ArrayList<String>(evidencePaths);
+            n.artifactManifest=artifactManifest==null?null:artifactManifest.copy();return n;}
     }
 
     private final Path root,file;
@@ -70,11 +75,19 @@ final class ParentNotificationStore {
 
     synchronized Notice publish(String taskId,long revision,String executionId,String childId,String status,
                                 String text,String transcript,String currentTaskId,long currentRevision)throws IOException{
+        return publish(taskId,revision,executionId,childId,status,text,transcript,currentTaskId,currentRevision,null,null);
+    }
+    /** 带证据范围与成果清单的发布；两者都可为 null（无清单的子任务、开关关闭时与旧口径完全一致）。 */
+    synchronized Notice publish(String taskId,long revision,String executionId,String childId,String status,
+                                String text,String transcript,String currentTaskId,long currentRevision,
+                                List<String> evidencePaths,ChildArtifactManifest artifactManifest)throws IOException{
         for(Notice old:records)if(Objects.equals(taskId,old.taskId)&&revision==old.revision
                 &&Objects.equals(executionId,old.executionId))return null;
         Notice n=new Notice();n.id=UUID.randomUUID().toString();n.taskId=required(taskId);n.revision=revision;
         n.executionId=required(executionId);n.childId=childId;n.status=required(status);n.text=clip(text);n.transcript=transcript;
         n.createdAt=System.currentTimeMillis();
+        n.evidencePaths=evidencePaths==null?null:new ArrayList<String>(evidencePaths);
+        n.artifactManifest=artifactManifest==null?null:artifactManifest.copy();
         boolean current=Objects.equals(taskId,currentTaskId)&&revision==currentRevision;
         n.state=current?ADMITTED:DISCARDED;n.reason=current?null:"stale_revision";
         records.add(n);

@@ -312,7 +312,9 @@ final class ChildOrchestrationFacade {
 
     private void notifyChildCompletion(AgentLoop.BackgroundChild job,String result){
         TaskState.Child child=agentLoop.session.taskState.child(job.childId);
-        if(!agentLoop.publishChildCompletion(job,result))
+        ChildArtifactNote artifact=childArtifacts.remove(job.childId);
+        if(!agentLoop.publishChildCompletion(job,result,artifact==null?null:artifact.evidencePaths,artifact==null?null:artifact.result.manifest,
+                artifact==null?null:ChildResultPresenter.line(artifact.result.manifest,artifact.result.problem)))
             agentLoop.pendingControlNotices.add(Message.taskControl("[后台子Agent返回] childId="+job.childId
                     +" mode="+job.mode+" 状态="+(child==null||child.status==null?"":child.status)
                     +"\n"+clipNotice(result)+"\n请实际核对后用 AgentControl review(childId,note) 复核；子Agent自报不是核验事实。"));
@@ -1016,7 +1018,7 @@ final class ChildOrchestrationFacade {
             owner[0]=new ChildTaskHost(java.nio.file.Paths.get(agentLoop.workspace.workDir()),agentLoop.session.id,agentLoop.session.taskState,
                     Math.max(1,Math.min(16,agentLoop.childConcurrency)),
                     (assignment,cancellation)->executeCoordinatedChild(owner[0],assignment,cancellation),agentLoop::persistSession,
-                    this::wakeBackgroundWaiters);
+                    this::wakeBackgroundWaiters,com.minion.core.agent.ChildOrchestrationFacade.this::structuredArtifacts);
             agentLoop.childHost=owner[0];
         }return agentLoop.childHost;
     }
@@ -1304,7 +1306,33 @@ final class ChildOrchestrationFacade {
         synchronized(agentLoop.session.taskState){for(TaskState.Evidence e:agentLoop.session.taskState.evidence)
             if(childId.equals(e.scope)&&record.taskId.equals(e.taskId)&&e.success&&Boolean.TRUE.equals(e.mutation)&&e.file!=null&&"present".equals(e.file.status)&&paths.size()<127)paths.add(e.file.path);}
         if(returned.transcript!=null)paths.add(returned.transcript);
-        return ChildTaskCoordinator.Outcome.returned(result,"子Agent返回；实际文件/完整工具记录见证据，尚需主Agent按验收契约核对。",new ArrayList<String>(paths));
+        ChildTaskCoordinator.Outcome outcome=ChildTaskCoordinator.Outcome.returned(result,"子Agent返回；实际文件/完整工具记录见证据，尚需主Agent按验收契约核对。",new ArrayList<String>(paths));
+        noteChildArtifact(record,childId,outcome,new ArrayList<String>(paths),root.toString());
+        return outcome;
     }
+
+    /** 开关 agent.structuredArtifacts.enabled（默认开）：每个子任务返回时现读；关闭时不找清单、不登记、摘要与以前完全一样。 */
+    private boolean structuredArtifacts(){return agentLoop.confirmGate==null||agentLoop.confirmGate.config()==null||agentLoop.confirmGate.config().structuredArtifactsEnabled();}
+
+    /** 子任务自己写出的成果清单：文件名以 .manifest.json 结尾、且确实在它改动的文件里才算；找不到就按纯摘要返回。 */
+    private void noteChildArtifact(ChildTaskCoordinator.Record record,String childId,ChildTaskCoordinator.Outcome outcome,
+                                   List<String> evidence,String executionRoot){
+        childArtifacts.remove(childId);
+        if(!structuredArtifacts())return;
+        List<String> sorted=new ArrayList<String>(evidence);java.util.Collections.sort(sorted);String manifestPath=null;
+        for(String path:sorted)if(path!=null&&path.toLowerCase(java.util.Locale.ROOT).endsWith(".manifest.json")){manifestPath=path;break;}
+        if(manifestPath==null)return;
+        outcome.artifactManifestPath=manifestPath;
+        ChildArtifactValidator.Result checked=ChildArtifactValidator.validate(java.nio.file.Paths.get(agentLoop.workspace.workDir()).toAbsolutePath().normalize(),
+                record.taskId,record.assignment.stepId,childId,record.attempt,executionRoot,evidence,manifestPath);
+        childArtifacts.put(childId,new ChildArtifactNote(new ArrayList<String>(evidence),checked));
+        // 子任务卡片明细按 TaskState 里的子任务记录刷新：摘要记在子任务上，返回后仍能看到（DONE 之后再发事件会另开一张卡片）
+        try{agentLoop.session.taskState.setChildArtifactSummary(childId,ChildResultPresenter.line(checked.manifest,checked.problem));}catch(RuntimeException ignored){/* 展示失败不影响返回 */ }
+    }
+    private static final class ChildArtifactNote{
+        final List<String> evidencePaths;final ChildArtifactValidator.Result result;
+        ChildArtifactNote(List<String> evidencePaths,ChildArtifactValidator.Result result){this.evidencePaths=evidencePaths;this.result=result;}
+    }
+    private final java.util.concurrent.ConcurrentHashMap<String,ChildArtifactNote> childArtifacts=new java.util.concurrent.ConcurrentHashMap<String,ChildArtifactNote>();
 
 }
