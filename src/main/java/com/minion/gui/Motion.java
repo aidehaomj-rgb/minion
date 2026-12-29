@@ -1,5 +1,8 @@
 package com.minion.gui;
 
+import com.minion.core.config.Config;
+import com.minion.core.config.FeatureFlags;
+
 /**
  * 装饰性连续动画开关。
  *
@@ -18,11 +21,21 @@ public final class Motion {
 
     /** 是否降级装饰性动画（系统属性优先，其次环境变量；双击启动也可用 MINION_ANIMATIONS 覆盖） */
     public static boolean reduced() {
+        return reduced(readSetting(), RenderPipeline.isSoftware());
+    }
+
+    /** 用户是否显式指定 reduced / reduced-motion（区别于软件管线 auto 降级）；显式降级才同时关闭光标滑行 */
+    public static boolean explicitlyReduced() {
+        String setting = readSetting();
+        if (setting == null) return false;
+        String s = setting.trim();
+        return "reduced".equalsIgnoreCase(s) || "reduced-motion".equalsIgnoreCase(s);
+    }
+
+    private static String readSetting() {
         String setting = System.getProperty(SETTING);
-        if (setting == null || setting.trim().isEmpty()) {
-            setting = System.getenv("MINION_ANIMATIONS");
-        }
-        return reduced(setting, RenderPipeline.isSoftware());
+        if (setting == null || setting.trim().isEmpty()) setting = System.getenv("MINION_ANIMATIONS");
+        return setting;
     }
 
     /** 纯函数（可单测）：setting 为空/未知时按软件管线判定 */
@@ -33,5 +46,16 @@ public final class Motion {
             if ("reduced".equalsIgnoreCase(s) || "reduced-motion".equalsIgnoreCase(s)) return true;
         }
         return softwarePipeline;
+    }
+
+    /** 可视化光标平滑滑行开关（ui.cursor.smoothGlide.enabled，默认 true）：每次动作现读 Config/FeatureFlags，立即生效。 */
+    public static boolean cursorSmoothGlide() {
+        Config c = MinionApp.config();
+        return c == null || cursorSmoothGlide(c);
+    }
+
+    public static boolean cursorSmoothGlide(Config config) {
+        if (config == null) return true;
+        return new FeatureFlags(config).enabled("ui.cursor.smoothGlide.enabled");
     }
 }

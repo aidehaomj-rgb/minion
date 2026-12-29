@@ -312,6 +312,52 @@ public class AgentCursorOverlayTest {
     }
 
     @Test
+    public void smoothGlideKeepsAnimationTimerRunningUntilLandingAndFeedbackFinish() throws Exception {
+        final ManualClock clock = new ManualClock(1000L);
+        final AgentCursorOverlay[] holder = new AgentCursorOverlay[1];
+        fx(() -> holder[0] = new AgentCursorOverlay(new AgentCursorMotionModel(clock), new AgentCursorOverlay.FxPoster() {
+            @Override public void post(Runnable task) { Platform.runLater(task); }
+        }));
+        AgentCursorOverlay overlay = holder[0];
+        sizeView(overlay, 800, 600);
+        overlay.setViewportMapping(0, 0, 800, 600, 800, 600);
+
+        overlay.aim(1L, 1L, 100, 100, true, "browsing", null);
+        fx(overlay::runPendingFrameOnFx);
+        assertFalse(overlay.isTimerRunning());
+
+        overlay.aim(1L, 2L, 500, 300, true, "clicking", "点击");
+        overlay.press(1L, 7L, 500, 300);
+        overlay.release(1L, 7L, true, false, "已完成");
+        fx(overlay::runPendingFrameOnFx);
+        assertTrue("未到位就发起点击后 overlay 进入逐帧滑行", overlay.isTimerRunning());
+        assertEquals(100.0, overlay.model().getCurrentCssX(clock.now), 0.0);
+
+        double midX = 0.0;
+        for (int i = 0; i < 4; i++) {
+            clock.advance(15L);
+            fx(overlay::runPendingFrameOnFx);
+            midX = overlay.model().getCurrentCssX(clock.now);
+            assertTrue("每 15ms 都在推进且未瞬移", midX > 100.0 && midX < 500.0);
+            assertTrue(overlay.isTimerRunning());
+        }
+        final double midXFinal = midX;
+        final double midYFinal = overlay.model().getCurrentCssY(clock.now);
+        assertTrue("途中光标位置已绘到画布", fxGet(() -> nonZeroAlphaPixels(overlay.canvasNode(),
+                (int) midXFinal - 12, (int) midYFinal - 12, 30, 30)) > 0);
+
+        for (int i = 0; i < 250 && overlay.isTimerRunning(); i++) {
+            clock.advance(16L);
+            fx(overlay::runPendingFrameOnFx);
+        }
+        assertEquals("滑行结束后位置精确到目标", 500.0, overlay.model().getCurrentCssX(clock.now), 0.0);
+        assertEquals("按压与结果合并为一组三层波纹且已播放", 1L, overlay.model().getTotalRingsCreated());
+        assertFalse("反馈与拖尾全部播完后停表", overlay.isTimerRunning());
+        overlay.clearAndStop();
+        fx(() -> { });
+    }
+
+    @Test
     public void invalidViewportMappingDrawsNoCursorPointsAndRecoversOnValidMapping() throws Exception {
         final ManualClock clock = new ManualClock(500L);
         final AgentCursorOverlay[] holder = new AgentCursorOverlay[1];
@@ -431,7 +477,7 @@ public class AgentCursorOverlayTest {
         fx(() -> overlay.scheduleIdleWakeupOnFx(60_000L));
         overlay.press(2L, 5L, 350, 350);
         fx(overlay::runPendingFrameOnFx);
-        clock.advance(400L);   // rings/press 动画结束回到静态保持
+        clock.advance(AgentCursorMotionModel.RIPPLE_GROUP_DURATION_MS + 50L);   // 三层波纹最长周期 930ms 播完回到静态保持
         fx(overlay::runPendingFrameOnFx);
         assertFalse(overlay.isTimerRunning());
         assertTrue(fxGet(overlay::isIdleWakeupScheduled));
