@@ -41,7 +41,7 @@ public class AgentCursorMotionModelTest {
 
         long start = clock.now;
         long dur = m.getMoveDurationMs();
-        assertEquals(152L, dur);
+        assertEquals("waypoint 途经点时长 clamp(round(1.4*d), 240, 700)", 560L, dur);
         assertEquals(0.0, m.getCurrentCssX(start), 0.0);
         assertEquals(0.0, m.getCurrentCssY(start), 0.0);
 
@@ -50,18 +50,17 @@ public class AgentCursorMotionModelTest {
         assertEquals(400.0, endX, 0.0);
         assertEquals(0.0, endY, 0.0);
 
+        double uMid = AgentCursorMotionModel.cubicBezier(0.6, 0.0, 0.2, 1.0, 0.5);
+        double midX = m.getCurrentCssX(start + dur / 2L);
         double midY = m.getCurrentCssY(start + dur / 2L);
-        assertEquals(200.0, m.getCurrentCssX(start + dur / 2L), 1e-6);
+        assertEquals("模型中点进度精确等于 cubic-bezier(.6,0,.2,1) 求值", uMid * 400.0, midX, 1e-6);
         assertTrue("bezier control point offset bends the arc off the chord", Math.abs(midY) > 1.0);
 
-        double startWindow = distance(m, start + Math.round(0.02 * dur), start + Math.round(0.07 * dur));
-        double midWindow = distance(m, start + Math.round(0.475 * dur), start + Math.round(0.525 * dur));
-        double endWindow = distance(m, start + Math.round(0.93 * dur), start + Math.round(0.98 * dur));
-        assertTrue("easeInOutCubic accelerates after start: " + startWindow + " vs " + midWindow, midWindow > startWindow * 3.0);
-        assertTrue("easeInOutCubic decelerates before landing: " + midWindow + " vs " + endWindow, midWindow > endWindow * 3.0);
-        assertEquals(0.0, AgentCursorMotionModel.easeInOutCubic(0.0), 0.0);
-        assertEquals(1.0, AgentCursorMotionModel.easeInOutCubic(1.0), 0.0);
-        assertEquals(0.5, AgentCursorMotionModel.easeInOutCubic(0.5), 1e-12);
+        assertTrue("Antigravity 曲线起笔快于旧线性一半进度", m.getMoveProgress(start + dur / 4L) < 0.1);
+        assertTrue("中点进度 >0.7", m.getMoveProgress(start + dur / 2L) > 0.7);
+        assertTrue("收尾长缓不顿挫", 1.0 - m.getMoveProgress(start + Math.round(0.75 * dur)) < 0.05);
+        assertEquals(0.0, AgentCursorMotionModel.cubicBezier(0.6, 0.0, 0.2, 1.0, 0.0), 0.0);
+        assertEquals(1.0, AgentCursorMotionModel.cubicBezier(0.6, 0.0, 0.2, 1.0, 1.0), 0.0);
     }
 
     private static double distance(AgentCursorMotionModel m, long t0, long t1) {
@@ -110,16 +109,35 @@ public class AgentCursorMotionModelTest {
     }
 
     @Test
-    public void moveDurationClampsBetween100And360Ms() {
+    public void moveDurationUsesAntigravityWaypointAndTargetTiers() {
         ManualClock clock = new ManualClock(0);
         AgentCursorMotionModel m = new AgentCursorMotionModel(clock);
         m.aim(1L, 1L, 0, 0, true, "browsing", null);
-        clock.advance(10);
+        clock.advance(100);
         m.aim(1L, 2L, 5, 0, true, "browsing", null);
-        assertEquals(100L, m.getMoveDurationMs());
-        clock.advance(200);
-        m.aim(1L, 3L, 5000, 0, true, "browsing", null);
-        assertEquals(360L, m.getMoveDurationMs());
+        assertEquals(240L, m.getMoveDurationMs());
+        clock.advance(300);
+        double curWay = m.getCurrentCssX(clock.now);
+        m.aim(1L, 3L, curWay + 200.0, 0, true, "browsing", null);
+        assertEquals(280L, m.getMoveDurationMs());
+        clock.advance(800);
+        m.aim(1L, 4L, 5000, 0, true, "browsing", null);
+        assertEquals(700L, m.getMoveDurationMs());
+
+        m.clearAndStop();
+        m.aim(2L, 1L, 0, 0, true, "clicking", null);
+        clock.advance(100);
+        assertTrue(m.press(2L, 11L, 5, 0));
+        assertEquals("target 短滑下限 120ms", 120L, m.getMoveDurationMs());
+        clock.advance(300);
+        m.tick(clock.now);
+        double midTarget = m.getCurrentCssX(clock.now) + 400.0;
+        assertTrue(m.press(2L, 12L, midTarget, 0));
+        assertEquals("target 短滑 0.45*d 精确档（d≈400 → 180ms）", 180L, m.getMoveDurationMs());
+        clock.advance(500);
+        m.tick(clock.now);
+        assertTrue(m.press(2L, 13L, 1000, 0));
+        assertEquals("target 短滑上限 220ms", 220L, m.getMoveDurationMs());
     }
 
     @Test
@@ -157,16 +175,26 @@ public class AgentCursorMotionModelTest {
         AgentCursorMotionModel m = new AgentCursorMotionModel(clock);
         m.aim(1L, 1L, 20, 20, true, "clicking", null);
         assertTrue(m.press(1L, 10L, 250, 260));
-        assertEquals(250.0, m.getCurrentCssX(clock.now), 0.0);
-        assertEquals(260.0, m.getCurrentCssY(clock.now), 0.0);
-        assertEquals(1.0, m.getScale(clock.now), EPS);
-        clock.advance(32);
-        double mid = m.getScale(clock.now);
-        assertTrue(mid < 1.0 && mid > 0.88);
-        clock.advance(33);
-        assertEquals(0.88, m.getScale(clock.now), 1e-9);
+        assertEquals("未到位不瞬移到按下点", 20.0, m.getCurrentCssX(clock.now), EPS);
+        assertEquals(20.0, m.getCurrentCssY(clock.now), EPS);
+        assertEquals("未到位不提前按下缩放", 1.0, m.getScale(clock.now), EPS);
+        assertEquals(0L, m.getTotalRingsCreated());
+        assertTrue(m.getRings().isEmpty());
+        assertTrue(m.isActive());
+
+        advanceSettledAtTarget(m, clock, 250.0, 260.0);
+        long burstStart = m.getRings().get(0).getStartMs();
+        assertEquals(1.0, m.getScale(burstStart), EPS);
+        double midScale = m.getScale(burstStart + AgentCursorMotionModel.PRESS_SCALE_DURATION_MS / 2L);
+        assertTrue("90ms 按压过渡中值处于 0.86 与 1 之间", midScale > 0.86 && midScale < 1.0);
+        assertEquals("90ms 末精确缩到 0.86", AgentCursorMotionModel.PRESSED_SCALE,
+                m.getScale(burstStart + AgentCursorMotionModel.PRESS_SCALE_DURATION_MS), 1e-9);
+        assertEquals("按压脉冲后自动回弹到 1.0",
+                1.0, m.getScale(burstStart + AgentCursorMotionModel.PRESS_SCALE_DURATION_MS
+                        + AgentCursorMotionModel.SCALE_RESTORE_DURATION_MS), 1e-9);
         assertEquals(1L, m.getTotalRingsCreated());
         assertEquals(1, m.getRings().size());
+        assertEquals(3, m.getRings().get(0).getLayers().size());
 
         assertFalse(m.press(1L, 10L, 999, 999));
         assertFalse(m.press(1L, 10L, 250, 260));
@@ -177,7 +205,21 @@ public class AgentCursorMotionModelTest {
         clock.advance(300);
         assertTrue(m.release(1L, 10L, false, false, "已发送，待核实"));
         clock.advance(200);
+        m.tick(clock.now);
         assertEquals(1.0, m.getScale(clock.now), 1e-6);
+    }
+
+    private static void advanceSettledAtTarget(AgentCursorMotionModel m, ManualClock clock,
+                                               double targetX, double targetY) {
+        for (int i = 0; i < 300; i++) {
+            clock.advance(10);
+            m.tick(clock.now);
+            if (m.getPendingEffectCount() == 0 && m.getMoveLinearProgress(clock.now) >= 1.0
+                    && Math.hypot(m.getCurrentCssX(clock.now) - targetX, m.getCurrentCssY(clock.now) - targetY) < 1e-9) {
+                return;
+            }
+        }
+        fail("光标未在限时内到位并完成待播反馈");
     }
 
     @Test
@@ -188,6 +230,8 @@ public class AgentCursorMotionModelTest {
 
         m.press(3L, 1L, 120, 130);
         assertTrue(m.release(3L, 1L, true, false, null));
+        assertEquals("未到位不提前变绿", AgentCursorMotionModel.Accent.BLUE_PURPLE, m.getAccent());
+        advanceSettledAtTarget(m, clock, 120.0, 130.0);
         assertEquals(AgentCursorMotionModel.Accent.GREEN, m.getAccent());
         List<AgentCursorMotionModel.Ring> rings = m.getActiveRings(clock.now);
         assertEquals(AgentCursorMotionModel.RingKind.SUCCESS, rings.get(rings.size() - 1).getKind());
@@ -200,17 +244,19 @@ public class AgentCursorMotionModelTest {
         assertEquals(AgentCursorMotionModel.RingKind.PENDING, rings.get(rings.size() - 1).getKind());
         assertEquals("已发送，待核实", m.getDisplayLabel());
 
-        clock.advance(10);
+        clock.advance(300);
+        m.tick(clock.now);
         m.aim(3L, 2L, 300, 300, true, "browsing", null);
         clock.advance(10);
         m.press(3L, 3L, 300, 300);
         clock.advance(20);
         assertTrue(m.release(3L, 3L, true, true, "权限被拒绝"));
+        advanceSettledAtTarget(m, clock, 300.0, 300.0);
         assertEquals(AgentCursorMotionModel.Accent.RED, m.getAccent());
-        assertEquals("failed release stops cursor motion", 0L, m.getMoveDurationMs());
-        double stoppedX = m.getCurrentCssX(clock.now);
+        double arrivedX = m.getCurrentCssX(clock.now);
+        assertEquals(300.0, arrivedX, 0.0);
         clock.advance(40);
-        assertEquals(stoppedX, m.getCurrentCssX(clock.now), 0.0);
+        assertEquals(arrivedX, m.getCurrentCssX(clock.now), 0.0);
         assertEquals(AgentCursorMotionModel.RingKind.FAILURE, rings(m).getKind());
         assertEquals("权限被拒绝", m.getDisplayLabel());
 
@@ -377,7 +423,9 @@ public class AgentCursorMotionModelTest {
         assertTrue(m.isBreathing());
         double r0 = m.getHaloRadius(1000);
         double r300 = m.getHaloRadius(1300);
-        assertTrue(r300 > r0 + 4.0);
+        assertEquals("微光静态基准半径 10.5px", 10.5, r0, 1e-9);
+        assertEquals("呼吸峰值半径 12.5px（10.5±2）", 12.5, r300, 1e-9);
+        assertTrue(m.getHaloRadius(1600) >= 8.5 && m.getHaloRadius(1600) <= 12.5);
         assertEquals(r0, m.getHaloRadius(2200), 1e-9);
 
         m.aim(1L, 2L, 50, 50, true, "unknown-phase-xyz", "自定义");
@@ -434,7 +482,7 @@ public class AgentCursorMotionModelTest {
     }
 
     @Test
-    public void trailBoundedTo6PointsAnd150msAndRingRadiusAlphaCurves() {
+    public void noDotTrailAndThreeLayerRippleParametersAndCurves() {
         ManualClock clock = new ManualClock(0);
         AgentCursorMotionModel m = new AgentCursorMotionModel(clock);
         m.aim(1L, 1L, 0, 0, true, "browsing", null);
@@ -442,25 +490,57 @@ public class AgentCursorMotionModelTest {
         for (int i = 0; i < 20; i++) {
             clock.advance(10);
             m.tick(clock.now);
-        }
-        List<AgentCursorMotionModel.TrailPoint> trail = m.getTrail(clock.now);
-        assertTrue("trail capped at 6 points, got " + trail.size(), trail.size() <= 6);
-        for (AgentCursorMotionModel.TrailPoint p : trail) {
-            assertTrue(clock.now - p.getTimeMs() <= 150L);
+            assertTrue("Antigravity 方案不画拖尾圆点", m.getTrail(clock.now).isEmpty());
         }
 
         clock.advance(500);
+        m.tick(clock.now);
         m.press(1L, 50L, 100, 100);
+        advanceSettledAtTarget(m, clock, 100.0, 100.0);
         List<AgentCursorMotionModel.Ring> rings = m.getActiveRings(clock.now);
-        AgentCursorMotionModel.Ring pressRing = rings.get(rings.size() - 1);
-        assertEquals(6.0, pressRing.radiusAt(clock.now), 1e-9);
-        assertEquals(1.0, pressRing.alphaAt(clock.now), 1e-9);
-        assertEquals(24.0, pressRing.radiusAt(clock.now + AgentCursorMotionModel.RING_DURATION_MS), 1e-9);
-        assertEquals(0.0, pressRing.alphaAt(clock.now + AgentCursorMotionModel.RING_DURATION_MS), 1e-9);
-        double midRadius = pressRing.radiusAt(clock.now + 120);
-        assertTrue(midRadius > 6.0 && midRadius < 24.0);
-        clock.advance(150);
-        assertTrue(m.getTrail(clock.now).isEmpty());
+        assertEquals(1, rings.size());
+        AgentCursorMotionModel.Ring group = rings.get(0);
+        assertEquals(AgentCursorMotionModel.RingKind.PRESS, group.getKind());
+        assertEquals(AgentCursorMotionModel.RIPPLE_GROUP_DURATION_MS, group.getDurationMs());
+        assertEquals(930L, group.getDurationMs());
+        List<AgentCursorMotionModel.RippleLayer> layers = group.getLayers();
+        assertEquals(3, layers.size());
+        long s = group.getStartMs();
+
+        AgentCursorMotionModel.RippleLayer l1 = layers.get(0);
+        assertTrue(l1.isDisc());
+        assertEquals(32.0, l1.getDiameterPx(), 0.0);
+        assertEquals(520L, l1.getDurationMs());
+        assertEquals(0L, l1.getDelayMs());
+        assertEquals(0.5, l1.scaleAt(s), 1e-9);
+        assertEquals(1.9, l1.scaleAt(s + 520), 1e-9);
+        assertEquals(0.30, l1.alphaAt(s), 1e-9);
+        assertEquals(0.0, l1.alphaAt(s + 520), 1e-9);
+
+        AgentCursorMotionModel.RippleLayer l2 = layers.get(1);
+        assertFalse(l2.isDisc());
+        assertEquals(2.0, l2.getLineWidthPx(), 0.0);
+        assertEquals(700L, l2.getDurationMs());
+        assertEquals(0L, l2.getDelayMs());
+        assertEquals(0.3, l2.scaleAt(s), 1e-9);
+        assertEquals(2.4, l2.scaleAt(s + 700), 1e-9);
+        assertEquals(1.0, l2.alphaAt(s), 1e-9);
+        assertEquals(0.0, l2.alphaAt(s + 700), 1e-9);
+
+        AgentCursorMotionModel.RippleLayer l3 = layers.get(2);
+        assertFalse(l3.isDisc());
+        assertEquals(1.5, l3.getLineWidthPx(), 0.0);
+        assertEquals(820L, l3.getDurationMs());
+        assertEquals(110L, l3.getDelayMs());
+        assertEquals(0.0, l3.alphaAt(s + 109), 1e-9);
+        assertFalse("第三层延迟 110ms 内不绘制", l3.drawableAt(s + 109));
+        assertEquals(0.7, l3.alphaAt(s + 110), 1e-9);
+        assertTrue(l3.drawableAt(s + 110));
+        assertEquals(0.3, l3.scaleAt(s + 110), 1e-9);
+        assertEquals(3.1, l3.scaleAt(s + 110 + 820), 1e-9);
+        assertEquals(0.0, l3.alphaAt(s + 930), 1e-9);
+        assertEquals(16.0, l1.diameterAt(s), 1e-9);
+        assertEquals(9.6, l2.diameterAt(s), 1e-9);
     }
 
     @Test

@@ -216,6 +216,8 @@ public final class FeatureFlags {
             {"agent.structuredArtifacts.enabled", "true", "2.4.45", "立即", false},
             {"agent.partialResults.enabled", "true", "2.4.45", "立即", false},
             {"memory.procedureRecall.enabled", "true", "2.4.45", "立即", false},
+            // 每次 aim/press/release/tick 现读：关掉立即回退旧光标的直接落点与立即按压行为
+            {"ui.cursor.smoothGlide.enabled", "true", "2.4.45", "立即", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

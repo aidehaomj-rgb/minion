@@ -1,8 +1,6 @@
 package com.minion.gui.chat;
 
 import com.minion.core.checkpoint.TurnChanges;
-import com.minion.core.tools.browser.BrowserReceiptThumbnails;
-import com.minion.gui.BrowserReceiptStrip;
 import com.minion.gui.chat.MarkdownRenderer.Block;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
@@ -35,9 +33,6 @@ final class ReplyCard extends VBox implements BlockView {
     private final Label stats = new Label();
     /** 本轮文件变更折叠条（路线图 T08）；没有变更时不占位 */
     private final TurnChangesBar changes = new TurnChangesBar();
-    /** 浏览器写动作的局部回执缩略图（M4-A）：默认折叠，没有回执时不占位 */
-    private final BrowserReceiptStrip browserReceipts = new BrowserReceiptStrip();
-    private java.util.function.Supplier<List<BrowserReceiptThumbnails.Receipt>> browserReceiptsSupplier;
     private final Button copy = new Button("复制全文");
     private final Button selectCopy = new Button("选择复制");
     private final Button toggle = new Button("原文");
@@ -94,7 +89,7 @@ final class ReplyCard extends VBox implements BlockView {
         rich.getStyleClass().add("flow-reply-rich");
         setSpacing(4);
         setPadding(new Insets(10, 14, 10, 14));
-        getChildren().addAll(header, plain, rich, browserReceipts, stats, changes);
+        getChildren().addAll(header, plain, rich, stats, changes);
     }
 
     MessageTextPane textPane() { return plain; }
@@ -134,18 +129,9 @@ final class ReplyCard extends VBox implements BlockView {
     void setChangeOpener(Consumer<TurnChanges.FileChange> opener) { changes.setOpener(opener); }
 
     TurnChangesBar changesBar() { return changes; }
-    /** 回执缩略图来源（FlowChatView 从当前会话的 BrowserSession 里取）；null = 不显示 */
-    void setBrowserReceipts(java.util.function.Supplier<List<BrowserReceiptThumbnails.Receipt>> supplier) {
-        this.browserReceiptsSupplier = supplier;
-        refreshBrowserReceipts();
-    }
-    BrowserReceiptStrip browserReceiptStrip() { return browserReceipts; }
-    private void refreshBrowserReceipts() {
-        List<BrowserReceiptThumbnails.Receipt> list = java.util.Collections.emptyList();
-        try { if (browserReceiptsSupplier != null) list = browserReceiptsSupplier.get(); }
-        catch (RuntimeException ignored) { }
-        if (list == null) list = java.util.Collections.emptyList();
-        browserReceipts.setReceipts(list);
+    /** 兼容旧调用保留：回复卡按产品要求不展示浏览器回执，忽略缩略图来源且不创建回执节点。 */
+    void setBrowserReceipts(java.util.function.Supplier<List<com.minion.core.tools.browser.BrowserReceiptThumbnails.Receipt>> supplier) {
+        // 回复正文只报告执行结果；运行页底部回执条由 WorkspaceRuntimePane 独立维护。
     }
 
     void setLinkHandler(Consumer<String> onLink, Function<String, ContextMenu> linkMenu) {
@@ -186,7 +172,6 @@ final class ReplyCard extends VBox implements BlockView {
         stats.setVisible(!line.trim().isEmpty());
         stats.setManaged(!line.trim().isEmpty());
         changes.setChanges(block.changes);
-        refreshBrowserReceipts();
     }
 
     /** 富视图正文字号：与阅读列（ArtifactDocumentNodes.READING_SIZE）和 .log-body 一致；标题按级别在上浮 */

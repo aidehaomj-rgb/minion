@@ -112,9 +112,13 @@ public class BrowserCursorBridgeTest {
         poster.runAll();
         long pressRings = model.getTotalRingsCreated();
         assertEquals(1, pressRings);
+        long pressBurstStart = model.getRings().get(0).getStartMs();
         assertTrue(model.isCursorVisible());
-        clock.addAndGet(100);   // 超过 65ms 按压收敛时间：比例处于 0.88 按下态
-        assertEquals(AgentCursorMotionModel.PRESSED_SCALE, model.getScale(clock.get()), 0.02);
+        clock.addAndGet(100);   // 90ms 按压收敛窗刚结束、进入自动回弹段
+        assertEquals(AgentCursorMotionModel.PRESSED_SCALE,
+                model.getScale(pressBurstStart + AgentCursorMotionModel.PRESS_SCALE_DURATION_MS), 1e-6);
+        assertTrue(model.getScale(clock.get()) > AgentCursorMotionModel.PRESSED_SCALE
+                && model.getScale(clock.get()) < 1.0);
 
         b.enqueue(event(100, 12, 1, BrowserAgentActionEvent.RELEASE, 52, 61, BrowserAgentActionEvent.PLAN_POINT,
                 "clicking", "点击", false, false, "", 0));
@@ -125,6 +129,10 @@ public class BrowserCursorBridgeTest {
 
         b.enqueue(statusDone(100, 13, 1, true, false, "已核对成功"));
         poster.runAll();
+        assertTrue("光标仍在微移途中，结果反馈已排队而不是瞬移触发", model.getPendingEffectCount() > 0);
+        for (AgentCursorMotionModel.Ring r : model.getRings())
+            assertNotEquals(AgentCursorMotionModel.RingKind.SUCCESS, r.getKind());
+        settleModel(model, clock);
         assertEquals(AgentCursorMotionModel.Accent.GREEN, model.getAccent());
         assertEquals("#22C55E", model.getColorHex());
         assertEquals("已核对成功", model.getStatusText());
@@ -139,8 +147,18 @@ public class BrowserCursorBridgeTest {
         b.close();
     }
 
+    private static void settleModel(AgentCursorMotionModel model, AtomicLong clock) {
+        for (int i = 0; i < 400; i++) {
+            clock.addAndGet(10L);
+            model.tick(clock.get());
+            if (model.getPendingEffectCount() == 0) return;
+        }
+        fail("模型未在限时内到位并完成待播反馈");
+    }
+
     @Test public void threeOutcomesAndFailedPriorityAlwaysUseRealVerifiedFailedFlags() {
-        AgentCursorMotionModel model = new AgentCursorMotionModel();
+        AtomicLong clock = new AtomicLong(1000);
+        AgentCursorMotionModel model = new AgentCursorMotionModel(clock::get);
         ManualPoster poster = new ManualPoster();
         BrowserCursorBridge b = bridge(new ModelSink(model), poster, () -> null, new AtomicBoolean(true), null);
 
@@ -158,6 +176,11 @@ public class BrowserCursorBridgeTest {
         b.enqueue(event(50, 5, 102, BrowserAgentActionEvent.AIM, 200, 90, BrowserAgentActionEvent.PLAN_POINT, "clicking", "点击", false, false, "", 0));
         b.enqueue(statusDone(50, 6, 102, true, true, "明确未执行"));
         poster.runAll();
+        assertEquals("新点击移动途中保持蓝紫，不提前变红或画红圈", "#4F6BFF", model.getColorHex());
+        for (AgentCursorMotionModel.Ring r : model.getRings())
+            assertNotEquals(AgentCursorMotionModel.RingKind.FAILURE, r.getKind());
+        assertTrue(model.getPendingEffectCount() > 0);
+        settleModel(model, clock);
         assertEquals("失败红", "#EF4444", model.getColorHex());
         assertEquals(AgentCursorMotionModel.Accent.RED, model.getAccent());
         assertEquals("明确未执行", model.getStatusText());
@@ -171,15 +194,22 @@ public class BrowserCursorBridgeTest {
         assertEquals("已发送，待核实", model.getStatusText());
         assertEquals(AgentCursorMotionModel.RingKind.PENDING, lastRing(model).getKind());
 
-        // 双击 / 同 actionId 两次 PRESS：两次按下波纹都不被吞，最后绿圈照常落
+        // 双击 / 同 actionId 两次 PRESS：两个按压各自一组三层波纹、结果合并到最后一组且不被吞，收尾为诚实绿
         long before = model.getTotalRingsCreated();
         b.enqueue(aim(50, 8, 105, 300, 200));
         b.enqueue(event(50, 9, 105, BrowserAgentActionEvent.PRESS, 300, 200, BrowserAgentActionEvent.PLAN_POINT, "clicking", "双击", false, false, "", 0));
         b.enqueue(event(50, 10, 105, BrowserAgentActionEvent.PRESS, 300, 200, BrowserAgentActionEvent.PLAN_POINT, "clicking", "双击", false, false, "", 0));
         b.enqueue(statusDone(50, 11, 105, true, false, "双击完成"));
         poster.runAll();
-        assertEquals("同 actionId 的两次 PRESS 和一次结果 release 都不被去重吞掉", 3, model.getTotalRingsCreated() - before);
+        assertEquals("未到位前待播反馈先排队，不瞬移出圈", 0L, model.getTotalRingsCreated() - before);
+        assertEquals("两个按压各有待播组且结果合并后不额外多算一组", 2, model.getPendingEffectCount());
+        settleModel(model, clock);
+        assertEquals("两次 PRESS 共 2 组三层波纹，结果合并在最后一组", 2, model.getTotalRingsCreated() - before);
         assertEquals("#22C55E", model.getColorHex());
+        List<AgentCursorMotionModel.Ring> doubleRings = model.getRings();
+        AgentCursorMotionModel.Ring lastGroup = doubleRings.get(doubleRings.size() - 1);
+        assertEquals(AgentCursorMotionModel.RingKind.SUCCESS, lastGroup.getKind());
+        assertEquals(3, lastGroup.getLayers().size());
 
         // SCROLL：deltaY=0 用合理默认方向值；hasPosition=false 不画假提示
         b.enqueue(event(50, 12, 106, BrowserAgentActionEvent.SCROLL, 300, 200, BrowserAgentActionEvent.PLAN_POINT, "scrolling", "滚动", false, false, "", 0));
@@ -536,13 +566,10 @@ public class BrowserCursorBridgeTest {
         assertEquals("画的是 B 的位置，不是 A 的旧位置", 44.0, model.getTargetCssX(), 0.001);
         assertEquals(55.0, model.getTargetCssY(), 0.001);
         assertEquals(AgentCursorMotionModel.Accent.GREEN, model.getAccent());
-        int pressRings = 0, successRings = 0;
-        for (AgentCursorMotionModel.Ring r : model.getRings()) {
-            if (r.getKind() == AgentCursorMotionModel.RingKind.PRESS) pressRings++;
-            if (r.getKind() == AgentCursorMotionModel.RingKind.SUCCESS) successRings++;
-        }
-        assertEquals("只有 B 的一次按下波纹（A 的按下圈没画出来）", 1, pressRings);
-        assertEquals("只有 B 的一个绿圈", 1, successRings);
+        assertEquals("切会话后只创建 B 的一次点击波纹组（A 的组从未创建）", 1L, model.getTotalRingsCreated());
+        assertEquals(1, model.getRings().size());
+        assertEquals(AgentCursorMotionModel.RingKind.SUCCESS, model.getRings().get(0).getKind());
+        assertEquals("B 的一次点击波纹组为完整三层同心波纹", 3, model.getRings().get(0).getLayers().size());
 
         // B 运行中再收到旧 gen 迟到事件，画面仍不被污染
         b.enqueue(genA, aim(500, 10, 2, 777, 777));

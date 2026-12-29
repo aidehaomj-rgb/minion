@@ -914,7 +914,7 @@ public class BrowserDockPaneFxTest {
         eventually("失败只提示不崩", () -> status(pane).contains("打开所在目录没有做成"));
     }
 
-    /** M4-A：引用到输入框的接线与回执缩略图读取只走纯内存入口（不触发 Chrome 探测 / 启动） */
+    /** M4-A：引用到输入框的接线只走纯内存入口；回复卡不展示回执，运行页底部回执条保留 */
     @Test public void m4aWiringUsesMemoryOnlyBrowserAccessors() throws Exception {
         String main = source("src/main/java/com/minion/gui/MainWindow.java");
         assertTrue(main.contains("workspaceDock.setBrowserQuoteSink"));
@@ -925,7 +925,12 @@ public class BrowserDockPaneFxTest {
         assertTrue(action.contains("existingSessionForUi()"));
         assertTrue(action.contains("manager.existingSession()"));
         String flow = source("src/main/java/com/minion/gui/chat/FlowChatView.java");
-        assertTrue(flow.contains("reply.setBrowserReceipts"));
+        assertFalse("回复流不再给回复卡接浏览器回执", flow.contains("reply.setBrowserReceipts"));
+        assertFalse("回复流不再读取回复卡回执缩略图", flow.contains("browserReceiptsForReply"));
+        String replyCard = source("src/main/java/com/minion/gui/chat/ReplyCard.java");
+        assertFalse("ReplyCard 不实例化回执折叠条", replyCard.contains("new BrowserReceiptStrip("));
+        String runtime = source("src/main/java/com/minion/gui/WorkspaceRuntimePane.java");
+        assertTrue("运行面板底部的回执条继续保留", runtime.contains("new BrowserReceiptStrip()"));
     }
 
     private static final class FamilyBrowserManager extends BrowserManager {

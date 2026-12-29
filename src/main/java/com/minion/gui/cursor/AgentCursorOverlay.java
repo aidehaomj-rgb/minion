@@ -30,8 +30,9 @@ public class AgentCursorOverlay {
         void post(Runnable task);
     }
 
-    private static final double[] ARROW_X = {0.0, 0.0, 4.0, 7.0, 9.5, 6.5, 12.0};
-    private static final double[] ARROW_Y = {0.0, 16.0, 12.0, 19.0, 18.0, 11.0, 11.0};
+    // 画布像素下固定小尺寸（约 10.8×16px），热点 (0,0) 为箭头尖端，不随 CSS 视口映射缩放
+    static final double[] ARROW_X = {0.0, 0.0, 3.6, 6.3, 8.55, 5.85, 10.8};
+    static final double[] ARROW_Y = {0.0, 13.44, 10.08, 15.96, 15.12, 9.24, 9.24};
 
     private final AgentCursorMotionModel model;
     private final FxPoster poster;
@@ -56,7 +57,13 @@ public class AgentCursorOverlay {
         if (model == null || poster == null) throw new IllegalArgumentException("model/poster must not be null");
         this.model = model;
         this.poster = poster;
-        this.model.setReducedMotion(com.minion.gui.Motion.reduced());
+        if (com.minion.gui.Motion.explicitlyReduced()) {
+            this.model.setReducedMotion(true);
+        } else {
+            // 软件管线只降级呼吸光晕等装饰动画，不关闭光标本身的平滑滑行
+            this.model.setDecorativeReducedMotion(com.minion.gui.Motion.reduced());
+        }
+        this.model.setSmoothGlideSupplier(com.minion.gui.Motion::cursorSmoothGlide);
 
         root = new StackPane();
         root.setMouseTransparent(true);
@@ -190,7 +197,7 @@ public class AgentCursorOverlay {
             drawHints(gc, now);
             drawRings(gc, now);
             drawCursor(gc, now);
-            drawStatusPill(gc, w, model.getDisplayLabel());
+            drawStatusPill(gc, w, h, model.getDisplayLabel(), now);
         }
 
         stopIdleWakeupOnFx();
@@ -257,13 +264,20 @@ public class AgentCursorOverlay {
         for (AgentCursorMotionModel.Ring ring : model.getActiveRings(now)) {
             double rx = model.mapViewX(ring.getXCss());
             double ry = model.mapViewY(ring.getYCss());
-            double radius = ring.radiusAt(now);
-            double alpha = ring.alphaAt(now);
-            gc.setFill(Color.web(ring.getColorHex(), alpha * 0.07));
-            gc.fillOval(rx - radius, ry - radius, radius * 2.0, radius * 2.0);
-            gc.setStroke(Color.web(ring.getColorHex(), alpha * 0.92));
-            gc.setLineWidth(2.6 - 1.2 * (1.0 - alpha));
-            gc.strokeOval(rx - radius, ry - radius, radius * 2.0, radius * 2.0);
+            for (AgentCursorMotionModel.RippleLayer layer : ring.getLayers()) {
+                if (!layer.drawableAt(now)) continue;
+                double alpha = layer.alphaAt(now);
+                if (alpha <= 0.0) continue;
+                double d = layer.diameterAt(now);
+                if (layer.isDisc()) {
+                    gc.setFill(Color.web(ring.getColorHex(), alpha));
+                    gc.fillOval(rx - d * 0.5, ry - d * 0.5, d, d);
+                } else {
+                    gc.setStroke(Color.web(ring.getColorHex(), alpha));
+                    gc.setLineWidth(layer.getLineWidthPx());
+                    gc.strokeOval(rx - d * 0.5, ry - d * 0.5, d, d);
+                }
+            }
         }
     }
 
@@ -278,21 +292,11 @@ public class AgentCursorOverlay {
         AgentCursorMotionModel.Accent accent = model.getAccent();
         Color base = Color.web(accent.hex());
 
-        List<AgentCursorMotionModel.TrailPoint> trail = model.getTrail(now);
-        for (AgentCursorMotionModel.TrailPoint p : trail) {
-            double age = now - p.getTimeMs();
-            double life = Math.max(0.0, 1.0 - age / (double) AgentCursorMotionModel.TRAIL_MAX_AGE_MS);
-            double tx = model.mapViewX(p.getXCss());
-            double ty = model.mapViewY(p.getYCss());
-            double r = 2.0 + 3.5 * life;
-            gc.setFill(withAlpha(base, 0.28 * life * alpha));
-            gc.fillOval(tx - r, ty - r, r * 2.0, r * 2.0);
-        }
-
+        // 小尺寸柔和微光（静态半径 10.5px、呼吸 10.5±2，峰值 alpha 0.16），不再是 44–54px 大发光盘
         double haloR = model.getHaloRadius(now);
         RadialGradient halo = new RadialGradient(0.0, 0.0, 0.0, 0.0, 1.0, true, CycleMethod.NO_CYCLE,
-                new Stop(0.0, withAlpha(base, 0.30 * alpha)),
-                new Stop(0.55, withAlpha(base, 0.12 * alpha)),
+                new Stop(0.0, withAlpha(base, 0.16 * alpha)),
+                new Stop(0.55, withAlpha(base, 0.07 * alpha)),
                 new Stop(1.0, withAlpha(base, 0.0)));
         gc.setFill(halo);
         gc.fillOval(cx - haloR, cy - haloR, haloR * 2.0, haloR * 2.0);
@@ -307,8 +311,8 @@ public class AgentCursorOverlay {
         gc.moveTo(ARROW_X[0], ARROW_Y[0]);
         for (int i = 1; i < ARROW_X.length; i++) gc.lineTo(ARROW_X[i], ARROW_Y[i]);
         gc.closePath();
-        gc.setStroke(withAlpha(base, 0.30 * alpha));
-        gc.setLineWidth(5.0);
+        gc.setStroke(withAlpha(base, 0.16 * alpha));
+        gc.setLineWidth(2.8);
         gc.stroke();
 
         gc.beginPath();
@@ -320,39 +324,41 @@ public class AgentCursorOverlay {
                 new Stop(1.0, withAlpha(base, alpha)));
         gc.setFill(fill);
         gc.fill();
-        gc.setStroke(new Color(1.0, 1.0, 1.0, 0.95 * alpha));
+        gc.setStroke(new Color(1.0, 1.0, 1.0, 0.96 * alpha));
         gc.setLineWidth(1.5);
         gc.stroke();
         gc.restore();
     }
 
-    private void drawStatusPill(GraphicsContext gc, double viewW, String text) {
-        if (text == null || text.isEmpty()) return;
+    private void drawStatusPill(GraphicsContext gc, double viewW, double viewH, String label, long now) {
+        String text = AgentCursorMotionModel.compactPillLabel(label);
+        if (text.isEmpty()) return;
+        double cx = model.getCurrentViewX(now);
+        double cy = model.getCurrentViewY(now);
+        double cursorAlpha = model.getCursorAlpha(now);
+        if (cursorAlpha <= 0.0 || !isFinite(cx) || !isFinite(cy)) return;
         gc.save();
-        gc.setFont(Font.font(12.0));
+        gc.setFont(Font.font(11.5));
         double textW = 0.0;
         for (int i = 0; i < text.length(); i++) {
-            textW += text.charAt(i) < 128 ? 6.8 : 12.5;
+            textW += text.charAt(i) < 128 ? 6.2 : 11.5;
         }
-        double pillW = Math.min(280.0, textW + 32.0);
-        double pillH = 24.0;
-        double px = Math.max(8.0, (viewW - pillW) * 0.5);
-        double py = 10.0;
+        double pillW = Math.min(220.0, textW + 18.0);
+        double pillH = 20.0;
+        double px = AgentCursorMotionModel.pillLeftX(cx, viewW, pillW);
+        double py = Math.max(4.0, Math.min(Math.max(4.0, viewH - pillH - 4.0), cy - pillH * 0.5));
 
-        gc.setFill(new Color(0.09, 0.11, 0.19, 0.84));
+        gc.setFill(new Color(0.09, 0.11, 0.19, 0.84 * cursorAlpha));
         gc.fillRoundRect(px, py, pillW, pillH, pillH, pillH);
-        gc.setStroke(Color.web(model.getColorHex(), 0.75));
+        gc.setStroke(Color.web(model.getColorHex(), 0.6 * cursorAlpha));
         gc.setLineWidth(1.0);
         gc.strokeRoundRect(px, py, pillW, pillH, pillH, pillH);
 
-        gc.setFill(Color.web(model.getColorHex(), 1.0));
-        gc.fillOval(px + 9.0, py + 8.0, 8.0, 8.0);
-
         gc.beginPath();
-        gc.rect(px + 20.0, py, pillW - 22.0, pillH);
+        gc.rect(px + 2.0, py, pillW - 4.0, pillH);
         gc.clip();
-        gc.setFill(Color.WHITE);
-        gc.fillText(text, px + 22.0, py + 16.5);
+        gc.setFill(new Color(1.0, 1.0, 1.0, cursorAlpha));
+        gc.fillText(text, px + 9.0, py + 14.2);
         gc.restore();
     }
 
