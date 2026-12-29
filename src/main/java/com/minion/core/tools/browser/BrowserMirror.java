@@ -183,6 +183,15 @@ public final class BrowserMirror implements AutoCloseable {
     private volatile boolean screencast;
     private Supplier<String> chromeVersionSupplier = () -> null;
     private volatile String inputTarget = "";
+    private final Object earlyFrameLock = new Object();
+    private final java.util.List<PendingFrame> earlyFrames = new java.util.ArrayList<PendingFrame>();
+    private boolean earlyFrameBuffering;
+    private static final class PendingFrame {
+        final CdpClient from;
+        final String sid;
+        final JsonObject params;
+        PendingFrame(CdpClient from, String sid, JsonObject params) { this.from = from; this.sid = sid; this.params = params; }
+    }
     private final ConcurrentLinkedQueue<PendingInput> inputs = new ConcurrentLinkedQueue<PendingInput>();
     private final ConcurrentLinkedQueue<PendingPick> picks = new ConcurrentLinkedQueue<PendingPick>();
     private static final int MAX_PENDING_PICKS = 8;
@@ -283,6 +292,7 @@ public final class BrowserMirror implements AutoCloseable {
             current = client;
         }
         if (current != null) current.disconnect();
+        clearEarlyFrameBuffer();
         inputTarget = ""; inputs.clear();
         picks.clear();
         Thread thread = worker;
@@ -372,6 +382,7 @@ public final class BrowserMirror implements AutoCloseable {
                     } else if (mine == null || !found.equals(endpoint) || !target.equals(targetId) || stream != screencast) {
                         // 只是换了页签、端点没变、这条连接还活着：不断线，在同一条连接上换附着的页签（P1-4）；换不成再走下面的断开重连
                         String reused = null;
+                        beginEarlyFrameBuffer();
                         if (mine != null && stream == screencast && found.equals(endpoint) && reuseConnection.getAsBoolean() && mine.isConnected())
                             reused = switchTarget(mine, sessionId, targetId, found, target, stream);
                         if (reused != null) {
@@ -384,13 +395,15 @@ public final class BrowserMirror implements AutoCloseable {
                             lastFrameTimestamp = 0;
                             state = new State();
                             listener.target(target);
+                            finishEarlyFrameBufferAndFlush();
                             report(stream ? "已连接" : "已连接（实时画面已关：只看状态）", true);
                         } else {
                             // 新连接 / 换了端点 / 同连接换页签没成 / 推流开关变了：旧连接整个不要（旧页签的 startScreencast 随连接一起失效）
                             if (mine != null) mine.disconnect();
+                            beginEarlyFrameBuffer();
                             CdpClient fresh = clients.create();
                             final CdpClient owner = fresh;
-                            fresh.setFrameListener((sid, params) -> deliver(owner, sid, params, true));
+                            fresh.setFrameListener((sid, params) -> onPushedFrame(owner, sid, params));
                             fresh.setSessionListener(detachNotes);
                             try {
                                 fresh.connect(found);
@@ -408,8 +421,10 @@ public final class BrowserMirror implements AutoCloseable {
                                 lastFrameTimestamp = 0;
                                 state = new State();
                                 listener.target(target);
+                                finishEarlyFrameBufferAndFlush();
                                 report(stream ? "已连接" : "已连接（实时画面已关：只看状态）", true);
                             } catch (IOException | RuntimeException problem) {
+                                clearEarlyFrameBuffer();
                                 fresh.disconnect();
                                 if (client == fresh) client = null;
                                 activeSessionId = null;
@@ -439,6 +454,7 @@ public final class BrowserMirror implements AutoCloseable {
                     }
                 }
             } catch (RuntimeException problem) {
+                clearEarlyFrameBuffer();
                 report("镜像出错：" + problem.getMessage(), false);
             }
             if (!running) break;
@@ -732,6 +748,34 @@ public final class BrowserMirror implements AutoCloseable {
         if (key.equals(lastStatusKey)) return;
         lastStatusKey = key;
         listener.status(text, connected);
+    }
+
+    private void beginEarlyFrameBuffer() {
+        synchronized (earlyFrameLock) { earlyFrames.clear(); earlyFrameBuffering = true; }
+    }
+
+    private void clearEarlyFrameBuffer() {
+        synchronized (earlyFrameLock) { earlyFrameBuffering = false; earlyFrames.clear(); }
+    }
+
+    /** 附着/开推流期间推流先于 startScreencast 响应到达：先暂存，等 inputTarget 与 listener.target 就绪后按原序补交（锁内回执通知均非阻塞） */
+    private void finishEarlyFrameBufferAndFlush() {
+        synchronized (earlyFrameLock) {
+            if (!earlyFrameBuffering) return;
+            earlyFrameBuffering = false;
+            try {
+                for (PendingFrame f : earlyFrames) deliver(f.from, f.sid, f.params, true);
+            } finally {
+                earlyFrames.clear();
+            }
+        }
+    }
+
+    private void onPushedFrame(CdpClient from, String sid, JsonObject params) {
+        synchronized (earlyFrameLock) {
+            if (earlyFrameBuffering) { earlyFrames.add(new PendingFrame(from, sid, params)); return; }
+        }
+        deliver(from, sid, params, true);
     }
 
     /** 一帧（startScreencast 推来的，带 metadata）或一张兜底截图（没有位置信息）；先回执再交出去 */
