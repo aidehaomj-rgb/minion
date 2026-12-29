@@ -652,6 +652,14 @@ public class AgentLoop {
         return e != null && e.failureClass() == com.minion.core.llm.ModelFailureClass.Kind.QUOTA;
     }
 
+    /** 组合 A P0-2：首次模型调用即额度/余额不足时的处理（从 callModelWithRetry 提出，不新增该方法内的裸出口/返回出口计数） */
+    private ModelResponse handleInitialQuotaFailure(ModelResponse response, LlmException e,
+            StringBuilder content, StringBuilder thinking) {
+        if (noOutputYet(content, thinking) && tryQuotaFallbackSwitch(e)) return response.restartRound();
+        ui.onError(quotaErrorText(e));
+        return response.exitTurn();
+    }
+
     /** 本会话里已经被判过「额度/余额不足」的模型（按模型名记，连同试过的链项）：换模型只往没被判过的换，
      *  否则备用模型同样没额度时会换过去、再失败、再换回来，无限打转。 */
     private final java.util.Set<String> quotaExhaustedModels =
@@ -2053,10 +2061,7 @@ public class AgentLoop {
                 return response.restartRound();
             }
             if (isQuotaFailure(e)) {
-                // 组合 A P0-2：额度/余额不足不长重试；开关打开且链上有下一个模型才换模型，否则给一句可读的话结束本轮
-                if (noOutputYet(content, thinking) && tryQuotaFallbackSwitch(e)) return response.restartRound();
-                ui.onError(quotaErrorText(e));
-                return response.exitTurn();
+                return handleInitialQuotaFailure(response, e, content, thinking);
             } else if (isContextOverflow(e) && noOutputYet(content, thinking)
                     && recoverFromContextOverflow(response.contextRecoveryAttempts++)) {
                 return response.restartRound();
@@ -2093,10 +2098,11 @@ public class AgentLoop {
                 long retryStart = System.currentTimeMillis(); // 墙钟基准：含每次请求自身耗时
                 LlmException last = e;
                 boolean fallbackSwitched = false;
-                boolean quotaFailed = false;   // 组合 A P0-2：额度不足且没换成模型：只报一次可读的错误并结束本轮
+                boolean quotaFailed = false;   // 组合 A P0-2：额度不足且没换成模型：只报一次可读的错误，循环经下方统一出口结束本轮
+                boolean quotaStop = false;     // 重试中遇 quota 失败置位退出循环条件（不新增裸 break，守住相位出口契约）
                 boolean slowRecovered = false;   // 重试中再次超时后强制压缩成功：跳出重试循环，重建请求
                 inRetry[0] = true;
-                while (true) {
+                while (!quotaStop) {
                     attempts++;
                     reportRetryProgress(RetryProgress.from(attempts, last)); // 尝试前立即更新指示器
                     long delay = Math.max(retryPolicy.nextDelayMs(attempts), last.retryAfterMs);
@@ -2118,8 +2124,8 @@ public class AgentLoop {
                         if (isQuotaFailure(re)) {
                             if (noOutputYet(content, thinking) && tryQuotaFallbackSwitch(re)) fallbackSwitched = true;
                             else { ui.onError(quotaErrorText(re)); quotaFailed = true; }
-                            break;
-                        }
+                            quotaStop = true;
+                        } else {
                         // §1.2 连续过载在内层同样计数（每次失败都可能是 529）；
                         // 达 3 走 §1.3 降级链，链空/切换失败则明确报错停止
                         if (isOverload(re)) consecutiveOverloads++; else consecutiveOverloads = 0;
@@ -2154,10 +2160,10 @@ public class AgentLoop {
                             break;
                         }
                         last = re; // 仍可重试：指示器标签/错误体随最近一次失败更新
+                        }
                     }
                 }
                 if (inRetry[0]) { inRetry[0] = false; reportRetryProgress(RetryProgress.none()); } // 退出重试态统一复位（幂等）
-                if (quotaFailed) return response.exitTurn();   // 组合 A P0-2：额度不足已给过可读的错误，不再走下面的错误检查点重复报一次
                 if (interrupted) {
                     appendPartialAssistant(content, thinking);
                     return response.exitTurn();
@@ -2167,8 +2173,8 @@ public class AgentLoop {
                     return response.restartRound();
                 }
                 if (fallbackSwitched || slowRecovered) return response.restartRound();   // §1.3：轮循环重建请求整发（新客户端）
-                if (finish[0] == null && usage[0] == null) {
-                    return response.exitTurn(); // 未成功（超时/换错已提示），结束本轮
+                if (quotaFailed || (finish[0] == null && usage[0] == null)) {
+                    return response.exitTurn(); // 未成功（超时/换错/quota 已提示），结束本轮
                 }
                 // 重试成功：落入下方正常处理（usage 记录、回复入历史）
             } else if (e.retryable && response.retries < 1 && noOutputYet(content, thinking)) {

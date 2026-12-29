@@ -417,7 +417,9 @@ public class BrowserAgentActionHubTest {
         Recorder slow = new Recorder(gate, null);
         Subscription subscription = hub.subscribe(slow);
         Action action = hub.begin("拖动", CLICKING);
-        for (int i = 0; i < 200; i++) action.press(i, i);
+        action.press(0, 0);
+        assertTrue("第一条回调先进订阅方手里（离开队列）", slow.entered.await(10, TimeUnit.SECONDS));
+        for (int i = 1; i < 200; i++) action.press(i, i);
         assertEquals("硬上限 = 容量 × 8", 64, subscription.queued());
         action.end();   // 收尾补一条结果，也挤掉最旧的一条
         gate.countDown();
