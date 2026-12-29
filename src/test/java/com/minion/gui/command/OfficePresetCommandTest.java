@@ -98,8 +98,8 @@ public class OfficePresetCommandTest {
         CommandDispatcher dispatcher = dispatcher(dir);
         String r = dispatcher.dispatch(null, "/preset office apply");
         assertTrue(r, r.startsWith("已应用办公预设"));
-        // 7 项原有白名单键（3 个 tools.json + 4 个 config.properties）+ 组合 A P0-3 的工具结果预算 4 项
-        assertTrue(r, r.contains("实际修改 11 项"));
+        // 7 项原有白名单键（3 个 tools.json + 4 个 config.properties）+ 组合 A P0-3 的工具结果预算 4 项 + P1-3 的只读并行调度 1 项
+        assertTrue(r, r.contains("实际修改 12 项"));
         assertTrue(r, r.contains("备份目录") || r.contains("原文件备份目录"));
         assertTrue(r, r.contains("/preset office reset"));
 
@@ -118,6 +118,8 @@ public class OfficePresetCommandTest {
         assertTrue(config, config.contains("diagnostic.ring.enabled=true\r\n"));
         assertTrue(config, config.contains("agent.noProgressReminder=ui\r\n"));
         // 组合 A P0-3：工具结果预算 4 项（原本不存在 → 追加到末尾），且不碰预算的 token 上限 / 档位与微压缩
+        // 组合 A P1-3：只读并行调度项（原本不存在 → 追加到末尾）
+        assertTrue(config, config.contains("tools.orderedConcurrency.enabled=true\r\n"));
         assertTrue(config, config.contains("context.toolBudget.enabled=true\r\n"));
         assertTrue(config, config.contains("context.toolBudget.singleMaxChars=12000\r\n"));
         assertTrue(config, config.contains("context.toolBudget.batchMaxChars=60000\r\n"));
@@ -156,7 +158,7 @@ public class OfficePresetCommandTest {
         Files.write(dir.resolve("config.properties"), presetWithOneTrue.getBytes(StandardCharsets.UTF_8));
         CommandDispatcher dispatcher = dispatcher(dir);
         String first = dispatcher.dispatch(null, "/preset office apply");
-        assertTrue(first, first.contains("实际修改 10 项"));
+        assertTrue(first, first.contains("实际修改 11 项"));
         assertFalse("已经等于目标值的 cost.ledger.enabled 不应列为本次修改项", first.contains("\n  cost.ledger.enabled →"));
 
         byte[] c1 = Files.readAllBytes(dir.resolve("config.properties"));
@@ -182,6 +184,7 @@ public class OfficePresetCommandTest {
         String afterReset = new String(Files.readAllBytes(dir.resolve("config.properties")), StandardCharsets.UTF_8);
         assertFalse(afterReset, afterReset.contains("context.toolBudget"));
         assertFalse(afterReset, afterReset.contains("context.toolExternalize"));
+        assertFalse(afterReset, afterReset.contains("tools.orderedConcurrency.enabled"));
     }
 
     /** 组合 A P0-3：预算键原本就存在（值不是目标值）时，preview 显示当前值 → 目标值，apply 原地替换，reset 字节级还原 */
@@ -210,14 +213,15 @@ public class OfficePresetCommandTest {
         assertTrue(preview, preview.contains("context.toolBudget.singleMaxChars：20000 → 12000"));
         assertTrue(preview, preview.contains("context.toolBudget.batchMaxChars：200000 → 60000"));
         assertTrue(preview, preview.contains("context.toolExternalize.enabled：false → true"));
-        assertTrue(preview, preview.contains("只改以上 11 个白名单键"));
+        assertTrue(preview, preview.contains("只改以上 12 个白名单键"));
         assertTrue(preview, preview.contains("cost.ledger.enabled：true → true"));
+        assertTrue(preview, preview.contains("tools.orderedConcurrency.enabled：未配置（默认 false） → true"));
         assertFalse(preview, preview.contains("context.toolBudget.tier："));
         assertFalse(preview, preview.contains("microcompact.enabled："));
         assertArrayEquals(original.getBytes(StandardCharsets.UTF_8), Files.readAllBytes(dir.resolve("config.properties")));
 
         String applied = dispatcher.dispatch(null, "/preset office apply");
-        assertTrue(applied, applied.contains("实际修改 7 项"));   // 3 个 browser 项 + 4 个预算项；原有 4 项已是目标值
+        assertTrue(applied, applied.contains("实际修改 8 项"));   // 3 个 browser 项 + 4 个预算项 + 新加的只读并行调度项；原有 4 项已是目标值
         String config = new String(Files.readAllBytes(dir.resolve("config.properties")), StandardCharsets.UTF_8);
         assertTrue(config, config.contains("context.toolBudget.enabled=true\r\n"));
         assertTrue(config, config.contains("context.toolBudget.singleMaxChars=12000\r\n"));
@@ -235,20 +239,20 @@ public class OfficePresetCommandTest {
         assertArrayEquals(TOOLS_ORIGINAL.getBytes(StandardCharsets.UTF_8), Files.readAllBytes(dir.resolve("tools.json")));
     }
 
-    /** 条目数文案：用法与预览里的项数与白名单实际条数一致（组合 A P0-3 起 11 项） */
+    /** 条目数文案：用法与预览里的项数与白名单实际条数一致（组合 A P0-3 起 11 项，P1-3 起 12 项） */
     @Test public void usageAndPreviewStateTheWhitelistSize() throws Exception {
         Path dir = writeFixtures();
         String usage = OfficePreset.usage();
-        assertTrue(usage, usage.contains("只读预览 11 项"));
+        assertTrue(usage, usage.contains("只读预览 12 项"));
         assertTrue(usage, usage.contains("用法: /preset office [preview | apply | reset]"));
         String preview = dispatcher(dir).dispatch(null, "/preset office");
-        assertTrue(preview, preview.contains("只改以上 11 个白名单键"));
+        assertTrue(preview, preview.contains("只改以上 12 个白名单键"));
         int listed = 0;
         for (String line : preview.split("\n")) if (line.startsWith("  [")) listed++;
-        assertEquals("预览逐项列出全部白名单键", 11, listed);
+        assertEquals("预览逐项列出全部白名单键", 12, listed);
         for (String cmd : Arrays.asList("/preset bogus", "/preset office bogus")) {
             String r = dispatcher(dir).dispatch(null, cmd);
-            assertTrue(cmd + " -> " + r, r.contains("只读预览 11 项"));
+            assertTrue(cmd + " -> " + r, r.contains("只读预览 12 项"));
         }
     }
 
