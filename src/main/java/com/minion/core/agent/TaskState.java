@@ -618,7 +618,7 @@ public final class TaskState {
     public synchronized boolean reviewChild(String childId) {
         Child target=child(childId);
         if(target==null||!id.equals(target.taskId)) return false;
-        boolean returned="returned_needs_review".equals(target.status);
+        boolean returned="returned_needs_review".equals(target.status)||"partial_needs_review".equals(target.status);
         boolean failedTakeover=target.coordinatedStep==null
                 && ("failed_or_interrupted".equals(target.status)||"failed".equals(target.status));
         if(!returned&&!failedTakeover) return false;
@@ -643,7 +643,7 @@ public final class TaskState {
         return true;
     }
     public synchronized boolean hasPendingChildReviews() {
-        for(Child c:children) if(id!=null&&id.equals(c.taskId)&&"returned_needs_review".equals(c.status)) return true;
+        for(Child c:children) if(id!=null&&id.equals(c.taskId)&&("returned_needs_review".equals(c.status)||"partial_needs_review".equals(c.status))) return true;
         return false;
     }
     public synchronized void recordEvidence(String scope,String tool,boolean ok,String output,FileEvidence file) {

@@ -326,7 +326,7 @@ final class ChildOrchestrationFacade {
         Object ticket = job.ledgerTicket;
         if (ticket != null) {   // W13：账本里记下它怎么结束的（用户停的记“已取消”，不当成失败）
             TaskState.Child child = agentLoop.session.taskState.child(job.childId);
-            boolean returned = child != null && "returned_needs_review".equals(child.status);
+            boolean returned = child != null && ("returned_needs_review".equals(child.status)||"partial_needs_review".equals(child.status));
             agentLoop.finishBackgroundWork(ticket, job.cancelled.get() ? com.minion.core.tools.BackgroundWorkLedger.CANCELLED
                     : returned ? com.minion.core.tools.BackgroundWorkLedger.COMPLETED : com.minion.core.tools.BackgroundWorkLedger.FAILED,
                     child == null ? null : child.transcript,
@@ -1018,7 +1018,8 @@ final class ChildOrchestrationFacade {
             owner[0]=new ChildTaskHost(java.nio.file.Paths.get(agentLoop.workspace.workDir()),agentLoop.session.id,agentLoop.session.taskState,
                     Math.max(1,Math.min(16,agentLoop.childConcurrency)),
                     (assignment,cancellation)->executeCoordinatedChild(owner[0],assignment,cancellation),agentLoop::persistSession,
-                    this::wakeBackgroundWaiters,com.minion.core.agent.ChildOrchestrationFacade.this::structuredArtifacts);
+                    this::wakeBackgroundWaiters,com.minion.core.agent.ChildOrchestrationFacade.this::structuredArtifacts,
+                    com.minion.core.agent.ChildOrchestrationFacade.this::partialResults);
             agentLoop.childHost=owner[0];
         }return agentLoop.childHost;
     }
@@ -1313,6 +1314,8 @@ final class ChildOrchestrationFacade {
 
     /** 开关 agent.structuredArtifacts.enabled（默认开）：每个子任务返回时现读；关闭时不找清单、不登记、摘要与以前完全一样。 */
     private boolean structuredArtifacts(){return agentLoop.confirmGate==null||agentLoop.confirmGate.config()==null||agentLoop.confirmGate.config().structuredArtifactsEnabled();}
+    /** 开关 agent.partialResults.enabled（默认开）：子Agent在成果清单里自报 partial 时，结果记为“部分返回待复核”而不是“已返回待复核” */
+    private boolean partialResults(){return agentLoop.confirmGate==null||agentLoop.confirmGate.config()==null||agentLoop.confirmGate.config().partialResultsEnabled();}
 
     /** 子任务自己写出的成果清单：文件名以 .manifest.json 结尾、且确实在它改动的文件里才算；找不到就按纯摘要返回。 */
     private void noteChildArtifact(ChildTaskCoordinator.Record record,String childId,ChildTaskCoordinator.Outcome outcome,
@@ -1325,6 +1328,7 @@ final class ChildOrchestrationFacade {
         outcome.artifactManifestPath=manifestPath;
         ChildArtifactValidator.Result checked=ChildArtifactValidator.validate(java.nio.file.Paths.get(agentLoop.workspace.workDir()).toAbsolutePath().normalize(),
                 record.taskId,record.assignment.stepId,childId,record.attempt,executionRoot,evidence,manifestPath);
+        if(checked.accepted()&&"partial".equals(checked.manifest.status)&&partialResults())outcome.partial=true;
         childArtifacts.put(childId,new ChildArtifactNote(new ArrayList<String>(evidence),checked));
         // 子任务卡片明细按 TaskState 里的子任务记录刷新：摘要记在子任务上，返回后仍能看到（DONE 之后再发事件会另开一张卡片）
         try{agentLoop.session.taskState.setChildArtifactSummary(childId,ChildResultPresenter.line(checked.manifest,checked.problem));}catch(RuntimeException ignored){/* 展示失败不影响返回 */ }

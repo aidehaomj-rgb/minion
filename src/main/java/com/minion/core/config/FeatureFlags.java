@@ -214,6 +214,7 @@ public final class FeatureFlags {
             // ===== 2026-12-29 2.4.45 B1：子任务结构化成果清单（核对后登记，无新按钮） =====
             // 每个子任务返回时现读配置，所以是「立即」
             {"agent.structuredArtifacts.enabled", "true", "2.4.45", "立即", false},
+            {"agent.partialResults.enabled", "true", "2.4.45", "立即", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

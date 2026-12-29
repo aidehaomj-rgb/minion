@@ -39,6 +39,7 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
         public String artifactManifestPath;
         /** 部分返回（B2）：仍有真实证据，等待主Agent决定接受不完整范围还是按失败处理 */
         public boolean partial;
+        public static Outcome partial(String summary,String report,List<String> paths){Outcome o=returned(summary,report,paths);o.partial=true;return o;}
         public static Outcome returned(String summary,String report,List<String> paths){Outcome o=new Outcome();o.success=true;o.summary=summary;o.acceptanceReport=report;o.evidencePaths=new ArrayList<String>(paths);return o;}
         public static Outcome failed(String reason){Outcome o=new Outcome();o.summary=reason;return o;}
     }
@@ -48,6 +49,8 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
         public String resolvedTier="inherit", resolvedModelName;
         public long revision, submittedAt, startedAt, finishedAt;
         public int attempt=1;
+        /** 部分返回（B2）：partial=本次返回不完整；partialAccepted=主Agent已明确接受不完整范围（不是完整成功） */
+        public boolean partial, partialAccepted;
         /** 排队原因是写租约被别的同范围子任务占着（另一个会话或旧 attempt）：child_status 据此告诉主 Agent 在等谁 */
         public boolean leaseWait;
         public Outcome outcome;
@@ -63,6 +66,8 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     public static final class Attempt {
         public int number;
         public String childId,status,error,executionRoot;
+        public boolean partial, partialAccepted;
+        public ChildArtifactManifest artifactManifest;public String artifactProblem;
         public Outcome outcome;
         public ChildTaskIsolation.Record isolation;
         public List<FileEvidence> evidence,mergedFiles;
@@ -101,6 +106,8 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     private final Runnable externalWake;
     private final java.util.function.BooleanSupplier structuredArtifacts;
     private boolean structuredArtifactsOn(){return structuredArtifacts==null||structuredArtifacts.getAsBoolean();}
+    private final java.util.function.BooleanSupplier partialResults;
+    private boolean partialResultsOn(){return partialResults==null||partialResults.getAsBoolean();}
     private final Gson gson=new Gson();
     private final Map<String,Record> records=new LinkedHashMap<String,Record>();
     private final Map<String,Running> running=new HashMap<String,Running>();
@@ -115,15 +122,16 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     private long dirtyDueAt;
 
     public ChildTaskCoordinator(Path root,String taskId,long revision,int maxConcurrency,Runner runner)throws IOException{
-        this(root,taskId,revision,maxConcurrency,runner,null,null);
+        this(root,taskId,revision,maxConcurrency,runner,null,null,null);
     }
     public ChildTaskCoordinator(Path root,String taskId,long revision,int maxConcurrency,Runner runner,Runnable externalWake)throws IOException{
-        this(root,taskId,revision,maxConcurrency,runner,externalWake,null);
+        this(root,taskId,revision,maxConcurrency,runner,externalWake,null,null);
     }
-    /** @param structuredArtifacts 开关 agent.structuredArtifacts.enabled；null 表示开启（旧构造器的默认值） */
+    /** @param structuredArtifacts 开关 agent.structuredArtifacts.enabled；null 表示开启（旧构造器的默认值）
+     *  @param partialResults 开关 agent.partialResults.enabled；null 表示开启，关闭时部分返回按未完成（失败）处理 */
     public ChildTaskCoordinator(Path root,String taskId,long revision,int maxConcurrency,Runner runner,Runnable externalWake,
-                                java.util.function.BooleanSupplier structuredArtifacts)throws IOException{
-        this.structuredArtifacts=structuredArtifacts;
+                                java.util.function.BooleanSupplier structuredArtifacts,java.util.function.BooleanSupplier partialResults)throws IOException{
+        this.structuredArtifacts=structuredArtifacts;this.partialResults=partialResults;
         this.root=root.toRealPath();this.taskId=required(taskId,"taskId");this.revision=revision;
         if(revision<1||maxConcurrency<1||maxConcurrency>16)throw new IllegalArgumentException("revision/concurrency非法（1..16）");
         this.maximum=maxConcurrency;this.capacity=maxConcurrency;this.runner=Objects.requireNonNull(runner);
@@ -269,6 +277,8 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
             // 结构化成果清单只做核对与登记：清单不合规不影响“子任务已返回、待主Agent按证据复核”的结论
             if(structuredArtifactsOn()&&outcome.artifactManifestPath!=null)
                 artifact=ChildArtifactValidator.validate(root,current.taskId,step,current.childId,attempt,current.executionRoot,outcome.evidencePaths,outcome.artifactManifestPath);
+            // 部分返回的证据照常走上面的路径/大小/哈希核对；开关关闭时不保留部分结果，回到“没完整返回即失败”
+            if(outcome.partial&&!partialResultsOn())throw new IOException("子Agent部分返回，按未完成处理（agent.partialResults.enabled=false）: "+outcome.summary);
         }catch(InterruptedException e){Thread.currentThread().interrupt();error=e;}catch(Throwable e){error=e;}
         finally{synchronized(this){
             Record r=records.get(step);
@@ -276,7 +286,7 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
             if(r!=null&&r.attempt==attempt&&"running".equals(r.status)){
                 r.finishedAt=System.currentTimeMillis();r.outcome=outcome==null?null:copy(outcome,Outcome.class);
                 if(error!=null){r.status="failed";r.error=error.getClass().getSimpleName()+": "+error.getMessage();}
-                else{r.status="returned_needs_review";r.evidence=evidence;
+                else{r.status=outcome.partial?"partial_needs_review":"returned_needs_review";r.partial=outcome.partial;r.evidence=evidence;
                     if(artifact!=null){r.artifactManifest=artifact.manifest;r.artifactProblem=artifact.problem;}}
             }
             running.remove(step);release(active.lease);
@@ -288,12 +298,17 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     private static boolean accepted(Record r){return r.assignment.requiresMerge?"validated".equals(r.status):"reviewed".equals(r.status)||"validated".equals(r.status);}
     /** 只供主 Agent 宿主调用，不注册给子 Agent；receiptIds 应来自本任务成功 Evidence.id。 */
     public synchronized Record reviewFromParent(String stepId,int attempt,String report,List<String> receiptIds)throws Exception{
-        ensureOpen();Record r=expected(stepId,attempt,"returned_needs_review");required(report,"主Agent复核报告");checkReceipts(receiptIds);verify(r.evidence);
+        ensureOpen();required(report,"主Agent复核报告");
+        // 部分返回只能被“接受不完整范围”，记录里始终保留 partial=true，不会被改写成完整成功
+        boolean partial=records.get(stepId)!=null&&records.get(stepId).attempt==attempt&&"partial_needs_review".equals(records.get(stepId).status);
+        Record r=partial?records.get(stepId):expected(stepId,attempt,"returned_needs_review");checkReceipts(receiptIds);verify(r.evidence);
         if(r.isolation!=null)r.isolation=new ChildTaskIsolation(root).reviewFromParent(r.isolation,report);
-        r.parentReview=report;r.reviewReceiptIds=new ArrayList<String>(receiptIds);r.status="reviewed";persist();return copy(r,Record.class);
+        r.parentReview=partial?"[已接受不完整范围] "+report:report;r.partialAccepted=partial;r.reviewReceiptIds=new ArrayList<String>(receiptIds);r.status="reviewed";persist();return copy(r,Record.class);
     }
     public synchronized Record rejectFromParent(String stepId,int attempt,String reason)throws Exception{
-        ensureOpen();Record r=expected(stepId,attempt,"returned_needs_review");r.status="failed";r.error=required(reason,"拒绝原因");persist();return copy(r,Record.class);
+        ensureOpen();Record r=records.get(stepId);
+        if(r==null||r.attempt!=attempt||!("returned_needs_review".equals(r.status)||"partial_needs_review".equals(r.status)))throw new IOException("过期step/attempt或状态不符: "+(r==null?null:r.status));
+        r.status="failed";r.error=required(reason,"拒绝原因");persist();tick();return copy(r,Record.class);
     }
     public synchronized Record markMerged(String stepId,int attempt,List<String> mergedPaths)throws Exception{
         ensureOpen();Record r=expected(stepId,attempt,"reviewed");if(!r.assignment.requiresMerge)throw new IOException("该任务没有登记合并契约");
@@ -313,10 +328,11 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
         if(running.containsKey(stepId))throw new IOException("旧执行线程尚未退出（已超时/已请求取消），它仍占着并发名额与写租约；请先 child_wait 等它退出再重试，不要原样重派同一范围");
         required(reason,"重试依据");if(r.attempt>=32)throw new IOException("同一分工手动重试已达32次，请重新检查任务范围/服务状态");
         Attempt prior=new Attempt();prior.number=r.attempt;prior.childId=r.childId;prior.status=r.status;prior.error=r.error;
-        prior.executionRoot=r.executionRoot;prior.isolation=r.isolation;prior.outcome=r.outcome;
+        prior.executionRoot=r.executionRoot;prior.isolation=r.isolation;prior.outcome=r.outcome;prior.partial=r.partial;prior.partialAccepted=r.partialAccepted;prior.artifactManifest=r.artifactManifest;prior.artifactProblem=r.artifactProblem;
         prior.evidence=r.evidence;prior.mergedFiles=r.mergedFiles;prior.reviewReceiptIds=r.reviewReceiptIds;prior.validationReceiptIds=r.validationReceiptIds;
         if(r.previousAttempts==null)r.previousAttempts=new ArrayList<Attempt>();r.previousAttempts.add(copy(prior,Attempt.class));
         r.attempt++;r.status="queued";r.error=null;r.outcome=null;r.parentReview=null;r.submittedAt=System.currentTimeMillis();r.startedAt=0;r.finishedAt=0;
+        r.partial=false;r.partialAccepted=false;r.artifactManifest=null;r.artifactProblem=null;
         r.childId=null;r.executionRoot=null;r.isolation=null;r.evidence=new ArrayList<FileEvidence>();r.mergedFiles=new ArrayList<FileEvidence>();
         r.reviewReceiptIds=new ArrayList<String>();r.validationReceiptIds=new ArrayList<String>();persist();return copy(r,Record.class);
     }
@@ -376,7 +392,7 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     public synchronized int maximum()throws Exception{ensureOpen();return maximum;}
     public synchronized void setCapacity(int available)throws Exception{ensureOpen();if(available<0||available>maximum)throw new IllegalArgumentException("容量越界");capacity=available;signalWaiters();}
     public synchronized void cancel(String stepId,String reason)throws Exception{ensureOpen();Record r=records.get(stepId);if(r==null)throw new IOException("step不存在");
-        if(!("queued".equals(r.status)||"running".equals(r.status)||"returned_needs_review".equals(r.status)))
+        if(!("queued".equals(r.status)||"running".equals(r.status)||"returned_needs_review".equals(r.status)||"partial_needs_review".equals(r.status)))
             throw new IOException("子任务 "+stepId+" 已是终态 ["+r.status+"]，child_cancel 没有改变任何东西；要放弃它请用 child_dismiss，要重跑请用 child_retry");
         stop(r,"cancelled",required(reason,"取消原因"));tick();persist();}
     /** 取消所有还在排队/运行的子任务。已返回待复核的结果不作废：线程已退出、产物已到手，主 Agent 仍可 child_review（主流 Agent 的 TaskStop 也只停运行中的）。 */
@@ -416,7 +432,7 @@ public final class ChildTaskCoordinator implements AutoCloseable, TaskTool.Dispa
     /** 新实例恢复；运行中的旧任务统一转复核，并暂停调度直到宿主确认旧进程静止。 */
     public synchronized void restore(Snapshot snapshot)throws Exception{
         ensureOpen();if(!records.isEmpty()||snapshot==null||snapshot.version!=1||snapshot.records==null||snapshot.records.size()>1024||!taskId.equals(snapshot.taskId)||revision!=snapshot.revision||!root.toString().equals(snapshot.workspace))throw new IOException("协调快照版本/任务/修订/工作区不匹配");
-        Map<String,Record> next=new LinkedHashMap<String,Record>();for(Record original:snapshot.records){Record r=copy(original,Record.class);validate(r.assignment);if(!taskId.equals(r.taskId)||r.revision!=revision||r.attempt<1||!Arrays.asList("queued","running","returned_needs_review","reviewed","failed","cancelled","timed_out","interrupted_needs_review","merged_needs_validation","validated").contains(r.status)||next.put(r.assignment.stepId,r)!=null)throw new IOException("协调快照重复/跨任务/状态非法");if("running".equals(r.status)){r.status="interrupted_needs_review";r.error="重启时运行状态不明，不自动重放";
+        Map<String,Record> next=new LinkedHashMap<String,Record>();for(Record original:snapshot.records){Record r=copy(original,Record.class);validate(r.assignment);if(!taskId.equals(r.taskId)||r.revision!=revision||r.attempt<1||!Arrays.asList("queued","running","returned_needs_review","partial_needs_review","reviewed","failed","cancelled","timed_out","interrupted_needs_review","merged_needs_validation","validated").contains(r.status)||next.put(r.assignment.stepId,r)!=null)throw new IOException("协调快照重复/跨任务/状态非法");if("running".equals(r.status)){r.status="interrupted_needs_review";r.error="重启时运行状态不明，不自动重放";
             // worktree 登记也停在 running 的话 remove() 永远拒绝，这个 worktree 就再也清不掉：旧进程已不在，登记同步转为“已失败待复核”
             if(r.isolation!=null)try{r.isolation=new ChildTaskIsolation(root).recoverQuiescentFromParent(r.isolation,"重启时运行状态不明，不自动重放");}catch(Exception ignored){}}}
         validateGraph(next);validateScopes(next);records.putAll(next);recoveryHold=true;persist();

@@ -112,7 +112,7 @@ public final class TaskBoardModel {
             return OUTCOME_UNKNOWN;   // unknown 以及没见过的
         }
         if ("completed".equals(lower) || "reviewed".equals(lower) || "validated".equals(lower)) return OUTCOME_COMPLETED;
-        if ("returned_needs_review".equals(lower) || "merged_needs_validation".equals(lower)) return OUTCOME_NEEDS_REVIEW;
+        if ("returned_needs_review".equals(lower) || "partial_needs_review".equals(lower) || "merged_needs_validation".equals(lower)) return OUTCOME_NEEDS_REVIEW;
         if ("pending".equals(lower) || "queued".equals(lower)) return OUTCOME_PENDING;
         if ("running".equals(lower) || "verifying".equals(lower) || "retrying".equals(lower)) return OUTCOME_IN_PROGRESS;
         if ("blocked".equals(lower) || "paused".equals(lower) || "waiting_user".equals(lower)

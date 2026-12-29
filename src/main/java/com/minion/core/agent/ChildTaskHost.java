@@ -12,7 +12,7 @@ import java.util.*;
  * No model, filesystem scan, timer or restored job is started until a structured task is requested. */
 public final class ChildTaskHost implements AutoCloseable {
     /** 子任务的终态：状态同步时不能被旧快照里的 running / queued 拉回去 */
-    private static final List<String> FINISHED=Arrays.asList("returned_needs_review","failed_or_interrupted","failed","cancelled");
+    private static final List<String> FINISHED=Arrays.asList("returned_needs_review","partial_needs_review","failed_or_interrupted","failed","cancelled");
     private final TaskState state;
     private final Path root;
     private final String sessionId;
@@ -25,18 +25,19 @@ public final class ChildTaskHost implements AutoCloseable {
 
     public ChildTaskHost(Path root,String sessionId,TaskState state,int capacity,
                          ChildTaskCoordinator.Runner runner,Runnable save)throws Exception {
-        this(root,sessionId,state,capacity,runner,save,null,null);
+        this(root,sessionId,state,capacity,runner,save,null,null,null);
     }
     public ChildTaskHost(Path root,String sessionId,TaskState state,int capacity,
                          ChildTaskCoordinator.Runner runner,Runnable save,Runnable externalWake)throws Exception {
-        this(root,sessionId,state,capacity,runner,save,externalWake,null);
+        this(root,sessionId,state,capacity,runner,save,externalWake,null,null);
     }
-    /** @param structuredArtifacts 开关 agent.structuredArtifacts.enabled；null 表示开启 */
+    /** @param structuredArtifacts 开关 agent.structuredArtifacts.enabled；null 表示开启
+     *  @param partialResults 开关 agent.partialResults.enabled；null 表示开启 */
     public ChildTaskHost(Path root,String sessionId,TaskState state,int capacity,
                          ChildTaskCoordinator.Runner runner,Runnable save,Runnable externalWake,
-                         java.util.function.BooleanSupplier structuredArtifacts)throws Exception {
+                         java.util.function.BooleanSupplier structuredArtifacts,java.util.function.BooleanSupplier partialResults)throws Exception {
         this.state=state;this.taskId=state.id;this.revision=state.revision();this.save=save;this.root=root;this.sessionId=sessionId;
-        coordinator=new ChildTaskCoordinator(root,taskId,revision,capacity,runner,externalWake,structuredArtifacts);
+        coordinator=new ChildTaskCoordinator(root,taskId,revision,capacity,runner,externalWake,structuredArtifacts,partialResults);
         Path journal=root.resolve(".minion/child-coordination").resolve(component(sessionId))
                 .resolve(component(taskId)+"-r"+revision+".json");
         try{if(Files.exists(journal)){coordinator.restoreFromFile(journal);recovered=true;}else coordinator.journal(journal);}
@@ -155,6 +156,7 @@ public final class ChildTaskHost implements AutoCloseable {
             }
             if(r.outcome!=null){item.addProperty("summary",clip(r.outcome.summary,2000));item.addProperty("acceptanceReport",clip(r.outcome.acceptanceReport,2000));item.add("evidencePaths",gson.toJsonTree(r.outcome.evidencePaths));}
             String artifactSummary=ChildResultPresenter.line(r);if(artifactSummary!=null)item.addProperty("artifactSummary",artifactSummary);
+            if(r.partial){item.addProperty("partial",true);item.addProperty("partialAccepted",r.partialAccepted);}
             records.add(item);
         }out.add("records",records);out.addProperty("nextOffset",end);return out;
     }
@@ -162,6 +164,7 @@ public final class ChildTaskHost implements AutoCloseable {
     private String attentionHint(ChildTaskCoordinator.Record r){
         String step=r.assignment.stepId,status=r.status;
         if("returned_needs_review".equals(status))return step+" 已返回待复核：实际 Read 证据文件后 child_review(stepId="+step+",attempt="+r.attempt+",receiptIds=…,note=…)";
+        if("partial_needs_review".equals(status))return step+" 已部分返回待复核（成果不完整，下游未放行也未取消）：实际 Read 证据并核对不完整范围后 child_review(stepId="+step+",attempt="+r.attempt+",receiptIds=…,note=写明接受的是哪部分不完整范围) 接受，或 child_reject(stepId="+step+",attempt="+r.attempt+",reason=…) 按失败处理";
         if("merged_needs_validation".equals(status))return step+" 已合并待联合验证";
         if(Arrays.asList("failed","timed_out","interrupted_needs_review").contains(status))
             return step+" ["+status+"] "+clip(r.error,200)+"："+(coordinator.executionAlive(step)?"旧执行线程尚未退出，先 child_wait 等它退出；":"")
@@ -212,7 +215,7 @@ public final class ChildTaskHost implements AutoCloseable {
             // A result needing parent review wakes the parent immediately. Old reviewed/validated
             // records do not disable waiting for a newer concurrent batch.
             if(r.assignment.requiresMerge&&"reviewed".equals(r.status))return false;
-            if(Arrays.asList("returned_needs_review","failed","timed_out",
+            if(Arrays.asList("returned_needs_review","partial_needs_review","failed","timed_out",
                     "interrupted_needs_review","merged_needs_validation").contains(r.status))return false;
             if("running".equals(r.status))pending=true;
             if("queued".equals(r.status)&&coordinator.capacity()>0&&dependenciesReady(r,byId))pending=true;
@@ -339,7 +342,7 @@ public final class ChildTaskHost implements AutoCloseable {
         List<ChildTaskCoordinator.Record> records=coordinator.snapshot().records;
         StringBuilder out=new StringBuilder();int lines=0,omitted=0;
         for(ChildTaskCoordinator.Record r:records){
-            boolean terminal=Arrays.asList("returned_needs_review","reviewed","merged_needs_validation","validated","validation_failed",
+            boolean terminal=Arrays.asList("returned_needs_review","partial_needs_review","reviewed","merged_needs_validation","validated","validation_failed",
                     "failed","timed_out","interrupted_needs_review","cancelled","failed_needs_review").contains(r.status==null?"":r.status);
             boolean hasOutcome=r.outcome!=null&&r.outcome.summary!=null&&!r.outcome.summary.trim().isEmpty();
             if(!terminal&&!hasOutcome)continue;

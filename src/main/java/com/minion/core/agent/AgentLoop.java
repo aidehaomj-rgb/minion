@@ -1232,6 +1232,7 @@ public class AgentLoop {
         String text="[后台子Agent返回] childId="+job.childId+" mode="+job.mode+" 状态="
                 +(child==null||child.status==null?"":child.status)+"\n"+clipNotice(result)
                 +(artifactLine==null?"":"\n[成果出处] "+artifactLine+"\n")
+                +(child!=null&&"partial_needs_review".equals(child.status)?"\n[部分返回] 成果不完整：核对不完整范围后 child_review 接受（note 写明已接受不完整范围），或 child_reject 按失败处理。\n":"")
                 +"\n请实际核对后用 AgentControl review(childId,note) 复核；子Agent自报不是核验事实。";
         try{
             if(childNotifications!=null){

@@ -271,6 +271,7 @@ public final class TaskStrip extends VBox {
         if (s == null) return "";
         if ("running".equals(s) || "RUNNING".equals(s)) return "运行中";
         if ("returned_needs_review".equals(s)) return "待复核";
+        if ("partial_needs_review".equals(s)) return "部分待复核";
         if ("completed".equals(s) || "COMPLETED".equals(s)) return "已完成";
         if ("cancelled".equals(s) || "CANCELLED".equals(s)) return "已取消";
         if ("failed_or_interrupted".equals(s)) return "失败/中断";

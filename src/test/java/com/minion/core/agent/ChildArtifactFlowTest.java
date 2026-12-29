@@ -90,7 +90,7 @@ public class ChildArtifactFlowTest {
         site="east";assertTrue(submit(task("east","east")));
         await("east","returned_needs_review");
         site="west";assertTrue(submit(task("west","west")));
-        JsonObject east=await("east","returned_needs_review"),west=await("west","returned_needs_review");
+        JsonObject east=await("east","returned_needs_review"),west=await("west","partial_needs_review");
 
         String eastChild=east.get("childId").getAsString(),westChild=west.get("childId").getAsString();
         assertEquals("portal-east · table · 2 行 · complete · "+eastChild+"/1",east.get("artifactSummary").getAsString());
@@ -103,6 +103,8 @@ public class ChildArtifactFlowTest {
         assertNotEquals(e.artifactManifest.queryDigest,w.artifactManifest.queryDigest);
         assertEquals(eastChild,e.artifactManifest.childId);assertEquals(westChild,w.artifactManifest.childId);
         assertEquals(1,e.artifactManifest.attempt);assertEquals("east",e.artifactManifest.stepId);
+        // 清单自报 partial 的站点是部分返回（B2），完整的那个不是
+        assertFalse(e.partial);assertTrue(w.partial);assertFalse(w.partialAccepted);assertTrue(west.get("partial").getAsBoolean());
         assertNull(e.artifactProblem);assertNull(w.artifactProblem);
         assertTrue(e.outcome.summary,e.outcome.summary.contains("已导出 east"));
 
