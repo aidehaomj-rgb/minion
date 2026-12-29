@@ -56,6 +56,7 @@ final class SessionLifecycle {
         ChildTaskHost host=agentLoop.childHost;if(host!=null){host.cancelAll("主会话切换模型，旧子任务不跨模型继续");host.close();agentLoop.retiredChildHosts.add(host);agentLoop.childHost=null;}
         agentLoop.advanceExecutionGeneration();
         agentLoop.llm = llm;
+        agentLoop.applyReasoningEffortOverride();   // 组合 A P0-2：换客户端后沿用会话级的推理力度覆盖
     }
 
     public void setMessageCheckpointTracking(boolean enabled) {

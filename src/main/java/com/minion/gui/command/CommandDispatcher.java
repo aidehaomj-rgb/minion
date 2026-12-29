@@ -83,6 +83,15 @@ public class CommandDispatcher {
         return this;
     }
 
+    /** /effort [low|medium|high|xhigh|max|inherit]（组合 A P0-2）：本会话的推理力度覆盖（下一轮请求生效）。
+     *  参数原文传进去（空串 = 查看当前生效档位）；返回 null = 没接线，回到接线前的那句提示。 */
+    private volatile java.util.function.BiFunction<SessionHandle, String, String> effort = (h, argument) -> null;
+
+    public CommandDispatcher effort(java.util.function.BiFunction<SessionHandle, String, String> handler) {
+        this.effort = handler == null ? (h, argument) -> null : handler;
+        return this;
+    }
+
     private static final List<PluginCommand> NO_PLUGIN_COMMANDS = java.util.Collections.emptyList();
     /** §7.2 插件命令清单（已启用插件的 commands/*.md）；每次分发时取，/plugin reload 之后立即跟着变 */
     private volatile java.util.function.Supplier<List<PluginCommand>> pluginCommands = () -> NO_PLUGIN_COMMANDS;
@@ -314,7 +323,7 @@ public class CommandDispatcher {
         if ("/auto".equals(cmd) || "/自动审批".equals(cmd)) return permissionText("auto");
         if ("/full".equals(cmd) || "/完全授权".equals(cmd)) return permissionText("full");
         if ("/default".equals(cmd) || "/逐次确认".equals(cmd)) return permissionText("default");
-        if ("/effort".equals(cmd)) return "推理力度切换：请在设置窗口（模型配置）调整 model.reasoningEffort\n当前: " + (h.loop != null ? h.session.modelName : "未知");
+        if ("/effort".equals(cmd)) return effortText(h, input);
         if ("/status".equals(cmd) || "/状态".equals(cmd)) return statusText(h);
         // 2.4.44 M2-4：不带参数的 /vim 是开关，会话层直接翻转；走到这里的给一句与实际行为一致的说明
         if ("/vim".equals(cmd)) return "Vim 模式：/vim 是开关，不带参数，再输一次 /vim 开启或关闭。开启后先是 NORMAL，按 i 进入插入模式输入，Esc 回到 NORMAL；NORMAL 下 ← →（或 h l）移动光标，Home / End（或 0 / $）到行首、行尾";
@@ -554,6 +563,18 @@ public class CommandDispatcher {
         return "旁支提问请使用 task 工具（mode=explore）或 AgentControl side_query：\n/btw 的独立通道随 §8.1 接线";
     }
 
+    /**
+     * /effort（组合 A P0-2）。接了线就走 {@link #effort}：不带参数看当前生效档位，
+     * 带档位只写本会话的下一轮覆盖（不写全局模型配置、不打断在途的流）。没接线时与接线前逐字一致。
+     */
+    private String effortText(SessionHandle h, String input) {
+        java.util.function.BiFunction<SessionHandle, String, String> handler = effort;
+        String answer = handler == null ? null : handler.apply(h, arguments(input));
+        if (answer != null) return answer;
+        return "推理力度切换：请在设置窗口（模型配置）调整 model.reasoningEffort\n当前: "
+                + (h != null && h.loop != null ? h.session.modelName : "未知");
+    }
+
     private String commitText(String[] parts) {
         return "Git 提交：请使用 Git 工具（stage → commit）\n"
                 + "归因（attribution.commit 默认 true）自动追加 Generated with Minion + Co-Authored-By";
@@ -596,6 +617,7 @@ public class CommandDispatcher {
                 + "/batch <流程> <输入表>  批量作业：按行跑同一个可复用流程（status <批次id> 看进度、stop <批次id> 停、resume <批次id> <流程> <输入表> 只跑没跑过的行；开跑前确认一次）\n"
                 + "/compact         立即压缩上下文\n"
                 + "/btw <旁支问题>  旁路只读问答：不打断主线，答案稍后显示在这里（不写进主对话历史）\n"
+                + "/effort [low|medium|high|xhigh|max|inherit]  本会话推理力度：下一轮请求生效；不带参数 = 查看当前生效档位\n"
                 + "/diagnostics [export]  运行环境诊断/导出报告\n"
                 + "/logs [行数|export|metrics|metrics-export]  查看/导出脱敏日志与本地指标\n"
                 + "/update          检查离线更新包与备份\n"

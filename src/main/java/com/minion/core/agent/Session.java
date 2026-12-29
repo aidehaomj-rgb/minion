@@ -27,6 +27,9 @@ public class Session {
     public volatile String subAgentModelName;
     /** §1.3 模型降级 override：主模型连续过载降级后本会话沿用该模型（/model 手动切换时清除）；null=无 */
     public volatile String modelOverride;
+    /** 组合 A P0-2：/effort 写入的会话级推理力度覆盖（下一轮请求生效；null=继承模型配置）。
+     *  transient：只在内存里，不落会话文件，也不改全局模型配置。 */
+    public transient volatile String reasoningEffortOverride;
     public volatile String subAgentMode="worker";
     public volatile String subAgentTools="";
     public volatile String contextProfile="balanced";

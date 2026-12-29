@@ -42,7 +42,7 @@ public final class ModelErrorAdvisor {
             if (!advice.isEmpty()) return advice;
             return httpCode == 413 && !lower.trim().isEmpty() ? CONTEXT_ADVICE : "";
         }
-        if (httpCode == 429) return rateLimitAdvice(lower);
+        if (httpCode == 429) return rateLimitAdvice(body);
         if (httpCode == 401 || httpCode == 403) return AUTH_ADVICE;
         return "";
     }
@@ -63,10 +63,14 @@ public final class ModelErrorAdvisor {
                 || lower.contains("exceed") || lower.contains("maximum") || lower.contains("too many"));
     }
 
-    private static String rateLimitAdvice(String lower) {
-        if (containsAny(lower, "quota", "insufficient", "balance", "余额")) return QUOTA_ADVICE;
-        if (containsAny(lower, "rate", "concurrency", "parallel", "rpm", "tpm")) return RATE_ADVICE;
-        return GENERIC_RATE_LIMIT_ADVICE;
+    /** 429 的建议：与 {@link LlmException#failureClass} 共用 {@link ModelFailureClass} 的同一个判定
+     *  （响应体先脱敏再分类）。分类结果与接线前逐字一致：额度 → 额度建议；限流 → 限流建议；都不沾 → 通用那句。 */
+    private static String rateLimitAdvice(String body) {
+        switch (ModelFailureClass.classifyRateLimit(body)) {
+            case QUOTA: return QUOTA_ADVICE;
+            case RATE: return RATE_ADVICE;
+            default: return GENERIC_RATE_LIMIT_ADVICE;
+        }
     }
 
     static String notFoundAdvice() {
@@ -87,7 +91,7 @@ public final class ModelErrorAdvisor {
     }
 
     static String rateLimitMessage(int httpCode, String body) {
-        String advice = rateLimitAdvice(lower(body));
+        String advice = rateLimitAdvice(body);
         return advice == GENERIC_RATE_LIMIT_ADVICE
                 ? advice + serverText(body) : "请求被限流（" + httpCode + "）：" + advice + serverText(body);
     }

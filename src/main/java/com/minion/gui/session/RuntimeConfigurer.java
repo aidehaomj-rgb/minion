@@ -123,6 +123,12 @@ final class RuntimeConfigurer {
         // §1.3 模型降级链（默认空=完全保持现状）；§1.2 retry.profile 已随 RuntimeFeatureSettings 写到会话
         loop.setModelFallback(manager.config.get("model.fallbackChain", ""),
                 next -> switchFallbackModel(loop, ctx, parent, next));
+        // 组合 A P0-2：额度/余额不足时是否允许按降级链自动换模型（默认 false：只给一句可读的话，绝不自动换模型）
+        loop.setQuotaFallbackEnabled(manager.config.quotaFallbackEnabled());
+        loop.setQuotaFallbackResolver(next -> {
+            ModelConfig mc = manager.modelsForCollaborator().get(next);
+            return mc == null ? null : mc.modelName;
+        });
         // §6.1 MINION.md 自动发现（默认关；projectMd 原行为不变）+ 附录 D.2 replica 布局
         // （setReplicaLayout 在 SystemPromptBuilder 构造处接线，见 AgentLoop 构造调用）
         if (manager.config.instructionsEnabled())

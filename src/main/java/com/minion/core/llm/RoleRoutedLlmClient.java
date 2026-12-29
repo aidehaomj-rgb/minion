@@ -128,6 +128,10 @@ public final class RoleRoutedLlmClient implements LlmClient {
         primary.setMaxTokensOverride(override);
         for (LlmClient client : clients.values()) client.setMaxTokensOverride(override);
     }
+    /** 组合 A P0-2：推理力度覆盖只给主对话客户端——标题 / 压缩 / 核验这些角色客户端沿用各自的模型配置 */
+    @Override public void setReasoningEffortOverride(String effort) {
+        primary.setReasoningEffortOverride(effort);
+    }
     @Override public void close() {
         List<LlmClient> snapshot;
         synchronized (creationLock) {

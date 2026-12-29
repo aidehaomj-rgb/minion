@@ -12,6 +12,9 @@ public class LlmException extends Exception {
     public final String body;
     /** 服务端 Retry-After 头折算的毫秒数（0=无/非法/超上限；重试延迟取其与策略延迟的较大值） */
     public final long retryAfterMs;
+    /** 失败分类（组合 A P0-2）：只读，由 {@link ModelFailureClass#classify(int, String)} 按状态码与响应体算出；
+     *  与 {@link ModelErrorAdvisor} 的限流建议共用同一个判定。额度不足（QUOTA）不进长重试。 */
+    public final ModelFailureClass.Kind failureClass;
 
     public LlmException(Type type, String message, boolean retryable) {
         this(type, message, retryable, 0, null);
@@ -28,7 +31,11 @@ public class LlmException extends Exception {
         this.httpCode = httpCode;
         this.body = body;
         this.retryAfterMs = retryAfterMs;
+        this.failureClass = ModelFailureClass.classify(httpCode, body);
     }
+
+    /** 失败分类的只读访问器（与字段同值；给按方法取值的调用方用） */
+    public ModelFailureClass.Kind failureClass() { return failureClass; }
 
     public static LlmException of(int httpCode, String body) {
         return of(httpCode, body, 0);
