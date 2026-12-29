@@ -4019,6 +4019,9 @@ public class BrowserSession {
     /** 页签 → 窗口对照表的当前内容（只读副本） */
     List<WindowBinding> windowBindings() { return windows.snapshot(); }
 
+    /** 调试连接现在通不通：只看状态，不连接，也不替调用方启动浏览器 */
+    boolean browserConnected() { return client.isConnected(); }
+
     /** 某个页签的暂停 / 不确定闩锁（规格 35 的 A2 阻断分类用）；页签为空看当前页签 */
     BrowserReliability reliabilityOn(String targetId) {
         Tab tab = cur();

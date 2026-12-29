@@ -615,6 +615,8 @@ public class BrowserActionTool implements Tool {
      * 动作失败后附一句阻断分类（规格 35 的 A2，browser.blockGuideEnabled 默认开）。只读：在动作落下的那个页签上探一次页面，和报错文字一起归类；
      * 不重试、不换路径、不扩权。已经带过分类的文字不动；写前被拒的（noSideEffect：站点策略、已经在等人工）也归类，
      * 这样登录页上被挡回的动作和 NeedsYou 标签都带着类别——页签已经停着时只补类别，不再改暂停原因。
+     * 只在调试连接已经通着的时候探页面：分类是只读的附带说明，不为它去连接（可能要启动 Chrome、附着模式下还会开一个页签）；
+     * 连接没通、或者失败来自发命令之前的静态预检（一步都没发）时，只按报错文字归类。
      * 认不出类别（unknown）时结果与原来逐字相同。认出人工验证 / 频控 / 权限时把那个页签停住等人，见 {@link BrowserReliability#stopForBlock}
      */
     ToolResult withBlockGuide(BrowserSession session, ToolResult out, String actualTarget, String actionTabId) {
@@ -622,8 +624,10 @@ public class BrowserActionTool implements Tool {
         if (out.output.contains(BrowserBlockGuide.MARK)) return out;
         String tabId = actualTarget != null && !actualTarget.isEmpty() ? actualTarget : actionTabId;
         JsonObject scene = null;
-        try { scene = session.onTab(tabId, () -> BrowserReliability.object(session.inspect(BrowserBlockGuide.sceneScript()))); }
-        catch (Exception noScene) { scene = null; }   // 页签关了 / 断开了：只按报错文字归类
+        if (session.browserConnected() && !refusedBeforeDispatch(out.output)) {
+            try { scene = session.onTab(tabId, () -> BrowserReliability.object(session.inspect(BrowserBlockGuide.sceneScript()))); }
+            catch (Exception noScene) { scene = null; }   // 页签关了 / 刚断开：只按报错文字归类
+        }
         BlockGuidance guidance = BrowserBlockGuide.classify(scene == null ? "" : BrowserReliability.text(scene, "url"), scene, out.output);
         if (BrowserBlockGuide.UNKNOWN.equals(guidance.code)) return out;
         session.reliabilityOn(tabId).stopForBlock(guidance);
@@ -640,6 +644,14 @@ public class BrowserActionTool implements Tool {
         } catch (RuntimeException notJson) { }
         return out.noSideEffect ? ToolResult.errorWithoutSideEffects(out.output + "\n" + guidance.line())
                 : ToolResult.error(out.output + "\n" + guidance.line());
+    }
+
+    /** batch / flow_run 的静态预检拒绝（报告里 precheck=true）：发命令之前就拒了，和页面当时什么样无关 */
+    private static boolean refusedBeforeDispatch(String output) {
+        try {
+            JsonElement parsed = new JsonParser().parseString(output);
+            return parsed.isJsonObject() && parsed.getAsJsonObject().has("precheck") && parsed.getAsJsonObject().get("precheck").getAsBoolean();
+        } catch (RuntimeException notJson) { return false; }
     }
 
     /** 回执是 JSON 对象时补上这次动作真正落在的页签（已经有 targetId 的不动；不是 JSON 对象的文字回执原样） */
