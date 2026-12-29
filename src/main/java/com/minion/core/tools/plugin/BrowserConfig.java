@@ -223,6 +223,12 @@ public class BrowserConfig {
     /** A1 虚拟滚动证据化采集（默认关）：true = paginate 带 virtualScroll=true 时按滚动批次按业务键去重采集；滚动会触发额外请求、各站点滚动语义不同，按任务显式开 */
     public boolean virtualScrollHarvest = false;
 
+    /** A2 独立窗口（默认关）：true = new_tab 带 newWindow=true 时才建独立 Chrome 窗口并登记窗口号；页签归谁仍然只看页签租约 */
+    public boolean multiWindowEnabled = false;
+
+    /** A2 阻断分类（默认开）：BrowserAction 的动作失败后按页面和报错附一句「是哪一类阻断、下一步怎么办」；false = 回到原来的错误文字 */
+    public boolean blockGuideEnabled = true;
+
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
     public BrowserConfig copy() {
         BrowserConfig c = new BrowserConfig();
@@ -297,6 +303,8 @@ public class BrowserConfig {
         c.siteManifestEnabled = siteManifestEnabled;
         c.siteManifestPublicKey = siteManifestPublicKey;
         c.virtualScrollHarvest = virtualScrollHarvest;
+        c.multiWindowEnabled = multiWindowEnabled;
+        c.blockGuideEnabled = blockGuideEnabled;
         return c;
     }
 
@@ -374,6 +382,10 @@ public class BrowserConfig {
         this.siteManifestEnabled = other.siteManifestEnabled;
         this.siteManifestPublicKey = other.siteManifestPublicKey;
         this.virtualScrollHarvest = other.virtualScrollHarvest;
+        this.multiWindowEnabled = other.multiWindowEnabled;
+        this.blockGuideEnabled = other.blockGuideEnabled;
+        this.multiWindowEnabled = other.multiWindowEnabled;
+        this.blockGuideEnabled = other.blockGuideEnabled;
         publishGlobals();
     }
 

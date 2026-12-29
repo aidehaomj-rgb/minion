@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>提示</title></head>
+<body>
+<!-- 规格 35 A2 的阻断页夹具：kind=rate 频控 / captcha 人工验证 / denied 没有权限。页面上一直没有 #done；点 #solve（= 人工处理完了）之后才出现 -->
+<h1 id="heading">提示</h1>
+<p id="message"></p>
+<button id="solve">我已处理</button>
+<div id="done" style="display:none">可以继续了</div>
+<script>
+(function () {
+  var kinds = {
+    rate: ['访问受限', '访问过于频繁，请稍后再试'],
+    captcha: ['安全验证', '请拖动滑块完成安全验证'],
+    denied: ['403', '您没有权限访问该页面']
+  };
+  var m = /[?&]kind=(rate|captcha|denied)/.exec(location.search);
+  var kind = m ? m[1] : 'rate';
+  document.getElementById('heading').textContent = kinds[kind][0];
+  document.getElementById('message').textContent = kinds[kind][1];
+  document.getElementById('solve').onclick = function () {
+    document.getElementById('heading').textContent = '列表';
+    document.getElementById('message').textContent = '共 200 条';
+    document.getElementById('done').style.display = 'block';
+  };
+})();
+</script>
+</body>
+</html>

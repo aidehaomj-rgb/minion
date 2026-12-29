@@ -185,6 +185,8 @@ public class BrowserSession {
     }
     /** 发现到的页面 target：targetId → 记录。读线程写、别的线程读，所以用并发表 */
     private final ConcurrentMap<String, SeenPage> pages = new ConcurrentHashMap<String, SeenPage>();
+    /** 页签 → 窗口（规格 35 的 A2）：只是租约之外的对照表，不代表谁能操作哪个页签 */
+    private final BrowserWindowRegistry windows = new BrowserWindowRegistry();
     /** 单调递增的观察代数：快照生成、主框架导航或快照失效时递增（供闭环回执绑定回查，只读）。 */
     private final java.util.concurrent.atomic.AtomicLong observationEpoch = new java.util.concurrent.atomic.AtomicLong();
     private volatile boolean discoveryOn;
@@ -875,7 +877,7 @@ public class BrowserSession {
             if (userTakeover && takeoverCoversTab(tab == null ? "" : tab.targetId)) return "浏览器由你接管中";
             r = tab == null ? noTab : reliabilityByTab.get(tab.targetId);
         }
-        if (r != null && r.waitingForUser()) return "浏览器等待人工处理";
+        if (r != null && r.waitingForUser()) return r.blockCode.isEmpty() ? "浏览器等待人工处理" : "浏览器等待人工处理（" + r.blockCode + "）";
         return null;
     }
     private BrowserReliability reliabilityFor(String targetId) {
@@ -1578,6 +1580,7 @@ public class BrowserSession {
                 SeenPage gone = pages.get(targetId);
                 if (gone != null) gone.closed = true;
                 releaseTargetAudited(targetId, "manual");   // 页签关了，它的租约作废
+                windows.closed(targetId);
             }
         });
         // 主框架导航（内网浏览器方案 BR8）：页签换地址了，站点策略跟着看
@@ -1604,6 +1607,11 @@ public class BrowserSession {
         SeenPage old = pages.get(id);
         pages.put(id, new SeenPage(info, old == null ? now : old.born));
         noteTabUrl(id, value(info, "url"));
+        if (windows.ofTarget(id) == null) {
+            // 不是模型建的、也不是从某个页签弹出来的 = 用户自己的窗口：只登记，不接管。是谁建的、窗口号是多少由建它的那一路随后补上
+            String opener = value(info, "openerId");
+            windows.register("", id, safe(leases.ownerOf(id)), opener, false, opener.isEmpty());
+        }
         pruneClosed(now);
     }
 
@@ -1630,6 +1638,7 @@ public class BrowserSession {
 
     private void forgetPages() {
         pages.clear(); discoveryOn = false;
+        windows.clear();
         synchronized (popupsReportedUpTo) { popupsReportedUpTo.clear(); }
     }
 
@@ -2367,6 +2376,7 @@ public class BrowserSession {
     public void bindHandleAndLease(BrowserTabHandle handle, String targetId) throws IOException {
         if (handle == null || targetId == null || targetId.isEmpty()) return;
         String owner = handle.ownerKey();
+        windows.claim(targetId, owner);
         synchronized (leases) {
             refuseForeignLease(owner, targetId);
             if (cfg().tabLeaseAutoCreate && !owner.isEmpty()) {
@@ -3632,6 +3642,10 @@ public class BrowserSession {
             SeenPage seen=pages.get(value(p,"id"));
             String opener=seen==null?"":value(seen.info,"openerId");
             if(!opener.isEmpty())out.append("  opener=").append(opener);
+            if(cfg().multiWindowEnabled){
+                // 清单里有、对照表里还没有的 = 不是模型建的（用户自己开的窗口，或者别的会话建的）：只登记，不认领
+                if(windows.ofTarget(value(p,"id"))==null)windows.register("",value(p,"id"),safe(leases.ownerOf(value(p,"id"))),"",false,true);
+                String wid=windowIdLocked(value(p,"id"));if(!wid.isEmpty())out.append("  window=").append(wid);}
             // 配了站点策略时标出不能操作的页签：模型挑页签的时候就知道哪个切不过去（内网浏览器方案 BR8）
             if(policy.restricted()&&!policy.check(value(p,"url")).allowed)out.append("  站点策略拒绝");
             out.append('\n');}
@@ -3963,6 +3977,52 @@ public class BrowserSession {
         ensureConnected();
         JsonObject p=new JsonObject();p.addProperty("url",target);
         return value(browserCommand("Target.createTarget",p),"targetId");
+    }
+
+    /**
+     * 新建一个独立窗口并在里面打开 url，返回 targetId（规格 35 的 A2）。只有 browser.multiWindowEnabled=true 时才建，否则是写前拒绝；
+     * 这里只多登记窗口号和「是模型建的」，谁能操作它照旧由页签租约决定（switch_tab / bindHandleAndLease 里的 refuseForeignLease）
+     */
+    public String createWindowTab(String url, String latchTab) throws IOException { return locked(() -> createWindowTabLocked(url, latchTab)); }
+    private String createWindowTabLocked(String url, String latchTab) throws IOException {
+        if (!cfg().multiWindowEnabled)
+            throw new NotDispatched("new_tab(newWindow=true) 未执行：需要 tools.json 的 browser.multiWindowEnabled=true（默认关）；要新页签请用不带 newWindow 的 new_tab");
+        assertAutomaticAllowedOn(latchTab);
+        String target = url == null || url.trim().isEmpty() ? "about:blank" : url;
+        checkSitePolicy(target);
+        ensureConnected();
+        JsonObject p = new JsonObject();
+        p.addProperty("url", target);
+        p.addProperty("newWindow", true);
+        p.addProperty("background", true);
+        String id = value(browserCommand("Target.createTarget", p), "targetId");
+        if (id.isEmpty()) throw new IOException("浏览器没有返回新窗口的页签");
+        windows.register("", id, callerOwner(latchTab), "", true, false);
+        windows.attachWindow(id, windowIdLocked(id));
+        return id;
+    }
+
+    /** 这个页签所在的窗口号：登记过的直接给；没登记过的问一次浏览器（问不到是空串，不编一个） */
+    public String windowIdOf(String targetId) throws IOException { return locked(() -> windowIdLocked(targetId)); }
+    private String windowIdLocked(String targetId) {
+        String known = windows.windowIdOf(targetId);
+        if (!known.isEmpty() || targetId == null || targetId.isEmpty()) return known;
+        try {
+            JsonObject p = new JsonObject();
+            p.addProperty("targetId", targetId);
+            String asked = value(browserCommand("Browser.getWindowForTarget", p), "windowId");
+            windows.attachWindow(targetId, asked);
+            return asked;
+        } catch (IOException | RuntimeException noWindow) { return ""; }
+    }
+
+    /** 页签 → 窗口对照表的当前内容（只读副本） */
+    List<WindowBinding> windowBindings() { return windows.snapshot(); }
+
+    /** 某个页签的暂停 / 不确定闩锁（规格 35 的 A2 阻断分类用）；页签为空看当前页签 */
+    BrowserReliability reliabilityOn(String targetId) {
+        Tab tab = cur();
+        return reliabilityFor(targetId == null || targetId.isEmpty() ? tab == null ? "" : tab.targetId : targetId);
     }
 
     public String switchTab(String targetId) throws IOException { return locked(() -> switchTabLocked(targetId)); }

@@ -127,7 +127,12 @@ public class BrowserActionTool implements Tool {
             + "虚拟滚动列表（tools.json browser.virtualScrollHarvest=true，默认关）：paginate 带 virtualScroll=true、selector=滚动容器本身（必须唯一匹配）、rowSelector=行；"
             + "只滚这个容器、不点任何东西，按 keySelector / keyAttribute 的业务键分批去重（不带键时只按行文字认记录，结论最高是 partial）；"
             + "连续两批没有新记录并且容器到了下界（或 pageSelector 指的结束标记出现）才算 passed，否则是 partial 并在 checkpoint.nextAction 里说明下一步；"
-            + "可选 maxBatches / maxRows / maxChars / maxChangedRecords 上限和 expectedRecords 对数，outputPath / format=csv 的落盘规则与翻页相同。";
+            + "可选 maxBatches / maxRows / maxChars / maxChangedRecords 上限和 expectedRecords 对数，outputPath / format=csv 的落盘规则与翻页相同。"
+            + "独立窗口（tools.json browser.multiWindowEnabled=true，默认关）：new_tab 带 newWindow=true 才新建一个独立 Chrome 窗口，回执带 windowId，tabs 每行带 window=窗口号；"
+            + "页签归哪个会话仍只看页签租约，知道 windowId 也操作不了别的会话的页签。"
+            + "阻断分类（tools.json browser.blockGuideEnabled，默认开）：动作失败时按当前页面和报错在结果里附一句【阻断分类 code=…】"
+            + "（login_required / captcha_or_human_check / rate_limited / permission_denied / site_unavailable），automaticRetryAllowed=false 的不要重发同一个动作、不要换路径绕过，"
+            + "人工处理后用 status / resume 继续；普通超时和找不到元素不归类。";
     /** 等待类动作（内网浏览器方案 BR6）：同上，单独放着 */
     static final String WAIT_HELP = "等待：wait_text（value=要等的文字，在页面渲染出来的文字里找；gone=true 等它消失）、wait_url（value=地址里要包含的文字，或 regex=true 时的正则；gone=true 等它不再匹配）、"
             + "wait_gone（selector 从页面上消失：不在文档里了，或者不占位置 / 不可见 / 透明；只是滚出视口不算）、wait / wait_selector 可带 state=visible|enabled|gone（带了就不带 interactive）。"
@@ -602,7 +607,39 @@ public class BrowserActionTool implements Tool {
         // 审计（内网浏览器方案 BR8）：一次调用一行摘要；被站点策略 / 危险动作挡下的也记（ok=false）。记的是实际执行的那一份参数
         BrowserAudit.note(manager,confirmGate,actualTarget?auditUrl(args,actual,session):auditedUrl(session,args),name(),executed[0],out.ok);
         if(closedLoopConfig().targetPathEnabled){String probeTabId=actual[0]!=null&&!actual[0].isEmpty()?actual[0]:actionTabId;out=augmentTargetPathAndCode(session,args,earlyAction,out,probeTabId);}
+        out=withBlockGuide(session,out,actual[0],actionTabId);
         return out;
+    }
+
+    /**
+     * 动作失败后附一句阻断分类（规格 35 的 A2，browser.blockGuideEnabled 默认开）。只读：在动作落下的那个页签上探一次页面，和报错文字一起归类；
+     * 不重试、不换路径、不扩权。已经带过分类的文字不动；写前被拒的（noSideEffect：站点策略、已经在等人工）也归类，
+     * 这样登录页上被挡回的动作和 NeedsYou 标签都带着类别——页签已经停着时只补类别，不再改暂停原因。
+     * 认不出类别（unknown）时结果与原来逐字相同。认出人工验证 / 频控 / 权限时把那个页签停住等人，见 {@link BrowserReliability#stopForBlock}
+     */
+    ToolResult withBlockGuide(BrowserSession session, ToolResult out, String actualTarget, String actionTabId) {
+        if (out == null || out.ok || !cfg().blockGuideEnabled || out.output == null) return out;
+        if (out.output.contains(BrowserBlockGuide.MARK)) return out;
+        String tabId = actualTarget != null && !actualTarget.isEmpty() ? actualTarget : actionTabId;
+        JsonObject scene = null;
+        try { scene = session.onTab(tabId, () -> BrowserReliability.object(session.inspect(BrowserBlockGuide.sceneScript()))); }
+        catch (Exception noScene) { scene = null; }   // 页签关了 / 断开了：只按报错文字归类
+        BlockGuidance guidance = BrowserBlockGuide.classify(scene == null ? "" : BrowserReliability.text(scene, "url"), scene, out.output);
+        if (BrowserBlockGuide.UNKNOWN.equals(guidance.code)) return out;
+        session.reliabilityOn(tabId).stopForBlock(guidance);
+        try {
+            JsonElement parsed = new JsonParser().parseString(out.output);
+            if (parsed.isJsonObject()) {
+                JsonObject obj = parsed.getAsJsonObject();
+                obj.add("blockGuide", guidance.toJson());
+                ToolResult tagged = out.noSideEffect ? ToolResult.errorWithoutSideEffects(obj.toString()) : ToolResult.error(obj.toString());
+                tagged.images = out.images;
+                tagged.artifacts = out.artifacts;
+                return tagged;
+            }
+        } catch (RuntimeException notJson) { }
+        return out.noSideEffect ? ToolResult.errorWithoutSideEffects(out.output + "\n" + guidance.line())
+                : ToolResult.error(out.output + "\n" + guidance.line());
     }
 
     /** 回执是 JSON 对象时补上这次动作真正落在的页签（已经有 targetId 的不动；不是 JSON 对象的文字回执原样） */
@@ -786,6 +823,10 @@ public class BrowserActionTool implements Tool {
      * 别的异常一律是普通失败——报错文字里写没写「未执行」、动作之后会话停没停下都不看（2026-12-22 审查返工 P1-1）。
      * 过期观察顺手记在本线程上：reobserve=true 只对它做受控重观察。
      */
+    private static String safeWindowId(BrowserSession s, String id) {
+        try { return s.windowIdOf(id); } catch (IOException | RuntimeException noWindow) { return ""; }
+    }
+
     private static ToolResult errorResult(Exception e) {
         if (e instanceof BrowserSession.NotDispatched) {
             if (e instanceof BrowserSession.StaleObservation) markStaleObservation();
@@ -882,7 +923,8 @@ public class BrowserActionTool implements Tool {
         if("tabs".equals(action))return ToolResult.success(s.tabs());
         if("new_tab".equals(action)){
             s.cursorNavStart("新页签");
-            String id=s.createTab(text(a,"value"),latch);
+            boolean newWindow=ToolArguments.bool(a,"newWindow",false);
+            String id=newWindow?s.createWindowTab(text(a,"value"),latch):s.createTab(text(a,"value"),latch);
             // switch 没显式传时按 browser.newTabSwitchDefault（2026-12-25 对标优化 P0-1，出厂 true）：新页签归本会话用，后面的动作都落在它上面
             // （多 Agent 并行时各用各的页签）。显式传了 true / false 以调用方为准
             boolean explicit=a.has("switch")&&!a.get("switch").isJsonNull();
@@ -890,6 +932,7 @@ public class BrowserActionTool implements Tool {
             String before=handle!=null&&handle.bound()?handle.targetId():"";
             JsonObject out=new JsonObject();
             out.addProperty("action","new_tab");out.addProperty("targetId",id);out.addProperty("created",!id.isEmpty());
+            if(newWindow&&!id.isEmpty())out.addProperty("windowId",safeWindowId(s,id));
             if(id.isEmpty()){
                 // 直连页面端点的老路径拿不到新页签的 id：切不过去，也没法绑定
                 out.addProperty("switched",false);out.addProperty("bound",false);

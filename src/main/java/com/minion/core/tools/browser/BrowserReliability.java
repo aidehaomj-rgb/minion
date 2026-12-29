@@ -22,6 +22,8 @@ final class BrowserReliability {
     private volatile String pauseReason = "", token = "", uncertain = "";
     /** 这一次暂停是哪一类（面板的「继续」据此分流）：login = 登录 / 验证码；interrupted = 被弹窗打断的动作没核对；空串 = 按原因文字认 */
     private volatile String pauseKind = "";
+    /** 这个页签停下来时认出的阻断类别（规格 35 的 A2，{@link BlockGuidance#code}）；空串 = 没认出来，标签和状态与原来一样 */
+    volatile String blockCode = "";
     static final String PAUSE_LOGIN = "login", PAUSE_INTERRUPTED = "interrupted";
     /** 上一次「已执行、回执未核实」的点击（软降级留下的）：同一个目标在一点没变的页面上不重放 */
     private volatile String unverifiedSelector = "", unverifiedPageVersion = "";
@@ -64,6 +66,23 @@ final class BrowserReliability {
         JsonObject out = state(); out.addProperty("resumeToken", token); return out;
     }
 
+    /**
+     * 动作失败后认出了阻断类别（规格 35 的 A2）。人工验证 / 频控 / 权限这几类重发同一个动作没有意义：页签还没停住时就停住等人，
+     * 和登录暂停一样由人工接管 / resume 恢复，之后的自动动作都被 waiting_user 挡回。登录不在这里另起暂停（动作里认出登录控件的那一路已经停了），
+     * 只在已经停着时记下类别。站点不可用可以等恢复后再试，不停
+     */
+    void stopForBlock(BlockGuidance guidance) {
+        if (guidance == null || guidance.automaticRetryAllowed) return;
+        if (waitingForUser()) {
+            if (blockCode.isEmpty()) blockCode = guidance.code;
+            return;
+        }
+        if (BrowserBlockGuide.LOGIN_REQUIRED.equals(guidance.code)) return;
+        pause("【阻断分类 code=" + guidance.code + "】" + guidance.summary + "；" + guidance.nextAction, null,
+                BrowserBlockGuide.CAPTCHA.equals(guidance.code) ? PAUSE_LOGIN : "");
+        blockCode = guidance.code;
+    }
+
     /** 现在的暂停原因；没暂停是空串 */
     String pauseReasonText() { return pauseReason; }
 
@@ -82,6 +101,7 @@ final class BrowserReliability {
         out.addProperty("status", pauseReason.isEmpty() && uncertain.isEmpty() ? "ready" : "waiting_user");
         out.addProperty("reason", pauseReason); out.addProperty("uncertainAction", uncertain);
         out.addProperty("pauseKind", pauseKind);
+        if (!blockCode.isEmpty()) out.addProperty("blockCode", blockCode);
         if (!token.isEmpty()) out.addProperty("resumeToken", token);
         return out;
     }
@@ -92,6 +112,7 @@ final class BrowserReliability {
     JsonObject state() {
         JsonObject out = new JsonObject(); out.addProperty("status", pauseReason.isEmpty() && uncertain.isEmpty() ? "ready" : "waiting_user");
         out.addProperty("reason", pauseReason); out.addProperty("uncertainAction", uncertain); out.addProperty("pauseKind", pauseKind);
+        if (!blockCode.isEmpty()) out.addProperty("blockCode", blockCode);
         out.add("interactionReceipts", receipts.deepCopy());
         if (!token.isEmpty()) out.addProperty("resumeToken", token);
         return out;
@@ -115,7 +136,7 @@ final class BrowserReliability {
         JsonObject receipt = new JsonObject(); receipt.addProperty("kind", "human_reconciliation");
         receipt.addProperty("uncertainAction", uncertain); receipt.addProperty("resolution", text(args, "resolution"));
         receipt.add("page", scene); addReceipt(receipt);
-        pauseReason = ""; uncertain = ""; token = ""; loginAnchor = ""; pauseKind = ""; unverifiedSelector = "";
+        pauseReason = ""; uncertain = ""; token = ""; loginAnchor = ""; pauseKind = ""; unverifiedSelector = ""; blockCode = "";
         // unconfirmedClick 不在这里清：人核对的就是那一下业务没确认的点击，恢复之后正要靠它让下一下发得出去（leftByUnconfirmedClick）
         JsonObject out = state(); out.add("page", scene); return out;
     }
@@ -175,7 +196,7 @@ final class BrowserReliability {
         if (resolution != null && !resolution.isEmpty()) receipt.addProperty("resolution", resolution);
         receipt.addProperty("uncertainAction", uncertain); receipt.add("page", scene);
         addReceipt(receipt);
-        pauseReason = ""; uncertain = ""; token = ""; loginAnchor = ""; pauseKind = ""; unverifiedSelector = "";
+        pauseReason = ""; uncertain = ""; token = ""; loginAnchor = ""; pauseKind = ""; unverifiedSelector = ""; blockCode = "";
         // unconfirmedClick 不在这里清：同 resume——那一下业务没确认的点击留下的回执，不能再挡住下一下
     }
 
