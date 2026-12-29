@@ -17,6 +17,12 @@ final class CompactionService {
 
     private final CompactionHost host;
 
+    /** 组合 A P0-3：自动压缩「刚压完又被撑满」保护（纯逻辑；会话级，一个 CompactionService 一份） */
+    private final com.minion.core.context.CompactionRefillGuard refillGuard =
+            new com.minion.core.context.CompactionRefillGuard();
+    /** 会话级的自动压缩决策计数：每次 maybeAutoCompact +1（一个模型轮次一次），作为 refillGuard 的 turnCounter */
+    private long autoCompactTurn;
+
     CompactionService(CompactionHost host) { this.host = host; }
 
     /** Commit only after originals are durable; a failed archive leaves the live history intact. */
@@ -169,6 +175,13 @@ final class CompactionService {
             String reset = host.contextManager().takeAutoCompressResetNotice();
             if (reset != null) host.ui().onWarning(reset);
         }
+        final long turn = ++autoCompactTurn;
+        final boolean guardOn = host.refillGuardEnabled();
+        if (guardOn) {
+            // 已挂起：只跳过自动压缩——不碰历史、不碰压缩前归档、不挡这一轮的模型请求；手动 /compact 照常可用
+            if (refillGuard.suspended()) return false;
+            refillGuard.onRoundWithoutCompaction(turn);
+        }
         if (host.contextManager() != null && host.contextManager().shouldCompress(host.session().messages)
                 && (host.lastIneffectiveAutoCompressTokens() < 0
                 || currentTokens >= host.lastIneffectiveAutoCompressTokens() + 1024)) {
@@ -233,6 +246,12 @@ final class CompactionService {
                             +" accepted=true beforeTokens="+beforeTokens+" afterTokens="+afterTokens);
                     host.setLastIneffectiveAutoCompressTokens(-1);
                     host.contextManager().noteAutoCompressOutcome(true);   // §5.2 熔断计数清零
+                    // 组合 A P0-3：只在「被采纳」之后记账；失败 / 限流（429/529）不走这里，既不算快速回填也不动计数
+                    if (guardOn && refillGuard.onAutoCompactionAccepted(turn, afterTokens)) {
+                        host.ui().onWarning(com.minion.core.context.CompactionRefillGuard.ADVICE);
+                        DiagnosticLog.info("context-compact", "task=" + host.session().taskState.id
+                                + " refillGuard=suspended turn=" + turn + " afterTokens=" + afterTokens);
+                    }
                     int pct = (int) (afterTokens * 100
                             / host.contextManager().maxTokens());
                     host.pushContextStats(); // 压缩完成：进度圈回落
@@ -299,6 +318,8 @@ final class CompactionService {
             if (adoptCompaction(beforeMessages, compacted)) {
                 // 手动压缩成功 = 压缩链路可用：自动压缩熔断一并复位（手动失败仍不计入熔断）
                 host.contextManager().noteAutoCompressOutcome(true);
+                // 组合 A P0-3：用户显式 /compact 成功 = 显式重置「刚压完又被撑满」保护（解除挂起、清空连续计数）
+                refillGuard.reset();
                 host.ui().onWarning("已压缩上下文（" + beforeTokens + " → " + afterTokens + " token，历史摘要已置前）");
             } else if (host.contextManager().lastCompressAttempted()) {
                 // take>0 但压缩 LLM 调用失败（网络/超窗）原样返回：与"无可压缩"区分开，避免误导

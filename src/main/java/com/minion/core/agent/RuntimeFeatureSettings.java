@@ -55,6 +55,8 @@ public final class RuntimeFeatureSettings {
     public final long worktreeTimeoutMs;
     public final int checkpointMaxEntries;
     public final boolean sessionMemoryCompactEnabled, toolSummaryEnabled, microcompactEnabled, compactRestoreEnabled;
+    /** 组合 A P0-3：自动压缩「刚压完又被撑满」保护（compaction.refillGuard.enabled，默认 true） */
+    public final boolean compactionRefillGuardEnabled;
     public final int microcompactIdleMinutes;
     public final boolean autocompactFormula, toolResultsBudgetEnabled, preservePrefixCache, schemaRouterEnabled;
     public final long autocompactResetAfterTurns;
@@ -106,6 +108,7 @@ public final class RuntimeFeatureSettings {
         microcompactEnabled = c.microcompactEnabled();
         microcompactIdleMinutes = c.microcompactIdleMinutes();
         compactRestoreEnabled = c.compactRestoreEnabled();
+        compactionRefillGuardEnabled = c.compactionRefillGuardEnabled();
         autocompactFormula = c.autocompactFormula();
         toolResultsBudgetEnabled = c.toolResultsBudgetEnabled();
         toolResultsBudgetChars = c.toolResultsBudgetChars();
@@ -168,6 +171,8 @@ public final class RuntimeFeatureSettings {
         loop.microcompactEnabled = microcompactEnabled;
         loop.microcompactIdleMinutes = microcompactIdleMinutes;
         loop.compactRestoreEnabled = compactRestoreEnabled;
+        // 组合 A P0-3：连续 3 次「压缩后 3 轮内又被撑满」就挂起本会话的自动压缩（默认开；false = 接线前逻辑）
+        loop.compactionRefillGuardEnabled = compactionRefillGuardEnabled;
         // §1.1 成本统计/缓存检测开关
         loop.costTrackingEnabled = costTrackingEnabled;
         loop.cacheBreakDetectEnabled = cacheBreakDetectEnabled;

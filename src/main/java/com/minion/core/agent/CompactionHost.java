@@ -43,4 +43,6 @@ interface CompactionHost {
     void notifyCompressing(boolean active);
     void pushContextStats();
     default void onCompactionAdopted() { }
+    /** 组合 A P0-3：自动压缩「刚压完又被撑满」保护是否启用（compaction.refillGuard.enabled，默认 true；关掉即接线前的逻辑） */
+    default boolean refillGuardEnabled() { return true; }
 }

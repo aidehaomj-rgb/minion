@@ -655,3 +655,9 @@ Read 读取 PNG/JPEG/GIF/BMP 时会附上真实图片像素；ViewImage 支持�
 - **外置结果读回**：超限的大工具结果外置到 `<工作区>/.minion/tool-results-ext/<sessionId>/`，上下文里只留句柄；模型用 `Memory` 的 `action=read_tool_result`（`id` / `offset` / `limit`）按范围读回正文。
 - **`Memory` 的来源规则**：`remember` / `global_remember` 带 `mode=rule` 登记带来源凭证的规则——`content` 是规则正文，`aliases` 首项是规则名，`source_paths` 须恰为一个已存在的源文件，登记即核验。
 - **`ArtifactVerification` 的 `data` 动作**（只读）：核对数据报告里的行数、总计、分组小计。`expectedText` 给调用方期望值，或写 `csv:<源表.csv>,<数值列>[,<分组列>]` 指定工作区内的源 CSV，由宿主独立现算真值（可加 `sheet=<工作表名>`）。JDBC SQL 独立真值目前只是库级能力（`DataDeliveryVerifier.truthFromJdbcAggregate`），没有接模型入口。
+## 组合 A：日常长任务提效（2026-12-30）
+
+- **`/btw <问题>`**：旁路只读问答。问题与回答走独立通道，不进主对话历史、不写进会话主回合、不触发续接；只读边界与主对话一致。开关 `agent.sideConversation.enabled` 出厂 `true`；改成 `false` 恢复原来的占位提示文字。
+- **`/effort [low|medium|high|xhigh|max|inherit]`**：不带参数显示当前生效档位（含 `inherit` 与当前模型）与可用档位；带参数只写**当前会话下一轮**的推理力度覆盖，不写全局配置、不打断正在进行的流式回复，下一轮建请求时按覆盖值发出；`inherit` 恢复模型默认。未知参数只给一行用法，原覆盖不变。
+- **额度不足快速失败**：模型返回「余额 / 额度不足」类错误（`LlmException.failureClass=quota`）时不再长时间重试，直接给出可读错误。`model.quotaFallback.enabled` 出厂 `false`：为 `false` 时绝不自动换模型，只提示当前模型额度不足、请手动切换；改成 `true` 才按回退链自动切换并写审计与模型指纹。限流（`rate`）与过载（`overload`）的退避 / 529 回退行为不变。
+- **压缩回填熔断**（`compaction.refillGuard.enabled`，出厂 `true`）：一次自动压缩被采纳后，若 3 轮内又被撑满并连续发生 3 次，本会话暂停自动压缩并提示「手动 `/compact`、缩小工具结果或开新会话」；正常对话与模型请求不受影响，手动 `/compact` 仍可用，成功后自动压缩恢复。压缩失败、429 / 529 不计入回填。改成 `false` 即旧逻辑。

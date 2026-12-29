@@ -474,6 +474,8 @@ public class AgentLoop {
     public boolean toolSummaryEnabled;
     /** §5.3 压缩后文件重读（compact.restore.enabled 默认 true；无读状态时零影响） */
     public boolean compactRestoreEnabled = true;
+    /** 组合 A P0-3：自动压缩「刚压完又被撑满」保护（compaction.refillGuard.enabled 默认 true；只经 RuntimeFeatureSettings 写） */
+    public boolean compactionRefillGuardEnabled = true;
     /** §5.1 microcompact（microcompact.enabled 默认 false=legacy；replica-offline 开启） */
     public boolean microcompactEnabled = false;
     public int microcompactIdleMinutes = 60;
@@ -595,6 +597,7 @@ public class AgentLoop {
         @Override public Object artifactFence() { return artifactFence; }
         @Override public boolean compactRestoreEnabled() { return compactRestoreEnabled; }
         @Override public boolean sessionMemoryCompactEnabled() { return sessionMemoryCompactEnabled; }
+        @Override public boolean refillGuardEnabled() { return compactionRefillGuardEnabled; }
         @Override public int lastIneffectiveAutoCompressTokens() { return lastIneffectiveAutoCompressTokens; }
         @Override public void setLastIneffectiveAutoCompressTokens(int tokens) { lastIneffectiveAutoCompressTokens = tokens; }
         @Override public boolean historyRetrievalPending() { return historyRetrievalPending; }

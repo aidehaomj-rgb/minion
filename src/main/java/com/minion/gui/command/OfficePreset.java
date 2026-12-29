@@ -25,7 +25,8 @@ import java.util.Map;
 /**
  * 2.4.44 M6：/preset office 办公推荐预设。
  *
- * <p>白名单只有 7 项：config.properties 4 项 + tools.json 的 browser 段 3 项。
+ * <p>白名单 11 项：config.properties 8 项（含组合 A P0-3 的工具结果预算 4 项）+ tools.json 的 browser 段 3 项。
+ * 预算项只取 ToolBudgetPolicy 对应的安全键（开关、字符上限、外置开关）：不碰微压缩、不碰 token 上限与档位、不清正文。
  * preview 只读（不调用 Config.load / ToolStore.load，因为那两个在缺文件时会顺手建文件）；
  * apply 先原字节备份到 {@code <jarDir>/.minion/backup-preset-office-<yyyyMMdd-HHmmss>/} 再原子写入；
  * reset 从最近一次备份恢复字节（apply 前不存在的文件在 reset 时删除）。</p>
@@ -35,15 +36,20 @@ public final class OfficePreset {
     static final String CONFIG_FILE = "config.properties";
     static final String TOOLS_FILE = "tools.json";
 
-    /** 所属文件、键、目标值、生效时机说明；顺序固定便于展示 */
+    /** 所属文件、键、目标值、生效时机说明、缺键时的默认值（与代码回落一致）；顺序固定便于展示 */
     private static final String[][] ITEMS = {
-            {TOOLS_FILE, "browser.tabAuditEnabled", "true", "页签审计开关（tools.json；浏览器重连/新会话后按新 BrowserConfig 生效）"},
-            {TOOLS_FILE, "browser.fileReceiptEnabled", "true", "文件回执开关（tools.json；浏览器重连/新会话后按新 BrowserConfig 生效）"},
-            {TOOLS_FILE, "browser.mirrorByteBudgetEnabled", "true", "画面镜像单帧字节预算（tools.json；浏览器重连/新会话后按新 BrowserConfig 生效）"},
-            {CONFIG_FILE, "cost.ledger.enabled", "true", "成本台账（config.properties，立即）"},
-            {CONFIG_FILE, "deliverable.manifest.enabled", "true", "交付物清单（config.properties，立即）"},
-            {CONFIG_FILE, "diagnostic.ring.enabled", "true", "诊断 ring buffer 开关（config.properties，立即）"},
-            {CONFIG_FILE, "agent.noProgressReminder", "ui", "子 Agent 无进展提醒只界面提示（config.properties，新会话生效；取值 off/ui/model）"},
+            {TOOLS_FILE, "browser.tabAuditEnabled", "true", "页签审计开关（tools.json；浏览器重连/新会话后按新 BrowserConfig 生效）", "false"},
+            {TOOLS_FILE, "browser.fileReceiptEnabled", "true", "文件回执开关（tools.json；浏览器重连/新会话后按新 BrowserConfig 生效）", "false"},
+            {TOOLS_FILE, "browser.mirrorByteBudgetEnabled", "true", "画面镜像单帧字节预算（tools.json；浏览器重连/新会话后按新 BrowserConfig 生效）", "false"},
+            {CONFIG_FILE, "cost.ledger.enabled", "true", "成本台账（config.properties，立即）", "false"},
+            {CONFIG_FILE, "deliverable.manifest.enabled", "true", "交付物清单（config.properties，立即）", "false"},
+            {CONFIG_FILE, "diagnostic.ring.enabled", "true", "诊断 ring buffer 开关（config.properties，立即）", "false"},
+            {CONFIG_FILE, "agent.noProgressReminder", "ui", "子 Agent 无进展提醒只界面提示（config.properties，新会话生效；取值 off/ui/model）", "off"},
+            // 组合 A P0-3：当前生效的工具结果预算（ToolBudgetPolicy 对应的安全键；目标值 = 出厂默认值）
+            {CONFIG_FILE, "context.toolBudget.enabled", "true", "工具结果预算开关：超限部分外置到会话目录并给回执，会话原文不动（config.properties，新会话生效）", "true"},
+            {CONFIG_FILE, "context.toolBudget.singleMaxChars", "12000", "单次工具结果字符上限（config.properties，新会话生效；512..2000000）", "12000"},
+            {CONFIG_FILE, "context.toolBudget.batchMaxChars", "60000", "一批工具结果字符总上限（config.properties，新会话生效；512..8000000）", "60000"},
+            {CONFIG_FILE, "context.toolExternalize.enabled", "true", "超限工具结果外置开关：关掉只做有界首尾折叠（config.properties，新会话生效）", "true"},
     };
 
     private static final Gson PRETTY = new GsonBuilder().setPrettyPrinting().create();
@@ -52,7 +58,7 @@ public final class OfficePreset {
 
     public static String usage() {
         return "用法: /preset office [preview | apply | reset]\n"
-                + "  /preset office（或 preview）  只读预览 7 项办公推荐值：当前值 → 目标值、生效时机，不写任何文件\n"
+                + "  /preset office（或 preview）  只读预览 11 项办公推荐值：当前值 → 目标值、生效时机，不写任何文件\n"
                 + "  /preset office apply         先原字节备份 config.properties 与 tools.json，再原子写入白名单键（幂等）\n"
                 + "  /preset office reset         从最近一次备份把两个文件恢复原字节（回退 /preset office apply）";
     }
@@ -95,7 +101,8 @@ public final class OfficePreset {
             sb.append("\n  [").append(item[0]).append("] ").append(item[1]).append("：").append(current).append(" → ").append(item[2])
                     .append("（").append(item[3]).append("）");
         }
-        sb.append("\n说明：只改以上 7 个白名单键；不碰权限模式、truthReceiptStrict/truthReceiptEnabled、resumeOnChildReturn、坐标兜底或 batchRetries。")
+        sb.append("\n说明：只改以上 11 个白名单键；不碰权限模式、truthReceiptStrict/truthReceiptEnabled、resumeOnChildReturn、坐标兜底或 batchRetries，")
+                .append("也不碰微压缩、工具预算的 token 上限与档位。")
                 .append("\n尚未修改任何文件，确认后执行 /preset office apply");
         return sb.toString();
     }
@@ -140,7 +147,7 @@ public final class OfficePreset {
             }
 
             if (changedConfig.isEmpty() && changedTools.isEmpty()) {
-                return "办公预设 7 项白名单已是最新目标值，未修改任何文件，也未生成新备份（幂等）。\n"
+                return "办公预设 11 项白名单已是最新目标值，未修改任何文件，也未生成新备份（幂等）。\n"
                         + "如需回退此前 apply 写入的值，执行 /preset office reset";
             }
 
@@ -179,7 +186,7 @@ public final class OfficePreset {
             sb.append("\n未改动的白名单键其余值、tools.json 其它段/自定义字段、config.properties 注释与其它行均保持原样。");
             sb.append("\n原文件备份目录：").append(backupDir);
             sb.append("\n生效时机：cost.ledger.enabled / deliverable.manifest.enabled / diagnostic.ring.enabled 立即；")
-                    .append("agent.noProgressReminder 新会话生效；tools.json 的 browser 三项在浏览器重连或新会话按新配置读取。");
+                    .append("agent.noProgressReminder 与工具结果预算 4 项新会话生效；tools.json 的 browser 三项在浏览器重连或新会话按新配置读取。");
             sb.append("\n回退命令：/preset office reset（从最近一次备份恢复原字节）");
             return sb.toString();
         } catch (Exception e) {
@@ -287,7 +294,13 @@ public final class OfficePreset {
     }
 
     private static String defaultOf(String[] item) {
-        return "true".equals(item[2]) ? "false" : "off";
+        return item[4];
+    }
+
+    /** 某个白名单键缺配置时的默认值（与代码回落一致；不是白名单键返回 off） */
+    private static String defaultOfKey(String key) {
+        for (String[] item : ITEMS) if (item[1].equals(key)) return defaultOf(item);
+        return "off";
     }
 
     private static Map<String, String> configUpdates() {
@@ -304,7 +317,7 @@ public final class OfficePreset {
     }
 
     private static String oldConfigText(Map<String, String> props, String key) {
-        return props.containsKey(key) ? props.get(key) : "未配置，默认 " + ("true".equals(configUpdates().get(key)) ? "false" : "off");
+        return props.containsKey(key) ? props.get(key) : "未配置，默认 " + defaultOfKey(key);
     }
 
     private static Map<String, String> parseProperties(String text) {
@@ -318,7 +331,7 @@ public final class OfficePreset {
         return map;
     }
 
-    /** 只替换白名单内 4 个键的行值，保留其它行原文与各自的换行符（CRLF/LF 原样保留）；缺键追加到末尾 */
+    /** 只替换白名单内 8 个 config.properties 键的行值，保留其它行原文与各自的换行符（CRLF/LF 原样保留）；缺键追加到末尾 */
     static String rewriteProperties(String text) {
         Map<String, String> updates = configUpdates();
         String newline = text.contains("\r\n") ? "\r\n" : "\n";

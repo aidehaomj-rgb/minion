@@ -643,6 +643,8 @@ public class Config {
     public boolean childResultReviewHintEnabled() { return Boolean.parseBoolean(get("ui.childResultReviewHint.enabled", "true")); }
     /** 额度/余额不足时是否允许按降级链自动换模型（组合 A P0-2）：默认 false——不足时只给一句可读的话，绝不自动换模型。装配会话时读一次 */
     public boolean quotaFallbackEnabled() { return Boolean.parseBoolean(get("model.quotaFallback.enabled", "false")); }
+    /** 自动压缩「刚压完又被撑满」保护（组合 A P0-3）：默认 true；false 时回到接线前的自动压缩逻辑。装配会话时读一次 */
+    public boolean compactionRefillGuardEnabled() { return Boolean.parseBoolean(get("compaction.refillGuard.enabled", "true")); }
     /** /btw 旁路只读问答（组合 A P0-1）：默认 true；false 时 /btw 逐字回到接线前的占位提示。每次发命令时现读 */
     public boolean sideConversationEnabled() { return Boolean.parseBoolean(get("agent.sideConversation.enabled", "true")); }
     /** 子任务结构化成果清单（2.4.45 B1）：子任务返回的 *.manifest.json 经核对后记入协调记录/通知台账；默认 true，false 恢复纯摘要 */
