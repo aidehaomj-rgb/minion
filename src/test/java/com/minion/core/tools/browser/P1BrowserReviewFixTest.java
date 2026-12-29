@@ -317,14 +317,17 @@ public class P1BrowserReviewFixTest {
         assertNotNull(sharedId);
         assertFalse(sharedId.isEmpty());
 
+        // 严格隔离（默认）：显式绑到共用默认页 = 显式认领，租约跟到那一页，旧页让出并记 releaseReason=rebind
         String owner = "audit-owner-rebind";
         s.leases().bind(owner, t1);
         BrowserTabHandle h = new BrowserTabHandle();
         h.own(owner);
         h.bind(t1);
         s.bindHandleAndLease(h, sharedId);
+        assertEquals("认领后租约在共用默认页上", owner, s.leases().ownerOf(sharedId));
+        assertNull("旧页租约让出", s.leases().ownerOf(t1));
 
-        // followLease 分支也走一次（独占私有方法，反射触发验证 :2357 分支同样改为 rebind）
+        // followLease 分支也走一次（独占私有方法，反射触发）：严格隔离下别人的租约页挡回去；回退开关下切共用默认页记 rebind
         String t3 = s.createTab("about:blank");
         String owner2 = "audit-owner-followlease";
         s.leases().bind(owner2, t3);
@@ -333,7 +336,19 @@ public class P1BrowserReviewFixTest {
         h2.bind(sharedId);
         Method fl = BrowserSession.class.getDeclaredMethod("followLease", BrowserTabHandle.class);
         fl.setAccessible(true);
+        try {
+            fl.invoke(s, h2);
+            fail("严格隔离：followLease 不能跟到别的对话的租约页上");
+        } catch (java.lang.reflect.InvocationTargetException refused) {
+            assertTrue(String.valueOf(refused.getCause()), refused.getCause() instanceof BrowserSession.LeaseRefusal);
+        }
+        assertEquals("被挡回去之后 owner2 的租约没动", owner2, s.leases().ownerOf(t3));
+        assertEquals("owner 的租约没被动", owner, s.leases().ownerOf(sharedId));
+
+        cfg.tabLeaseEnforced = false;   // 回退开关：老口径——共用默认页不登记成个人租约，原来的租约记 rebind 放开
+        h2.bind(s.sharedDefaultTabId());
         fl.invoke(s, h2);
+        cfg.tabLeaseEnforced = true;
 
         boolean rebindBindHandle = false, rebindFollowLease = false;
         for (TabAuditJournal.Entry e : TabAuditJournal.shared().snapshot()) {
@@ -342,7 +357,7 @@ public class P1BrowserReviewFixTest {
                 if (owner2.equals(e.ownerKey) && t3.equals(e.targetId)) rebindFollowLease = true;
             }
         }
-        assertTrue("bindHandleAndLease 切共享默认页必须记 releaseReason=rebind", rebindBindHandle);
+        assertTrue("bindHandleAndLease 认领共用默认页、旧页让出必须记 releaseReason=rebind", rebindBindHandle);
         assertTrue("followLease 切共享默认页必须记 releaseReason=rebind", rebindFollowLease);
 
         // 租约指向的页签在浏览器中已被外部关闭销毁（非 closeTab 手动释放），liveLeasedTab 应释放并记 destroyed

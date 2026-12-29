@@ -318,7 +318,10 @@ public class BrowserDockPaneFollowFxTest {
         assertEquals(0, binds.get());
     }
 
-    /** 回退开关（browser.mirrorFollowModel=false）：回到 2.4.40 的旧下拉逻辑——有句柄就把它改绑到选中的页签上 */
+    /**
+     * 回退开关（browser.mirrorFollowModel=false）：2.4.40 的旧下拉逻辑。严格隔离（默认）下它也只改画面——把模型的句柄改绑到选中的页签上，
+     * 等于让模型去操作一张不在它租约表里的页签；连同 browser.tabLeaseEnforced=false 一起关掉才回到旧的改绑
+     */
     @Test public void withTheFollowSwitchOffTheOldDropdownLogicBindsTheModelsHandleAgain() throws Exception {
         PanelManager manager = new PanelManager(THREE_TABS);
         manager.config().mirrorFollowModel = false;
@@ -329,11 +332,17 @@ public class BrowserDockPaneFollowFxTest {
         fx(() -> { pane.tabBinder = (handle, target) -> { binds.incrementAndGet(); handle.bind(target); }; return null; });
         shownWith(pane, 3);
         pickDropdown(pane, 1);
-        assertEquals("旧行为：模型的工具句柄被改绑到选中的页签", "T-B", manager.handle.targetId());
-        assertEquals(1, binds.get());
+        assertEquals("严格隔离（默认）：下拉只改画面，模型的工具句柄不被改绑", "T-A", manager.handle.targetId());
+        assertEquals(0, binds.get());
         assertEquals("T-B", pane.displayTargetId());
+        eventually("提示写明只改了画面", () -> status(pane).contains("已切到页签：B页") && status(pane).contains("仅查看画面；模型工具绑定不变"));
+        manager.config().tabLeaseEnforced = false;   // 连同隔离回退开关一起关掉，才回到 2.4.40 的改绑
+        pickDropdown(pane, 2);
+        assertEquals("旧行为：模型的工具句柄被改绑到选中的页签", "T-C", manager.handle.targetId());
+        assertEquals(1, binds.get());
+        assertEquals("T-C", pane.displayTargetId());
         assertEquals(BrowserDockPane.DisplayMode.FOLLOW_MODEL, fx(() -> pane.displayMode()));
-        eventually("旧的提示文案", () -> status(pane).contains("已切到页签：B页") && !status(pane).contains("手动查看"));
+        eventually("旧的提示文案", () -> status(pane).contains("已切到页签：C页") && !status(pane).contains("手动查看"));
     }
 
     /** 跟随模式下没人碰面板，模型 switch_tab / 新开页签，画面自动跟过去 */

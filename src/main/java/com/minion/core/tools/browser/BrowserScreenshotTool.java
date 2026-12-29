@@ -167,7 +167,8 @@ public class BrowserScreenshotTool implements Tool {
                 }
             }));
         } catch (IOException e) {
-            out = ToolResult.error(e.getMessage());
+            // 严格隔离挡回去的：没有执行，也没有页面副作用
+            out = e instanceof BrowserSession.LeaseRefusal ? ToolResult.errorWithoutSideEffects(e.getMessage()) : ToolResult.error(e.getMessage());
         } catch (RuntimeException e) { throw e; }
         catch (Exception e) { out = ToolResult.error(e.toString()); }   // 上面那一段只抛 IOException，到不了这里
         BrowserAudit.note(browser, confirm, session.currentPageUrl(), name(), args, out.ok);   // 审计（内网浏览器方案 BR8）

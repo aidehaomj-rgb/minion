@@ -95,9 +95,9 @@ public class BrowserManager {
     public void bindTabHandle(String sessionId, com.minion.core.tools.browser.BrowserTabHandle handle) {
         if (sessionId == null || sessionId.trim().isEmpty() || handle == null) return;
         handle.own(sessionId);   // 页签租约、用户接管的作用域都按它算（浏览器对标优化 P0-1 / P0-6）
-        tabHandles.put(sessionId, handle);
-        // browser.preserveLeaseOnRebind=false：换了新句柄就不认这个对话原来的专属页签
+        // browser.preserveLeaseOnRebind=false：换了新句柄就不认这个对话原来的专属页签（先放掉旧租约、旧句柄，再登记新句柄）
         if (!config.preserveLeaseOnRebind) releaseTabLease(sessionId);
+        tabHandles.put(sessionId, handle);
     }
 
     /** 某个会话登记的页签句柄；没登记过是 null */
@@ -111,7 +111,11 @@ public class BrowserManager {
      */
     public void releaseTabLease(String sessionId) {
         BrowserSession s = existingSession();
-        if (s != null && sessionId != null && !sessionId.trim().isEmpty()) s.leases().release(sessionId);
+        if (s == null || sessionId == null || sessionId.trim().isEmpty()) return;
+        s.releaseOwnedLease(sessionId, "session_end");   // 带原因记审计
+        com.minion.core.tools.browser.BrowserTabHandle handle = tabHandles.remove(sessionId);
+        // 严格隔离：句柄解绑——不然它还指着那张已经放开的页签，下一次调用会被当成「指错页」挡回去
+        if (handle != null && config.tabLeaseEnforced) handle.reset();
     }
 
     /** Browser 工具的审计记不记动作页签的真实地址（tools.json 的 browser.auditActualTargetUrl 与 actionAuditActualTargetUrl 配套 AND） */
@@ -340,7 +344,8 @@ public class BrowserManager {
     private com.google.gson.JsonObject onSessionTab(String sessionId, BrowserSession s, BrowserSession.TabCall<com.google.gson.JsonObject> call) throws java.io.IOException {
         com.google.gson.JsonObject out;
         com.minion.core.tools.browser.BrowserTabHandle handle = sessionId == null ? null : tabHandles.get(sessionId);
-        if (handle != null && handle.bound()) out = s.withHandle(handle, call);
+        // 面板上用户亲手点的 / 面板读状态：按用户路径走，不套对话租约（句柄指着哪一页就读哪一页，不新建页签、不改绑定）
+        if (handle != null && handle.bound()) out = s.asUser(() -> s.withHandle(handle, call));
         else out = call.run();
         return out;
     }

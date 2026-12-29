@@ -89,8 +89,7 @@ public class TabAuditJournalTest {
         h.own(owner);
         String tid = session().createTab(fixtures.url(pagePath == null ? "/danger.html" : pagePath));
         assertFalse(tid.isEmpty());
-        h.bind(tid);
-        session();
+        session().bindHandleAndLease(h, tid);   // 严格隔离：绕过租约表直接 h.bind 的页签，下一次调用会被挡回去；显式认领走这里
         return h;
     }
 
@@ -141,9 +140,10 @@ public class TabAuditJournalTest {
         BrowserTabHandle h = newBoundHandle("owner-reason", "/danger.html");
         String[] reasons = {"timeout", "steer", "completed", "manual"};
         for (String reason : reasons) {
-            session().leases().bind("owner-reason", h.targetId());
+            session().bindHandleAndLease(h, h.targetId());   // 严格隔离：放掉之后要再登记上，句柄才继续算数
             assertTrue(session().releaseOwnedLease("owner-reason", reason));
         }
+        session().bindHandleAndLease(h, h.targetId());   // 句柄指回自己名下的页签，再取 status
         JsonObject st = status(tool(h));
         assertTrue(st.has("tabAudit"));
         List<String> recorded = new ArrayList<String>();
@@ -184,8 +184,6 @@ public class TabAuditJournalTest {
     @Test public void defaultSwitchOffWritesNothingAndStatusByteIdenticalBaseline() throws Exception {
         assertFalse(cfg.tabAuditEnabled);
         BrowserTabHandle h = newBoundHandle("sess-off", "/danger.html");
-        session().leases().bind("sess-off", h.targetId());
-        assertTrue(session().releaseOwnedLease("sess-off", "manual"));
         ToolResult r1 = tool(h).execute(json("action", "status"));
         assertTrue(r1.output, r1.ok);
         assertFalse(r1.output.contains("tabAudit"));
@@ -193,6 +191,9 @@ public class TabAuditJournalTest {
         assertEquals(0, TabAuditJournal.shared().totalCount());
         ToolResult r2 = tool(h).execute(json("action", "status"));
         assertEquals(r1.output, r2.output);
+        assertTrue("放租约（句柄随之作废）", session().releaseOwnedLease("sess-off", "manual"));
+        assertEquals("审计关着：放租约也不写事件", 0, TabAuditJournal.shared().size());
+        assertEquals(0, TabAuditJournal.shared().totalCount());
     }
 
     @Test public void concurrentRecordingKeepsEntriesWholeAndSeqOrdered() throws Exception {
@@ -227,7 +228,7 @@ public class TabAuditJournalTest {
         cfg.tabAuditEnabled = true;
         BrowserTabHandle h = newBoundHandle("sess-A", "/danger.html");
         BrowserSession s = session();
-        s.switchTab(h.targetId(), null);
+        s.asToolOwner("sess-A", () -> s.switchTab(h.targetId(), null));   // 严格隔离：不带会话号的调用碰不到租约页
         JsonObject pause = s.pauseForUserTakeover("sess-A", h.targetId());
         assertNotNull(pause);
         JsonObject resume = s.resumeFromUserTakeover();

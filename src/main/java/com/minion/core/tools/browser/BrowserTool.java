@@ -108,6 +108,8 @@ public class BrowserTool implements Tool {
             // 导航途中弹出来的弹窗（离开确认）：同样是 waiting_user + 弹窗内容，不是一句命令超时
             JsonObject dialog = e instanceof CdpClient.DialogInterrupted ? ((CdpClient.DialogInterrupted) e).dialog
                     : e instanceof BrowserSession.DialogPending ? ((BrowserSession.DialogPending) e).dialog : null;
+            // 严格隔离挡回去的（页签是别的对话的 / 名额满了）：没有执行，也没有页面副作用
+            if (dialog == null && e instanceof BrowserSession.LeaseRefusal) return ToolResult.errorWithoutSideEffects(e.getMessage());
             return dialog == null ? ToolResult.error(e.getMessage()) : ToolResult.error(BrowserSession.waitingForDialog(dialog, action, true).toString());
         } finally {
             if (markedReadOnly) BrowserCallContext.readOnly(wasReadOnly);

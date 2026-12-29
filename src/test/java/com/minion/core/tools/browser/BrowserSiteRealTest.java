@@ -496,10 +496,13 @@ public class BrowserSiteRealTest {
             assertFalse(lastSystem(child).contains("[当前站点档案"));
             assertTrue("角色提示词本身照旧", lastSystem(child).startsWith("[子代理角色定义 browser]\n"));
 
-            // 工具用过一次、句柄绑在了 danger.html 那个页签上；会话当前却在别的页签上：不拿别的页签当这个会话的，也不拿绑定的那个页签硬凑
+            // 严格隔离：带句柄的工具第一次用会另开这个对话自己的专属页签；显式 switch_tab 到 danger.html 那个页签才登记成它的
+            // （会话当前就在那一页上：不拿别的页签当这个会话的，也不拿绑定的那个页签硬凑）
             assertTrue(open(fixtures.url("/danger.html")));
-            assertTrue("带句柄的工具用一次，句柄就绑上了", rigAction.execute(json("action", "status")).ok);
+            String dangerTab = status().get("tab").getAsString();
+            assertTrue("显式切到 danger.html 那个页签", rigAction.execute(json("action", "switch_tab", "targetId", dangerTab)).ok);
             assertTrue(rigHandle.bound());
+            assertEquals("绑的就是那一页", dangerTab, rigHandle.targetId());
             child.addTurn("看完了");
             runChild(loop, "browser");
             assertEquals(4, child.requests.size());
@@ -514,11 +517,14 @@ public class BrowserSiteRealTest {
             runChild(loop, "browser");
             assertEquals(5, child.requests.size());
             assertTrue("按句柄绑定的页取站点档案（bound 在 oa 站），不被句柄外的当前页签带偏", lastSystem(child).contains("办公OA（oa）"));
+            // 严格隔离：没有会话号的调用切不到租约页；对话结束（租约释放、句柄解绑）之后那一页不再是谁的专属页，会话当前页签才回得去
+            manager.releaseTabLease("s1");
+            assertFalse("租约释放后句柄解绑", rigHandle.bound());
             assertTrue(tool.execute(json("action", "switch_tab", "targetId", bound)).ok);
             child.addTurn("看完了");
             runChild(loop, "browser");
             assertEquals(6, child.requests.size());
-            assertTrue("回到绑定的页签上又有了", lastSystem(child).contains("办公OA（oa）"));
+            assertTrue("会话当前回到那一页上又有了", lastSystem(child).contains("办公OA（oa）"));
             // 有定义、但不是 browser 的子 Agent：哪怕此刻所在页面有档案，也没有这一段
             java.nio.file.Path agents = Files.createDirectories(java.nio.file.Paths.get(workspaceDir.toString()).resolve(".minion").resolve("agents"));
             Files.write(agents.resolve("researcher.md"), "---\nname: researcher\ndescription: 只看资料\ntools: Read\n---\n你是资料员，只读文件。\n"

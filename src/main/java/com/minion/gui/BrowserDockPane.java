@@ -701,7 +701,9 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
      */
     private void chooseTabLegacy(TabItem picked, BrowserManager manager, String title) {
         BrowserTabHandle handle = manager == null || sessionId == null ? null : manager.tabHandle(sessionId);
-        if (handle != null) {
+        // 严格隔离（browser.tabLeaseEnforced=true）：下拉只改画面。把模型的句柄改绑到选中的页签，等于让模型去操作一张不在它租约表里的页签——
+        // 下一条动作会被隔离挡回去；用户想让它换页签，让模型自己 switch_tab（切换后登记成它的专属页签）
+        if (handle != null && (manager == null || !manager.config().tabLeaseEnforced)) {
             try {
                 tabBinder.bind(handle, picked.targetId);
                 displayTargetId = picked.targetId;

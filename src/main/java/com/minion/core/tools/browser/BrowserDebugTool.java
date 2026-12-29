@@ -75,7 +75,7 @@ public class BrowserDebugTool implements Tool {
                     return ToolResult.errorWithoutSideEffects("未知 action: "+action+"（支持 network/response_body/console/page/audit）");
                 }
             }));
-        }catch(IOException e){out=ToolResult.error(e.getMessage());}catch(RuntimeException e){throw e;}catch(Exception e){out=ToolResult.error(e.toString());}
+        }catch(IOException e){out=e instanceof BrowserSession.LeaseRefusal?ToolResult.errorWithoutSideEffects(e.getMessage()):ToolResult.error(e.getMessage());}catch(RuntimeException e){throw e;}catch(Exception e){out=ToolResult.error(e.toString());}
         out=redactedOutput(out,action);
         BrowserAudit.note(browser,confirmGate,session.currentPageUrl(),name(),args,out.ok);return out;
     }

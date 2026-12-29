@@ -767,7 +767,7 @@ public class BrowserSession {
             return out;
         }
         try {
-            return runOnTab(tab, null, PANEL_RESUME_WAIT_MS, () -> resumeFromPanelOn(tab, r, owner, choice, out));
+            return asUser(() -> runOnTab(tab, null, PANEL_RESUME_WAIT_MS, () -> resumeFromPanelOn(tab, r, owner, choice, out)));
         } catch (IOException | RuntimeException problem) {
             String state2 = panelStateOf(reliabilityFor(tab.targetId), takeoverCovers(tab.targetId, owner));
             out.addProperty("ok", false); out.addProperty("state", state2);
@@ -1707,6 +1707,7 @@ public class BrowserSession {
             current = null;
             if (launcher.attachOnly()) {
                 Tab owned = ownedTargetId.isEmpty() ? null : attachExisting(ownedTargetId, false);
+                if (owned != null && leases.ownerOf(owned.targetId) != null) owned = null;   // 已经被某个对话显式认领：不再当共用的默认页签
                 if (owned == null) {
                     String id = createBlankTarget();
                     if (id.isEmpty()) throw new IOException("无法在已运行的 Chrome 里打开页签");
@@ -2191,15 +2192,139 @@ public class BrowserSession {
         return tab == null ? "" : tab.url;
     }
 
+    /** 页签隔离拒绝的统一前缀：工具层据此跳过失败之后的页签探测（闭环收尾、阻断分类），不再去碰那个不属于本对话的页签 */
+    static final String LEASE_REFUSAL_MARK = "【页签隔离】";
+
     /** 别的对话的专属页签：挡回去时说的话（不说「去停掉那个对话」） */
     private static String leaseRefusal(String targetId) {
-        return "标签页 " + targetId + " 是另一个对话的专属页签；本次未执行。请用 new_tab 建立自己的页签，或者 switch_tab 回自己的页签";
+        return LEASE_REFUSAL_MARK + "标签页 " + targetId + " 是另一个对话的专属页签；本次未执行。请用 new_tab 建立自己的页签，或者 switch_tab 回自己的页签";
     }
 
-    /** 这个页签是别的对话登记了租约的专属页：挡回去。没开专属页签就没有租约；tabLeaseEnforced=false 不查 */
+    /** 严格隔离：专属页签的名额用完了（新建、认领都做不了） */
+    static String leaseCapRefusal(int max) {
+        return LEASE_REFUSAL_MARK + "当前浏览器专属页签已达上限 " + max + "（browser.maxTabLeases）：本次未执行，没有落到任何页签上。"
+                + "请先关闭其它对话闲置的标签页（关掉对话即释放），或者调高 browser.maxTabLeases 后重试";
+    }
+
+    /** 严格隔离：句柄指着的页签不在本对话名下（面板切过显示、用户亲手操作过、或者租约已经被释放） */
+    private static String staleHandleRefusal(String targetId, String holder) {
+        return LEASE_REFUSAL_MARK + "句柄指着的标签页 " + targetId
+                + (holder == null || holder.isEmpty() ? " 没有登记在本对话名下" : " 是另一个对话的专属页签")
+                + "；本次未执行，句柄已解绑。请重新发起调用（本对话会回到自己的专属页签），"
+                + "或者用 switch_tab 显式切到它（切换后登记为本对话的专属页签）";
+    }
+
+    /** 严格隔离：不开自动新建时，这个对话还没有自己的专属页签 */
+    private static String noOwnTabRefusal() {
+        return LEASE_REFUSAL_MARK + "严格隔离已开启（browser.tabLeaseEnforced=true）且 browser.tabLeaseAutoCreate=false："
+                + "这个对话还没有自己的专属页签，本次未执行。请先 new_tab 建立自己的页签，或者 switch_tab 到一个没有被别的对话占用的页签";
+    }
+
+    /** 严格隔离：专属页签没建出来 */
+    private static String dedicatedTabFailed(String why) {
+        return LEASE_REFUSAL_MARK + "没能给这个对话新建专属页签，本次未执行，没有落到任何页签上：" + (why == null || why.isEmpty() ? "未知原因" : why);
+    }
+
+    /** 严格隔离：动作下发前核对失败（租约在绑定之后、命令发出之前被释放或换走） */
+    private static String leaseLostBeforeDispatch(String targetId) {
+        return LEASE_REFUSAL_MARK + "标签页 " + targetId + " 在动作下发前已经不在本对话的租约表里；本次未执行。请重新观察后再发起";
+    }
+
+    /**
+     * 这个页签是别的对话登记了租约的专属页：挡回去。tabLeaseEnforced=false 不查；用户亲手点的（面板）不查；
+     * tabLeaseAutoCreate=false 也照查——不开自动新建不等于可以动别人已经租着的页签
+     */
     private void refuseForeignLease(String owner, String targetId) throws IOException {
-        if (!cfg().tabLeaseEnforced || !cfg().tabLeaseAutoCreate || targetId == null || targetId.isEmpty()) return;
-        if (leases.leasedByOther(owner == null ? "" : owner, targetId)) throw new NotDispatched(leaseRefusal(targetId));
+        if (!cfg().tabLeaseEnforced || userDriving.get() != null || targetId == null || targetId.isEmpty()) return;
+        if (leases.leasedByOther(owner == null ? "" : owner, targetId)) throw new LeaseRefusal(leaseRefusal(targetId));
+    }
+
+    /** 开着强制、连的是扁平浏览器端点、而且这是一个对话的句柄（登记了会话号）：走严格隔离；无会话号的句柄是独立的直接作用域 */
+    boolean enforcedHandle(BrowserTabHandle handle) {
+        return handle != null && flatten && cfg().tabLeaseEnforced && !handle.ownerKey().isEmpty();
+    }
+
+    /** 同上，而且不是用户亲手点的（面板上的按钮走用户路径） */
+    private boolean strictHandle(BrowserTabHandle handle) {
+        return enforcedHandle(handle) && userDriving.get() == null;
+    }
+
+    /**
+     * 动作下发前的最后一道核对：这个页签此刻仍是本对话的租约页（在页签锁里面、发第一条命令之前做）。
+     * 无会话号的直接作用域、直连模式、用户亲手点的都不查
+     */
+    private void assertLeaseBeforeDispatch(String targetId) throws IOException {
+        if (!flatten || !cfg().tabLeaseEnforced || userDriving.get() != null) return;
+        String owner = callOwner();
+        if (owner.isEmpty()) return;
+        if (targetId == null || targetId.isEmpty() || !owner.equals(leases.ownerOf(targetId)))
+            throw new LeaseRefusal(leaseLostBeforeDispatch(targetId == null ? "" : targetId));
+    }
+
+    /**
+     * 显式认领（switch_tab / new_tab switch=true / 动作参数里的 targetId / click follow）：检查和登记租约在同一个 leases 临界区里完成。
+     * 别人的租约页挡回去；没被租的页签登记成本对话的专属页签（换页签就是换租约，原来那张放开，变成谁也不会自动认领的普通页）；
+     * 名额满了挡回去。tabLeaseEnforced=false、直连模式、无会话号、用户亲手点的：不查也不登记
+     */
+    private String claimExplicitTarget(String owner, String targetId) throws IOException {
+        if (!flatten || !cfg().tabLeaseEnforced || userDriving.get() != null
+                || owner == null || owner.isEmpty() || targetId == null || targetId.isEmpty()) return null;
+        leases.retain(this::tabAlive);   // 先把已经关掉的页签的租约清掉，免得死租约占着名额
+        int max = cfg().maxTabLeasesClamped();
+        synchronized (leases) {
+            String holder = leases.ownerOf(targetId);
+            if (holder != null && !holder.equals(owner)) throw new LeaseRefusal(leaseRefusal(targetId));
+            String previous = leases.targetOf(owner);
+            if (!leases.bindWithinLimit(owner, targetId, max)) throw new LeaseRefusal(leaseCapRefusal(max));
+            if (previous != null && !previous.equals(targetId))
+                auditTab("release", owner, previous, "lease_release", "rebind", "换页签让出旧页租约");
+            auditLeaseBind(owner, targetId);
+            leases.touch(owner);
+            return previous;
+        }
+    }
+
+    /** 认领之后切换本身没成（站点策略等）：把租约放回原处，句柄和租约不留半截（已经不在本对话名下就不动） */
+    private void rollbackClaim(String owner, String targetId, String previous) {
+        if (!flatten || !cfg().tabLeaseEnforced || owner == null || owner.isEmpty()
+                || targetId == null || targetId.isEmpty()) return;
+        synchronized (leases) {
+            if (!owner.equals(leases.ownerOf(targetId))) return;
+            leases.releaseTarget(targetId);
+            if (previous != null && !previous.equals(targetId) && leases.ownerOf(previous) == null) leases.bind(owner, previous);
+        }
+        auditTab("release", owner, targetId, "lease_release", "switch_failed", "切换没有做成，撤回认领");
+    }
+
+    /**
+     * 严格隔离：共用的默认页签被某个对话显式认领之后就不再是「共用」的——马上换一个没被租的页签顶上（没有就另开一个空白页），
+     * 免得没有会话号的调用、或者用户面板上没绑页签的动作，落在某个对话的专属页上。
+     * browser.switchTabTouchGlobalCurrent=true（回退开关）时不换：共用的默认页签照 2.4.40 的口径跟着显式切换走
+     */
+    private void retireSharedDefaultIfLeased(String targetId) {
+        if (!flatten || !cfg().tabLeaseEnforced || cfg().switchTabTouchGlobalCurrent
+                || targetId == null || targetId.isEmpty()) return;
+        Tab now = current;
+        if (now == null || now.detached || !targetId.equals(now.targetId) || leases.ownerOf(targetId) == null) return;
+        synchronized (structureLock) {
+            if (current != now) return;
+            current = null;
+            try { ensureCurrentTab(); }
+            catch (IOException failed) { current = now; }   // 换不出来：维持原样，总比没有默认页签强
+        }
+    }
+
+    /** 把已经关掉的页签的租约清掉（名额不会被死租约占着） */
+    void sweepDeadLeases() { leases.retain(this::tabAlive); }
+
+    /** 严格隔离：按现有租约和预订，这个对话再要一张专属页签的名额还有没有（只读判断，给 new_tab 建页之前用） */
+    boolean hasLeaseSlotFor(String ownerKey) { return leases.hasSlotFor(ownerKey, cfg().maxTabLeasesClamped()); }
+
+    /** 新建的页签没能登记成本对话的专属页签（名额刚被占满）：把它关掉，不留无主的空白页；关掉了返回 true */
+    boolean discardNewTab(String targetId) {
+        if (targetId == null || targetId.isEmpty() || leases.ownerOf(targetId) != null) return false;
+        closeTargetQuietly(targetId);
+        return true;
     }
 
     /** 共用的默认页签是哪个（没连上为 null） */
@@ -2275,10 +2400,12 @@ public class BrowserSession {
      */
     private boolean claimableBy(String owner, Tab tab) {
         if (tab == null || tab.detached || tab.targetId.isEmpty()) return false;
-        String holder = leases.ownerOf(tab.targetId);
-        if (holder != null && !holder.equals(owner)) return false;
         if (blankPage(tab.url)) return false;
-        leases.bind(owner, tab.targetId);
+        synchronized (leases) {   // 检查和认领同一临界区；登记不上（刚被别的对话租走）就不算认领
+            String holder = leases.ownerOf(tab.targetId);
+            if (holder != null && !holder.equals(owner)) return false;
+            if (!leases.bind(owner, tab.targetId)) return false;
+        }
         auditTab("claim", owner, tab.targetId, "claim_tab", "", "认领专属页签");
         if (tab == current) current = null;
         return true;
@@ -2331,6 +2458,107 @@ public class BrowserSession {
         return tabsById.get(id);
     }
 
+    /**
+     * 严格隔离下这个对话这次调用落在哪个页签上：只认自己租约表里的页签，句柄绑定和租约核对在同一个 leases 临界区里完成。
+     * <ul>
+     * <li>句柄指着的页签不在本对话名下（面板切过显示、用户亲手操作过、租约已被释放）：解绑并拒绝，什么都不发；
+     *   自己那一页被关掉了就当没有专属页签，下面另建。</li>
+     * <li>这个对话原来就有专属页签：核对仍是自己的租约才绑上去接着用。</li>
+     * <li>还没有：tabLeaseAutoCreate=false 就拒绝（请先 new_tab / switch_tab）；否则新建专属页签并登记租约。
+     *   名额满了、新建失败一律拒绝——绝不退回共用的默认页签，也绝不落别人的页签。</li>
+     * </ul>
+     * 返回 true = 刚新建了专属页签，而且这次调用会改页面（调用方据此把依据旧观察的动作挡回去）。
+     */
+    private boolean bindForCallStrict(BrowserTabHandle handle) throws IOException {
+        String owner = handle.ownerKey();
+        boolean wasBound = handle.bound();
+        String held;
+        synchronized (leases) {
+            String bound = wasBound ? handle.targetId() : "";
+            if (!bound.isEmpty() && !owner.equals(leases.ownerOf(bound))) {
+                String holder = leases.ownerOf(bound);
+                if (tabAlive(bound)) { handle.reset(); throw new LeaseRefusal(staleHandleRefusal(bound, holder)); }
+                releaseTargetAudited(bound, "destroyed");
+                handle.reset();
+            }
+            held = leases.targetOf(owner);
+            if (held == null) handle.reset();
+            else if (!wasBound && !cfg().preserveLeaseOnRebind) { releaseOwnerAudited(owner, "completed"); handle.reset(); held = null; }
+            else { handle.provisional(false); handle.bind(held); }
+        }
+        if (held != null) {
+            Tab live = null;
+            try { live = lookupTab(held); } catch (IOException | RuntimeException gone) { live = null; }
+            if (live != null && !live.detached) return false;
+            releaseTargetAudited(held, "destroyed");   // 页签已经关了：租约作废，下面另建
+            handle.reset();
+        }
+        if (!cfg().tabLeaseAutoCreate) throw new LeaseRefusal(noOwnTabRefusal());
+        Tab created = createDedicatedTabStrict(owner);
+        synchronized (leases) {
+            if (!owner.equals(leases.ownerOf(created.targetId))) {
+                handle.reset();
+                closeTargetQuietly(created.targetId);
+                throw new LeaseRefusal(leaseLostBeforeDispatch(created.targetId));
+            }
+            handle.provisional(false); handle.bind(created.targetId);
+        }
+        return callChangesPage();
+    }
+
+    /**
+     * 用户在面板上亲手点的（asUser）：不认领、不抢、不解绑、不新建——句柄已经绑着就用它那一页（哪怕那一页此刻登记在别的对话名下，
+     * 那是用户自己的决定；模型的下一次调用会被严格隔离挡回去）；还没绑、这个对话有自己的专属页签就用它；
+     * 都没有：就在当前的页签上做，句柄不绑、租约不登记——用户自己打开的页面留给用户，模型下一次调用会另开自己的专属页签
+     */
+    private void bindForUserStrict(BrowserTabHandle handle) throws IOException {
+        if (handle.bound()) return;
+        Tab held = liveLeasedTab(handle.ownerKey());
+        if (held != null) { handle.provisional(false); handle.bind(held.targetId); }
+    }
+
+    /**
+     * 句柄这次落在哪个页签上（租约和句柄绑定一次定下来）；返回 true = 刚新建了专属页签、而且这次调用会改页面。
+     * 严格隔离走 {@link #bindForCallStrict}（用户亲手点的走 {@link #bindForUserStrict}）；其余按 2.4.44 的老路
+     */
+    private boolean bindHandleForCall(BrowserTabHandle handle) throws IOException {
+        if (!enforcedHandle(handle)) {
+            boolean fresh = bindForCall(handle);
+            followLease(handle);
+            return fresh;
+        }
+        if (userDriving.get() != null) { bindForUserStrict(handle); return false; }
+        return bindForCallStrict(handle);
+    }
+
+    /**
+     * 严格隔离：给这个对话新开一个专属页签（空白页）并登记租约。名额满了、新建 / 附着失败、登记失败：一律抛 {@link LeaseRefusal}，
+     * 刚建的页签回收掉——调用方绝不退回共用的默认页签。CDP 建页在 leases 锁外做，锁只护名额预订和登记
+     */
+    private Tab createDedicatedTabStrict(String owner) throws IOException {
+        ensureConnected();
+        leases.retain(this::tabAlive);
+        int max = cfg().maxTabLeasesClamped();
+        if (!leases.tryReserveSlot(owner, max)) throw new LeaseRefusal(leaseCapRefusal(max));
+        String id = "";
+        try {
+            id = createBlankTarget();
+            if (!id.isEmpty()) attach(id, "about:blank");
+        } catch (IOException | RuntimeException notAttachable) {
+            if (!id.isEmpty()) closeTargetQuietly(id);   // 刚建的空白页 attach 失败：回收掉，不留无主孤儿空白页
+            throw new LeaseRefusal(dedicatedTabFailed(notAttachable.getMessage()));
+        } finally {
+            leases.cancelReservation(owner);
+        }
+        if (id.isEmpty()) throw new LeaseRefusal(dedicatedTabFailed("浏览器没有返回新页签"));
+        boolean bound;
+        synchronized (leases) { bound = leases.bindWithinLimit(owner, id, max); }
+        if (!bound) { closeTargetQuietly(id); throw new LeaseRefusal(leaseCapRefusal(max)); }
+        Tab tab = tabsById.get(id);
+        if (tab == null) { releaseTargetAudited(id, "destroyed"); throw new LeaseRefusal(dedicatedTabFailed("新页签没有附着上")); }
+        return tab;
+    }
+
     /** 新建专属页后放弃时的兜底回收：尽力 Target.closeTarget，并清掉本地附着记录 */
     private void closeTargetQuietly(String targetId) {
         try {
@@ -2376,6 +2604,17 @@ public class BrowserSession {
     public void bindHandleAndLease(BrowserTabHandle handle, String targetId) throws IOException {
         if (handle == null || targetId == null || targetId.isEmpty()) return;
         String owner = handle.ownerKey();
+        if (strictHandle(handle)) {
+            // 严格隔离：认领（检查 + 登记租约）和句柄绑定在同一个临界区里完成；登记不上句柄就不动
+            synchronized (leases) {
+                claimExplicitTarget(owner, targetId);
+                handle.provisional(false);
+                handle.bind(targetId);
+            }
+            retireSharedDefaultIfLeased(targetId);
+            windows.claim(targetId, owner);
+            return;
+        }
         windows.claim(targetId, owner);
         synchronized (leases) {
             refuseForeignLease(owner, targetId);
@@ -2391,11 +2630,12 @@ public class BrowserSession {
         }
     }
 
-    /** 刚换到新建的专属页签上：依据共用页签上的观察做出来的动作挡回去，让模型在新页签上重新观察 */
-    private NotDispatched refuseOnFreshTab(BrowserTabHandle handle) {
-        return new NotDispatched("这个对话第一次使用浏览器：已经为它建了专属页签（targetId=" + handle.targetId()
-                + "），这次调用没有执行——它依据的是共用页签上的观察。请先在专属页签上重新观察（Browser open 打开要去的地址，"
-                + "或 BrowserAction status / ax_snapshot / 截图）再动作");
+    /** 刚换到新建的专属页签上：依据别的页签上的观察做出来的动作挡回去，让模型在新页签上重新观察 */
+    private NotDispatched refuseOnFreshTab(BrowserTabHandle handle, boolean strict) {
+        String message = "这个对话第一次使用浏览器：已经为它建了专属页签（targetId=" + handle.targetId()
+                + "），这次调用没有执行——它依据的是" + (strict ? "别的页签" : "共用页签") + "上的观察。请先在专属页签上重新观察（Browser open 打开要去的地址，"
+                + "或 BrowserAction status / ax_snapshot / 截图）再动作";
+        return strict ? new LeaseRefusal(LEASE_REFUSAL_MARK + message) : new NotDispatched(message);
     }
 
     /** 绑着的页签没了（被关掉了）：租约作废、句柄解绑。下一次调用给这个对话另建专属页签，不会落回共用的默认页签 */
@@ -2417,7 +2657,9 @@ public class BrowserSession {
         String leaseOwner = leases.ownerOf(tab.targetId);
         if (leaseOwner != null && !leaseOwner.isEmpty() && !leaseOwner.equals(ownerKey == null ? "" : ownerKey))
             throw new IOException("目标页签属于其他会话租约，跳过探测");
-        return runOnTab(tab, callHandle(), TAB_LOCK_WAIT_MS, call);
+        if (ownerKey == null || ownerKey.trim().isEmpty()) return runOnTab(tab, callHandle(), TAB_LOCK_WAIT_MS, call);
+        final String owner = ownerKey.trim();   // 严格隔离：下发前按发起方核对租约（没登记在本对话名下的页签不探）
+        return asToolOwner(owner, () -> runOnTab(tab, callHandle(), TAB_LOCK_WAIT_MS, call));
     }
 
     /** 在指定页签上执行一次调用；targetId 为空用默认页签。别的会话切页签不影响这里。 */
@@ -2430,10 +2672,19 @@ public class BrowserSession {
         }
         return locked(() -> onTabLocked(targetId, call));
     }
+
+    /** 同上；{@code ownerKey} = 发起这次调用的对话（工具入口显式带进来）：下发前按它核对页签租约，不属于它的页签不碰 */
+    public <T> T onTab(String targetId, String ownerKey, TabCall<T> call) throws IOException {
+        if (ownerKey == null || ownerKey.trim().isEmpty()) return onTab(targetId, call);
+        final String owner = ownerKey.trim();
+        return asToolOwner(owner, () -> onTab(targetId, call));
+    }
+
     private <T> T onTabLocked(String targetId, TabCall<T> call) throws IOException {
         ensureConnected();
         Tab tab = current;
         if (targetId != null && !targetId.isEmpty() && !targetId.equals(tab.targetId)) tab = lookupTab(targetId);
+        assertLeaseBeforeDispatch(tab == null ? "" : tab.targetId);
         Tab previous = current;
         if (tab != previous) {
             current = tab;
@@ -2472,6 +2723,7 @@ public class BrowserSession {
             callScope.set(mine); activeScopes.put(mine, Boolean.TRUE); entered = true;
             if (previous == null) BrowserReliability.scopedPageVersion(cfg().scopedPageVersion);   // 探针脚本按它决定版本串带不带目标指纹
             noteCaller(handle, tab);
+            assertLeaseBeforeDispatch(tab == null ? "" : tab.targetId);   // 页签锁已拿到、第一条命令还没发：此刻核对租约
             enableDomains();
             return call.run();
         } finally {
@@ -2531,16 +2783,23 @@ public class BrowserSession {
         if (handle == null) return inLegacyScope(null, call);
         return inLegacyScope(handle, new TabCall<T>() {
             @Override public T run() throws IOException {
+                ensureConnected();
                 if (!targetId.isEmpty()) {
-                    ensureConnected();
                     Tab tab = resolveTab(targetId);   // 不存在就在这里抛「标签页不存在」
-                    refuseForeignLease(handle.ownerKey(), tab.targetId);
-                    handle.provisional(false); handle.bind(tab.targetId);
+                    if (strictHandle(handle)) {
+                        synchronized (leases) {   // 显式指定页签 = 显式认领：登记不上句柄就不动
+                            claimExplicitTarget(handle.ownerKey(), tab.targetId);
+                            handle.provisional(false); handle.bind(tab.targetId);
+                        }
+                        retireSharedDefaultIfLeased(tab.targetId);
+                    } else {
+                        refuseForeignLease(handle.ownerKey(), tab.targetId);
+                        handle.provisional(false); handle.bind(tab.targetId);
+                    }
                 }
-                boolean fresh = bindForCall(handle);
-                followLease(handle);
+                boolean fresh = bindHandleForCall(handle);
                 noteCaller(handle, null);
-                if (fresh && !BrowserCallContext.navigation() && userDriving.get() == null) throw refuseOnFreshTab(handle);
+                if (fresh && !BrowserCallContext.navigation() && userDriving.get() == null) throw refuseOnFreshTab(handle, enforcedHandle(handle));
                 try { return onTab(handle.targetId(), call); }
                 catch (IOException e) {
                     if (e.getMessage() != null && e.getMessage().startsWith("标签页不存在")) leaseLost(handle);
@@ -2587,15 +2846,22 @@ public class BrowserSession {
             ensureConnected();
             if (!targetId.isEmpty()) {
                 tab = resolveTab(targetId);   // 不存在就在这里抛「标签页不存在」
-                refuseForeignLease(handle.ownerKey(), tab.targetId);
-                handle.provisional(false); handle.bind(tab.targetId);
+                if (strictHandle(handle)) {
+                    synchronized (leases) {   // 显式指定页签 = 显式认领：登记不上句柄就不动
+                        claimExplicitTarget(handle.ownerKey(), tab.targetId);
+                        handle.provisional(false); handle.bind(tab.targetId);
+                    }
+                    retireSharedDefaultIfLeased(tab.targetId);
+                } else {
+                    refuseForeignLease(handle.ownerKey(), tab.targetId);
+                    handle.provisional(false); handle.bind(tab.targetId);
+                }
             }
-            fresh = bindForCall(handle);
-            followLease(handle);
+            fresh = bindHandleForCall(handle);
             try { tab = resolveTab(handle.targetId()); }
             catch (IOException gone) { leaseLost(handle); throw gone; }
         }
-        if (fresh && !BrowserCallContext.navigation() && userDriving.get() == null) throw refuseOnFreshTab(handle);
+        if (fresh && !BrowserCallContext.navigation() && userDriving.get() == null) throw refuseOnFreshTab(handle, enforcedHandle(handle));
         return runOnTab(tab, handle, TAB_LOCK_WAIT_MS, call);
     }
 
@@ -4034,7 +4300,9 @@ public class BrowserSession {
     /** 发起页签管理动作的对话：调用里有句柄按句柄登记的会话号算；没有就按 latchTab（调用方句柄当时绑的页签）的租约持有者算 */
     private String callerOwner(String latchTab) {
         String owner = callOwner();
-        return owner.isEmpty() && latchTab != null && !latchTab.trim().isEmpty() ? safe(leases.ownerOf(latchTab)) : owner;
+        // 严格隔离：只认这次调用自己带的会话号，不按「闩锁页签的租约持有者」推定归属（没有会话号的调用不能冒充那个持有者去认领别的页签）
+        if (!owner.isEmpty() || cfg().tabLeaseEnforced) return owner;
+        return latchTab != null && !latchTab.trim().isEmpty() ? safe(leases.ownerOf(latchTab)) : owner;
     }
 
     /** 同上；{@code latchTab} 的意思见 {@link #createTab(String, String)} */
@@ -4047,6 +4315,17 @@ public class BrowserSession {
         SeenPage known=pages.get(targetId);
         if(known!=null)checkSitePolicy(value(known.info,"url"));
         Tab tab = lookupTab(targetId);
+        String caller = callerOwner(latchTab);
+        String leaseBefore = claimExplicitTarget(caller, targetId);   // 严格隔离：显式切换就是显式认领（别人的租约页 / 名额满了在这里挡回去）
+        try { String switched = switchTabOn(targetId, tab); retireSharedDefaultIfLeased(targetId); return switched; }
+        catch (IOException | RuntimeException failed) {
+            rollbackClaim(caller, targetId, leaseBefore);   // 切换本身没成（站点策略等）：认领撤回，句柄和租约不留半截
+            throw failed;
+        }
+    }
+
+    /** 目标页签已经找到、认领也办完了之后的切换本身（三种口径见 {@link #switchTab(String, String)}） */
+    private String switchTabOn(String targetId, Tab tab) throws IOException {
         if (!cfg().switchTabTouchGlobalCurrent) {
             // browser.switchTabTouchGlobalCurrent=false（默认）：只进到这个页签的上下文——共用的 current、连接上的默认会话、
             // 全局光标代次都不动（调用方随后自己 handle.bind）。收窄时拿目标页签的锁，不在人家正在跑的动作中间插进去
@@ -4067,6 +4346,7 @@ public class BrowserSession {
                 rememberSwitch(tab);
             }
         }
+        assertLeaseBeforeDispatch(tab.targetId);
         current = tab;
         agentActions.advanceEpoch("切换页签");   // 可视化光标：别的页签上的指针不该留在这一个上
         String url = currentUrl;   // 直连路径在 lookupTab 里已经切过去并记下了地址
@@ -4083,6 +4363,7 @@ public class BrowserSession {
 
     /** 已经在目标页签的上下文里：把域启用、地址问清楚（switchTabTouchGlobalCurrent=false 的那一条路） */
     private String switchedTo(String targetId, Tab tab) throws IOException {
+        assertLeaseBeforeDispatch(tab.targetId);
         enableDomains();
         String url;
         if (flatten) {
@@ -4119,6 +4400,11 @@ public class BrowserSession {
     private String closeTabLocked(String targetId, String latchTab) throws IOException {
         assertAutomaticAllowedOn(latchTab);
         refuseForeignLease(callerOwner(latchTab), targetId);   // browser.tabLeaseEnforced：别的对话的专属页签不关
+        String closer = callOwner();
+        if (flatten && cfg().tabLeaseEnforced && !closer.isEmpty() && userDriving.get() == null
+                && !closer.equals(leases.ownerOf(targetId)))
+            throw new LeaseRefusal(LEASE_REFUSAL_MARK + "标签页 " + targetId + " 不是本对话的专属页签；本次未执行。"
+                    + "对话只能关闭自己租约表里的页签（用户自己开的页签留给用户）");
         ensureConnected();JsonObject p=new JsonObject();p.addProperty("targetId",targetId);browserCommand("Target.closeTarget",p);
         synchronized (structureLock) {
             Tab closed = tabs.remove(targetId); tabsById.remove(targetId);
@@ -4821,6 +5107,12 @@ public class BrowserSession {
     static class NotDispatched extends FormFailure {
         private static final long serialVersionUID = 1L;
         NotDispatched(String message) { super(message); }
+    }
+
+    /** 页签隔离拒绝（严格隔离）：动作确定没有发到页面上，文字以 {@link #LEASE_REFUSAL_MARK} 开头 */
+    static final class LeaseRefusal extends NotDispatched {
+        private static final long serialVersionUID = 1L;
+        LeaseRefusal(String message) { super(message); }
     }
 
     /** 写前预检拒绝里的一种：绑定的是过期的观察（快照版本 / 页面版本变了，或者引用已经不在快照里）。reobserve=true 只对它做受控重观察 */

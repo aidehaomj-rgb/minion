@@ -622,10 +622,11 @@ public class BrowserActionTool implements Tool {
     ToolResult withBlockGuide(BrowserSession session, ToolResult out, String actualTarget, String actionTabId) {
         if (out == null || out.ok || !cfg().blockGuideEnabled || out.output == null) return out;
         if (out.output.contains(BrowserBlockGuide.MARK)) return out;
+        if (out.output.contains(BrowserSession.LEASE_REFUSAL_MARK)) return out;   // 页签隔离拒绝：不探那个页签，也不按它的页面去停它
         String tabId = actualTarget != null && !actualTarget.isEmpty() ? actualTarget : actionTabId;
         JsonObject scene = null;
         if (session.browserConnected() && !refusedBeforeDispatch(out.output)) {
-            try { scene = session.onTab(tabId, () -> BrowserReliability.object(session.inspect(BrowserBlockGuide.sceneScript()))); }
+            try { scene = session.onTab(tabId, handle == null ? "" : handle.ownerKey(), () -> BrowserReliability.object(session.inspect(BrowserBlockGuide.sceneScript()))); }
             catch (Exception noScene) { scene = null; }   // 页签关了 / 刚断开：只按报错文字归类
         }
         BlockGuidance guidance = BrowserBlockGuide.classify(scene == null ? "" : BrowserReliability.text(scene, "url"), scene, out.output);
@@ -671,6 +672,12 @@ public class BrowserActionTool implements Tool {
         } catch (RuntimeException notJson) { return out; }
     }
 
+    /** 页签管理动作（new_tab / switch_tab）记哪个地址：取那个页签自己记下的地址——切换之后会话的「当前页」可能还是别的页签，不能拿它当动作页的地址 */
+    private static String tabUrl(BrowserSession s,String targetId){
+        String known=s.knownTabUrl(targetId);
+        return known.isEmpty()?s.currentPageUrl():known;
+    }
+
     /** 动作真正落在的页签和那时它的地址：在页签上下文里读（onTab 把会话切回原来的页签之前） */
     private static void remember(BrowserSession s, String[] actual) {
         try { actual[0] = s.currentTabId(); actual[1] = s.currentPageUrl(); }
@@ -697,6 +704,7 @@ public class BrowserActionTool implements Tool {
                                           ToolResult base, String actionTabId, final JsonObject[] executed, final long[] truthCursor) {
         final BrowserConfig cl=closedLoopConfig();
         if(!cl.closedLoopDiagnostics && !cl.truthReceiptEnabled)return base;
+        if(base!=null&&base.output!=null&&base.output.contains(BrowserSession.LEASE_REFUSAL_MARK))return base;   // 页签隔离拒绝：动作没发出去，也不去那个页签上收尾
         final String boundId=actionTabId==null?"":actionTabId;
         final ToolResult[] holder=new ToolResult[]{base};
         final boolean[] reobserved=new boolean[]{false};
@@ -750,7 +758,7 @@ public class BrowserActionTool implements Tool {
             }
         };
         try{
-            if(!boundId.isEmpty())return session.onTab(boundId,work);
+            if(!boundId.isEmpty())return session.onTab(boundId,handle==null?"":handle.ownerKey(),work);
             return work.run();
         }catch(Exception failedOnTab){
             if(started[0])return holder[0];
@@ -936,12 +944,20 @@ public class BrowserActionTool implements Tool {
         if("new_tab".equals(action)){
             s.cursorNavStart("新页签");
             boolean newWindow=ToolArguments.bool(a,"newWindow",false);
-            String id=newWindow?s.createWindowTab(text(a,"value"),latch):s.createTab(text(a,"value"),latch);
             // switch 没显式传时按 browser.newTabSwitchDefault（2026-12-25 对标优化 P0-1，出厂 true）：新页签归本会话用，后面的动作都落在它上面
             // （多 Agent 并行时各用各的页签）。显式传了 true / false 以调用方为准
             boolean explicit=a.has("switch")&&!a.get("switch").isJsonNull();
             boolean sw=ToolArguments.bool(a,"switch",cfg().newTabSwitchDefault);
             String before=handle!=null&&handle.bound()?handle.targetId():"";
+            // 严格隔离：switch=true 要把这个新页签登记成本对话的专属页签——名额满了先拒绝，不先建出页签再发现登记不上
+            if(sw&&s.enforcedHandle(handle)){
+                s.sweepDeadLeases();
+                if(!s.hasLeaseSlotFor(handle.ownerKey())){
+                    s.cursorNavDone("新页签没有创建");
+                    return ToolResult.errorWithoutSideEffects(BrowserSession.leaseCapRefusal(s.cfg().maxTabLeasesClamped()));
+                }
+            }
+            String id=newWindow?s.createWindowTab(text(a,"value"),latch):s.createTab(text(a,"value"),latch);
             JsonObject out=new JsonObject();
             out.addProperty("action","new_tab");out.addProperty("targetId",id);out.addProperty("created",!id.isEmpty());
             if(newWindow&&!id.isEmpty())out.addProperty("windowId",safeWindowId(s,id));
@@ -953,16 +969,18 @@ public class BrowserActionTool implements Tool {
                 try{
                     String switched=s.switchTab(id,latch);
                     if(handle!=null)s.bindHandleAndLease(handle,id);
-                    actual[0]=id;actual[1]=s.currentPageUrl();
+                    actual[0]=id;actual[1]=tabUrl(s,id);
                     out.addProperty("switched",true);out.addProperty("bound",handle!=null&&handle.bound());
                     out.addProperty("message","已创建标签页: "+id+"；"+switched);
                 }catch(IOException|RuntimeException refused){
                     // 新页签已经建出来了，只是没切过去 / 没绑上（内核按页签归属拒绝，或者它一开就关了）：说清楚绑定还落在哪，不报成成功
                     s.cursorNavDone("新页签没有切换");
+                    boolean discarded=s.enforcedHandle(handle)&&s.discardNewTab(id);   // 严格隔离：没登记成本对话的专属页签就关掉，不留无主空白页
                     out.addProperty("switched",false);out.addProperty("bound",false);
                     out.addProperty("message","新页签已创建（"+id+"），但没有切换过去："+(refused.getMessage()==null?refused.toString():refused.getMessage()));
                     out.addProperty("hint",(handle==null?"会话的当前页签没有变":"本会话的页签绑定没有变"+(before.isEmpty()?"":"（仍是 "+before+"）"))
-                            +"；后面的动作不落在新页签上。要它归本会话用，先按报错处理，再 switch_tab（targetId="+id+"）");
+                            +(discarded?"；新页签没有登记成本对话的专属页签，已经关掉"
+                                    :"；后面的动作不落在新页签上。要它归本会话用，先按报错处理，再 switch_tab（targetId="+id+"）"));
                     return ToolResult.error(out.toString());
                 }
             }else{
@@ -986,7 +1004,7 @@ public class BrowserActionTool implements Tool {
             String target=s.resolveTabRef(text(a,"targetId"),integer(a,"index",0),text(a,"opener"));
             String out=s.switchTab(target,latch);
             if(handle!=null)s.bindHandleAndLease(handle,target);
-            actual[0]=target;actual[1]=s.currentPageUrl();
+            actual[0]=target;actual[1]=tabUrl(s,target);
             // 切到另一个页签也告诉界面：首次用浏览器/子 Agent 复用已开页签时同样展开工作区并把画面跟过去
             if(!target.isEmpty()&&manager!=null)manager.pageOpened(handle);
             s.agentActions().advanceEpoch("切换页签");

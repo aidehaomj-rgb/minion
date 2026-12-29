@@ -428,6 +428,10 @@ public class BrowserDockPaneFxTest {
 
         manager.config().mirrorFollowModel = false;   // 回退开关：2.4.40 的旧下拉逻辑
         fx(() -> { pane.tabBox().getSelectionModel().select(0); pane.tabBox().fireEvent(new ActionEvent(pane.tabBox(), pane.tabBox())); return null; });
+        assertEquals("严格隔离（默认）：下拉只改画面，句柄一下都不碰", "", manager.handle.targetId());
+        assertEquals("T-A", pane.displayTargetId());
+        manager.config().tabLeaseEnforced = false;   // 连同隔离回退开关一起关掉，才回到 2.4.40 的改绑
+        fx(() -> { pane.tabBox().getSelectionModel().select(0); pane.tabBox().fireEvent(new ActionEvent(pane.tabBox(), pane.tabBox())); return null; });
         assertEquals("旧行为：这个会话的句柄被绑到选中的页签", "T-A", manager.handle.targetId());
     }
 
@@ -1048,6 +1052,10 @@ public class BrowserDockPaneFxTest {
         assertEquals("T-other", pane.displayTargetId());
         assertEquals(BrowserDockPane.DisplayMode.MANUAL_LOCKED, fx(() -> pane.displayMode()));
         manager.config().mirrorFollowModel = false;
+        pickDropdown(pane, 0);
+        assertEquals("严格隔离（默认）：下拉只改画面，模型句柄原绑定不动", "T-model-orig", manager.modelHandle.targetId());
+        assertEquals("T-YQ", pane.displayTargetId());
+        manager.config().tabLeaseEnforced = false;   // 连同隔离回退开关一起关掉，才回到 2.4.40 的改绑
         pickDropdown(pane, 0);
         assertEquals("回退开关：2.4.40 的旧逻辑把模型的句柄改绑到选中的页签", "T-YQ", manager.modelHandle.targetId());
     }
