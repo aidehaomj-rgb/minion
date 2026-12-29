@@ -226,8 +226,8 @@ public class BrowserMirrorRealTest {
         if (!first.ok) fail("open: " + first.output);
         String readyTab = session.currentTabId();
         BrowserTabHandle bound = new BrowserTabHandle();
-        bound.bind(session.createTab(fixtures.url("/plain.html")));   // 这个会话自己的页签（不是浏览器会话此刻的当前页签）
         manager.bindTabHandle("sess-9", bound);
+        session.bindHandleAndLease(bound, session.createTab(fixtures.url("/plain.html")));   // 严格隔离：显式认领成这个会话自己的页签（不是浏览器会话此刻的当前页签）
         new BrowserTool(manager, bound).execute(json("action", "open", "url", fixtures.url("/sso.html")));
         JsonObject onLogin = JsonParser.parseString(new BrowserActionTool(manager, workspace, bound)
                 .execute(json("action", "status")).output).getAsJsonObject();

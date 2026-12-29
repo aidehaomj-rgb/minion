@@ -19,9 +19,9 @@ import java.nio.file.Path;
 import static org.junit.Assert.*;
 
 /**
- * 页签租约（浏览器对标优化 P0-1，2026-12-25）：每个对话第一次用浏览器时拿到自己的专属页签，不再绑所有对话共用的那个；
- * 别的对话的专属页签不能切过去、不能关；绑着的页签没了之后下一次另建，不落回别人的页签；
- * 开关关掉完整回到 2.4.40。内存里的假浏览器，不连网络、不弹窗口。
+ * 页签租约（浏览器对标优化 P0-1，2026-12-25；2026-12-30 收紧成严格隔离）：每个对话从第一次调用起只在自己的专属页签上操作
+ * （只读调用也一样，不落所有对话共用的那个页签）；别的对话的专属页签不能切、不能关、不能显式指定；用户自己打开的页面不被自动认领；
+ * 名额满了 / 不自动新建时直接拒绝，绝不退回共用页签；开关关掉完整回到 2.4.40。内存里的假浏览器，不连网络、不弹窗口。
  */
 public class BrowserTabLeaseTest {
     @Rule public TemporaryFolder tmp = new TemporaryFolder();
@@ -89,41 +89,45 @@ public class BrowserTabLeaseTest {
         assertEquals(3, fake.pages.size());
     }
 
-    @Test public void aReadOnlyFirstCallStaysOnTheSharedTabAndTheFirstPageChangeMovesToItsOwnTab() throws Exception {
+    @Test public void aReadOnlyFirstCallAlreadyGetsItsOwnTabAndNeverTheSharedOne() throws Exception {
         BrowserTabHandle c = conversation("sess-C");
         ToolResult status = new BrowserTool(manager, c).execute(json("action", "status"));
         assertTrue(status.output, status.ok);
         assertTrue(c.bound());
-        assertEquals("只读调用先临时落在共用的默认页签上", "P1", c.targetId());
-        assertTrue(c.provisional());
-        assertEquals("只读调用不专门建页签", 1, fake.pages.size());
-        assertEquals(0, session.leases().size());
+        String own = c.targetId();
+        assertNotEquals("只读调用也落在自己的专属页签上，不落共用的默认页签", "P1", own);
+        assertFalse("没有「临时落在共用页签上」这回事", c.provisional());
+        assertEquals("sess-C", session.leases().ownerOf(own));
+        assertEquals(1, session.leases().size());
+        assertEquals("只读调用就已经建了专属页签", 2, fake.pages.size());
+        assertEquals("共用的默认页签没被动过", "about:blank", fake.pages.get("P1").url);
         ToolResult opened = open(c, "http://oa.corp/c");
         assertTrue(opened.output, opened.ok);
-        assertNotEquals("第一次要改页面：换到自己的专属页签", "P1", c.targetId());
+        assertEquals("要改页面时还在自己的页签上", own, c.targetId());
         assertFalse(c.provisional());
         assertEquals("sess-C", session.leases().ownerOf(c.targetId()));
         assertEquals(1, session.leases().size());
     }
 
-    @Test public void theFirstPageActionBasedOnTheSharedTabIsRefusedWithGuidanceAndNothingIsSent() throws Exception {
+    @Test public void theFirstPageActionOnAFreshDedicatedTabIsRefusedWithGuidanceAndNothingIsSent() throws Exception {
         BrowserTabHandle d = conversation("sess-D");
         BrowserActionTool tool = new BrowserActionTool(manager, workspace, d, null);
-        ToolResult peek = tool.execute(json("action", "status"));   // 先看了一眼：临时落在共用的默认页签上（空白页）
-        assertTrue(peek.output, peek.ok);
-        assertEquals("P1", d.targetId());
+        // 第一条就是改页面的动作：它依据的是别的页签上的观察——先给这个对话建专属页签（空白页），这次不执行
         ToolResult r = asPageChange(() -> tool.execute(json("action", "type", "selector", "#name", "value", "不该输进去")));
         assertFalse(r.ok);
         assertTrue("挡回去的是「没执行」", r.noSideEffect);
         assertTrue(r.output, r.output.contains("专属页签") && r.output.contains("没有执行") && r.output.contains("重新观察"));
         assertNotEquals("句柄已经指到它自己的专属页签上（空白页）", "P1", d.targetId());
+        assertEquals("sess-D", session.leases().ownerOf(d.targetId()));
         assertEquals("没有往任何页面上发输入", 0, fake.count("Input.insertText"));
+        assertEquals("共用的默认页签没被动过", "about:blank", fake.pages.get("P1").url);
         ToolResult moved = new BrowserTool(manager, d).execute(json("action", "status"));
         assertTrue(moved.output, moved.ok);
         assertTrue(moved.output, moved.output.contains("about:blank"));
         ToolResult after = new BrowserTool(manager, d).execute(json("action", "status"));
         assertTrue(after.output, after.ok);
         assertEquals("之后的调用都在自己的页签上", d.targetId(), session.leases().targetOf("sess-D"));
+        assertEquals("没有再开第二个页签", 2, fake.pages.size());
     }
 
     @Test public void aLeasedTabThatWasClosedMakesTheNextUseOpenANewOneNotAnotherConversationsTab() throws Exception {
@@ -132,11 +136,8 @@ public class BrowserTabLeaseTest {
         assertTrue(open(b, "http://oa.corp/b").ok);
         String asTab = a.targetId(), bsTab = b.targetId();
         fake.closePage(asTab);
-        ToolResult gone = open(a, "http://oa.corp/a2");
-        assertFalse(gone.output, gone.ok);
-        assertTrue(gone.output, gone.output.contains("标签页不存在"));
-        assertFalse("绑着的页签没了：句柄解绑", a.bound());
-        assertNull("它的租约作废", session.leases().ownerOf(asTab));
+        assertNull("页签关了，它的租约立刻作废", session.leases().ownerOf(asTab));
+        // 绑着的页签没了：下一次调用直接另建专属页签（不再先报一次「标签页不存在」），不落回别人的页签、也不落回共用页签
         ToolResult again = open(a, "http://oa.corp/a2");
         assertTrue(again.output, again.ok);
         assertNotEquals("不落回别人（B）的页签", bsTab, a.targetId());
@@ -145,6 +146,7 @@ public class BrowserTabLeaseTest {
         assertEquals("B 的页签、B 的租约原样不动", bsTab, b.targetId());
         assertEquals("sess-B", session.leases().ownerOf(bsTab));
         assertEquals("http://oa.corp/a2", fake.pages.get(a.targetId()).url);
+        assertEquals("没有多开：旧页签已经不在了", 3, fake.pages.size());
     }
 
     @Test public void switchTabAndCloseTabOnAnotherConversationsTabAreRefusedAndThatTabStays() throws Exception {
@@ -163,24 +165,50 @@ public class BrowserTabLeaseTest {
         assertNotNull("对方的页签还在", fake.pages.get(bsTab));
         assertEquals("A 的句柄还指着它自己的页签", asTab, a.targetId());
         assertEquals("共用的默认页签没被谁改走", "P1", session.sharedDefaultTabId());
-        // 自己的页签自己照常
-        assertTrue(session.switchTab(asTab, asTab).contains("已切换标签页"));
-        assertTrue(session.closeTab(asTab, asTab).contains("已关闭标签页"));
+        // 没有会话号的调用不能冒充租约持有者：A 自己的页签也不让碰（严格隔离只认调用自己带的会话号）
+        try { session.switchTab(asTab, null); fail("没有会话号的调用不该切到租约页签上"); }
+        catch (IOException refused) { assertRefused(refused, "另一个对话的专属页签", "未执行"); }
+        try { session.closeTab(asTab, null); fail("没有会话号的调用不该关租约页签"); }
+        catch (IOException refused) { assertRefused(refused, "另一个对话的专属页签", "未执行"); }
+        assertNotNull("A 的页签还在", fake.pages.get(asTab));
+        // 带上自己的身份：自己的页签自己照常
+        assertTrue(session.asToolOwner("sess-A", () -> session.switchTab(asTab, asTab)).contains("已切换标签页"));
+        assertTrue(session.asToolOwner("sess-A", () -> session.closeTab(asTab, asTab)).contains("已关闭标签页"));
+        assertNull("页签关了，租约跟着作废", session.leases().ownerOf(asTab));
     }
 
-    @Test public void reachingTheLeaseCapFallsBackToTheSharedTabWithoutStealingAnyones() throws Exception {
+    @Test public void reachingTheLeaseCapRefusesTheThirdConversationWithoutTouchingAnyTab() throws Exception {
         manager.config().maxTabLeases = 2;
         BrowserTabHandle a = conversation("sess-A"), b = conversation("sess-B"), c = conversation("sess-C");
         assertTrue(open(a, "http://oa.corp/a").ok);
         assertTrue(open(b, "http://oa.corp/b").ok);
+        String asTab = a.targetId(), bsTab = b.targetId();
         ToolResult third = open(c, "http://oa.corp/c");
-        assertTrue(third.output, third.ok);
-        assertEquals("到上限了：沿用共用的默认页签（2.4.40 的行为）", "P1", c.targetId());
+        assertFalse(third.output, third.ok);
+        assertTrue("挡回去的是「没执行」", third.noSideEffect);
+        assertTrue(third.output, third.output.contains("页签隔离") && third.output.contains("上限") && third.output.contains("未执行"));
+        assertFalse("没有自己的页签：句柄不绑到任何页签上", c.bound());
         assertEquals(2, session.leases().size());
-        assertEquals("sess-A", session.leases().ownerOf(a.targetId()));
-        assertEquals("sess-B", session.leases().ownerOf(b.targetId()));
-        assertEquals("http://oa.corp/c", fake.pages.get("P1").url);
+        assertEquals("sess-A", session.leases().ownerOf(asTab));
+        assertEquals("sess-B", session.leases().ownerOf(bsTab));
+        assertEquals("共用的默认页签没被导航", "about:blank", fake.pages.get("P1").url);
+        assertEquals("A、B 的页签原样不动", "http://oa.corp/a", fake.pages.get(asTab).url);
+        assertEquals("http://oa.corp/b", fake.pages.get(bsTab).url);
         assertEquals("没有多开页签", 3, fake.pages.size());
+        // 只读调用也一样被拒：读也只读自己的页签
+        ToolResult status = new BrowserTool(manager, c).execute(json("action", "status"));
+        assertFalse(status.output, status.ok);
+        assertTrue(status.output, status.output.contains("上限"));
+        assertFalse(c.bound());
+        // 名额放出来之后照常
+        manager.releaseTabLease("sess-A");
+        ToolResult after = open(c, "http://oa.corp/c");
+        assertTrue(after.output, after.ok);
+        assertNotEquals("P1", c.targetId());
+        assertNotEquals(asTab, c.targetId());
+        assertNotEquals(bsTab, c.targetId());
+        assertEquals("sess-C", session.leases().ownerOf(c.targetId()));
+        assertEquals("http://oa.corp/c", fake.pages.get(c.targetId()).url);
     }
 
     @Test public void switchesOffRestoreTheBaseline() throws Exception {
@@ -232,33 +260,63 @@ public class BrowserTabLeaseTest {
         assertEquals("所有对话共用的默认页签没被 switchTab 改走", "P1", session.sharedDefaultTabId());
         assertEquals("不带句柄的用法在同一条线程上跟着切过去的页签（和 2.4.40 在同一个线程上的表现一样）", extra, session.currentTabId());
         assertNull("调用方还没把句柄绑过去：页签不算它的", session.leases().ownerOf(extra));
-        a.bind(extra);   // 工具层 switch_tab 之后照常做的这一步
-        ToolResult status = new BrowserTool(manager, a).execute(json("action", "status"));
-        assertTrue(status.output, status.ok);
-        assertEquals("之后的调用落在切过去的页签上", extra, a.targetId());
+        session.bindHandleAndLease(a, extra);   // 工具层 switch_tab 之后照常做的这一步：认领和绑句柄一起做
         assertEquals("sess-A", session.leases().ownerOf(extra));
         assertNull("换页签就是换租约：原来那个让出来", session.leases().ownerOf(asTab));
         assertEquals(1, session.leases().size());
+        ToolResult status = new BrowserTool(manager, a).execute(json("action", "status"));
+        assertTrue(status.output, status.ok);
+        assertEquals("之后的调用落在切过去的页签上", extra, a.targetId());
+        // 绕过租约直接改绑句柄（面板旧下拉、别处的 handle.bind）不再算数：句柄指着不在自己租约表里的页签，下一次调用被挡回去并解绑
+        BrowserTabHandle raw = conversation("sess-R");
+        assertTrue(open(raw, "http://oa.corp/r").ok);
+        String rsTab = raw.targetId();
+        raw.bind(extra);
+        ToolResult refused = new BrowserTool(manager, raw).execute(json("action", "status"));
+        assertFalse(refused.output, refused.ok);
+        assertTrue(refused.output, refused.output.contains("页签隔离") && refused.output.contains("未执行"));
+        assertFalse("句柄已解绑", raw.bound());
+        assertEquals("A 的租约没被动", "sess-A", session.leases().ownerOf(extra));
+        ToolResult again = new BrowserTool(manager, raw).execute(json("action", "status"));
+        assertTrue(again.output, again.ok);
+        assertEquals("重新发起后回到自己的专属页签", rsTab, raw.targetId());
+        assertEquals("sess-R", session.leases().ownerOf(rsTab));
     }
 
     @Test public void switchTabTouchingTheSharedTabIsStillThereBehindTheRollbackSwitch() throws Exception {
         BrowserTabHandle a = conversation("sess-A");
         manager.config().tabLeaseAutoCreate = false;
         manager.config().switchTabTouchGlobalCurrent = true;
-        assertTrue(open(a, "http://oa.corp/a").ok);
+        // 严格隔离 + 不自动新建：这个对话还没有自己的页签，先拒绝（不落共用页签）；显式 new_tab / switch_tab 之后才有
+        ToolResult refused = open(a, "http://oa.corp/a");
+        assertFalse(refused.output, refused.ok);
+        assertTrue(refused.output, refused.output.contains("页签隔离") && refused.output.contains("tabLeaseAutoCreate=false"));
+        assertFalse(a.bound());
+        assertEquals("共用的默认页签没被导航", "about:blank", fake.pages.get("P1").url);
+        assertEquals(1, fake.pages.size());
         String extra = session.createTab("http://oa.corp/x");
-        assertTrue(session.switchTab(extra, "P1").contains("已切换标签页"));
+        assertTrue(session.asToolOwner("sess-A", () -> session.switchTab(extra, "P1")).contains("已切换标签页"));
         assertEquals("回退开关：和 2.4.40 一样改了共用的默认页签", extra, session.sharedDefaultTabId());
+        assertEquals("显式切换登记成自己的专属页签", "sess-A", session.leases().ownerOf(extra));
     }
 
     @Test public void panelUserActionsAreNeverRefusedByTheFreshTabGuard() throws Exception {
         BrowserTabHandle a = conversation("sess-A");
-        // 面板上用户亲手点的（不带执行守卫的标记）：和 2.4.40 一样落在当前的页签上，不会被「第一次使用浏览器」那句挡下
+        // 面板上用户亲手点的（不带执行守卫的标记）：和 2.4.40 一样落在当前的页签上，不会被「第一次使用浏览器」那句挡下；
+        // 也不因此把页签绑给这个对话、登记成租约——用户自己开的页面留给用户
         ToolResult out = session.asUser(() -> session.withHandle(a, () -> ToolResult.success(session.pageInfo())));
         assertTrue(out.output, out.ok);
-        assertTrue(a.bound());
+        assertFalse("用户亲手点的：不绑句柄", a.bound());
+        assertEquals(0, session.leases().size());
         assertFalse("没有那句拒绝", out.output.contains("专属页签"));
         assertEquals(1, fake.pages.size());
+        // 模型用起来之后：用户再点，落在模型自己的专属页签上
+        assertTrue(open(a, "http://oa.corp/a").ok);
+        String own = a.targetId();
+        ToolResult after = session.asUser(() -> session.withHandle(a, () -> ToolResult.success(session.pageInfo())));
+        assertTrue(after.output, after.ok);
+        assertEquals(own, a.targetId());
+        assertEquals(1, session.leases().size());
     }
 
     @Test public void aDangerousClickOnAFreshTabIsRefusedButTheModelCanObserveAndActAfterwards() throws Exception {
@@ -277,63 +335,82 @@ public class BrowserTabLeaseTest {
 
     // ==================== 调用会不会改页面：标记说了算 ====================
 
-    @Test public void aDirectCallWithoutTheGuardsMarkBindsLikeBeforeWithoutOpeningATab() throws Exception {
+    @Test public void aDirectCallWithoutTheGuardsMarkStillGetsItsOwnTabAndIsNotRefused() throws Exception {
         BrowserTabHandle a = conversation("sess-A");
         BrowserActionTool tool = new BrowserActionTool(manager, workspace, a, null);
-        // 不经执行守卫、也没设标记的直接调用（固定会话的用法、测试）：和 2.4.40 一样绑在当前的页签上，不建专属页签、不拒绝
+        // 不经执行守卫、也没设标记的直接调用（固定会话的用法、测试）：不被「第一次使用浏览器」那句挡下，但页签照样是这个对话自己的
         ToolResult first = tool.execute(json("action", "click", "selector", "#submit", "expectedVersion", "v1", "receiptSelector", "#done"));
         assertTrue(a.bound());
-        assertEquals("P1", a.targetId());
-        assertTrue(a.provisional());
-        assertEquals(1, fake.pages.size());
-        assertEquals(0, session.leases().size());
+        assertNotEquals("不落共用的默认页签", "P1", a.targetId());
+        assertFalse(a.provisional());
+        assertEquals("sess-A", session.leases().ownerOf(a.targetId()));
+        assertEquals(2, fake.pages.size());
         assertFalse("没有「第一次使用浏览器」的那句拒绝", first.output.contains("专属页签"));
     }
 
-    @Test public void aPageTheUserAlreadyOpenedOnTheSharedTabIsClaimedNotAbandoned() throws Exception {
+    @Test public void aPageTheUserAlreadyOpenedOnTheSharedTabIsNeverClaimedByTheConversation() throws Exception {
         BrowserTabHandle a = conversation("sess-A");
-        ToolResult peek = new BrowserTool(manager, a).execute(json("action", "status"));   // 先看了一眼：临时落在共用的默认页签上
-        assertTrue(peek.output, peek.ok);
-        assertEquals("P1", a.targetId());
         // 用户在面板的地址栏里给这个对话打开了页面（面板上亲手点的：不带标记）
         fake.pages.get("P1").domNodes = 40;
         fake.pages.get("P1").bodyText = "待办列表";
         String opened = session.asUser(() -> session.withHandle(a, () -> session.open("http://oa.corp/todo")));
         assertTrue(opened, opened.contains("已打开"));
-        assertEquals("P1", a.targetId());
+        assertEquals("用户打开的页面在共用的默认页签上", "http://oa.corp/todo", fake.pages.get("P1").url);
+        assertFalse("用户亲手开的页签不被绑给这个对话", a.bound());
         assertEquals(0, session.leases().size());
-        // 模型第一次要改页面：认领这个已经打开页面的页签，不另开空白页、也不拒绝
-        BrowserActionTool tool = new BrowserActionTool(manager, workspace, a, null);
-        ToolResult acted = asPageChange(() -> tool.execute(json("action", "status")));
+        // 模型第一次调用：另开自己的专属页签，不认领用户打开的那一页
+        ToolResult acted = new BrowserTool(manager, a).execute(json("action", "status"));
         assertTrue(acted.output, acted.ok);
-        assertEquals("还在用户打开的那个页签上", "P1", a.targetId());
+        assertNotEquals("不落在用户打开的那个页签上", "P1", a.targetId());
         assertFalse(a.provisional());
-        assertEquals("sess-A", session.leases().ownerOf("P1"));
-        assertEquals("http://oa.corp/todo", fake.pages.get("P1").url);
-        assertEquals("认领的不是新建：租约就是这一张", 1, session.leases().size());
-        assertEquals(1, fake.pages.size() - 1);   // 另外那一个是给后面的对话另挑的共用默认页签
-        // 它成了这个对话的专属页签：别的对话切不过来、后来的对话各拿各的
+        assertEquals("sess-A", session.leases().ownerOf(a.targetId()));
+        assertNull("用户打开的那一页不归任何对话", session.leases().ownerOf("P1"));
+        assertEquals("用户打开的那一页原样", "http://oa.corp/todo", fake.pages.get("P1").url);
+        assertEquals("租约只有模型自己那一张", 1, session.leases().size());
+        assertEquals(2, fake.pages.size());
+        // 后来的对话也不自动认领它
         BrowserTabHandle b = conversation("sess-B");
         assertTrue(open(b, "http://oa.corp/b").ok);
         assertNotEquals("P1", b.targetId());
-        try { session.switchTab("P1", b.targetId()); fail("别的对话切不过来"); }
+        assertNull(session.leases().ownerOf("P1"));
+        // 模型自己显式 switch_tab 到它，才登记成自己的专属页签
+        ToolResult switched = new BrowserActionTool(manager, workspace, b, null).execute(json("action", "switch_tab", "targetId", "P1"));
+        assertTrue(switched.output, switched.ok);
+        assertEquals("P1", b.targetId());
+        assertEquals("sess-B", session.leases().ownerOf("P1"));
+        // 登记之后别的对话切不过来；被登记的那个页签不再当所有对话共用的默认页签
+        try { session.asToolOwner("sess-A", () -> session.switchTab("P1", a.targetId())); fail("别的对话切不过来"); }
         catch (IOException refused) { assertRefused(refused, "另一个对话的专属页签"); }
-        // 被认领的那个页签不再当所有对话共用的默认页签：另挑了（或新开了）一个没被租的
         assertTrue(session.sharedDefaultTabId(), !session.sharedDefaultTabId().isEmpty() && !"P1".equals(session.sharedDefaultTabId()));
         assertNull(session.leases().ownerOf(session.sharedDefaultTabId()));
     }
 
-    @Test public void atTheLeaseCapAFallbackStaysOnTheSharedTabAndNeverOnAnotherConversationsTab() throws Exception {
+    @Test public void atTheLeaseCapTheSecondConversationIsRefusedAndNeverLandsOnTheSharedOrTheOtherTab() throws Exception {
         manager.config().maxTabLeases = 1;
         BrowserTabHandle a = conversation("sess-A"), b = conversation("sess-B");
         assertTrue(open(a, "http://oa.corp/a").ok);
         String asTab = a.targetId();
-        assertTrue(open(b, "http://oa.corp/b").ok);   // 到上限了：b 沿用所有对话共用的默认页签（2.4.40 的行为）
-        assertEquals("P1", b.targetId());
-        assertEquals("http://oa.corp/b", fake.pages.get("P1").url);
+        ToolResult second = open(b, "http://oa.corp/b");   // 到上限了：拒绝，不落共用的默认页签、也不落 A 的页签
+        assertFalse(second.output, second.ok);
+        assertTrue("挡回去的是「没执行」", second.noSideEffect);
+        assertTrue(second.output, second.output.contains("页签隔离") && second.output.contains("上限") && second.output.contains("未执行"));
+        assertFalse(b.bound());
+        assertEquals("共用的默认页签没被导航", "about:blank", fake.pages.get("P1").url);
         assertNull("共用的默认页签不登记成谁的租约", session.leases().ownerOf("P1"));
         assertEquals("a 的页签、a 的租约原样不动", "http://oa.corp/a", fake.pages.get(asTab).url);
         assertEquals("sess-A", session.leases().ownerOf(asTab));
         assertEquals(1, session.leases().size());
+        // 显式 new_tab 也一样：先拒绝，不先建出页签
+        int createdBefore = fake.count("Target.createTarget");
+        ToolResult newTab = new BrowserActionTool(manager, workspace, b, null).execute(json("action", "new_tab", "value", "http://oa.corp/b2"));
+        assertFalse(newTab.output, newTab.ok);
+        assertTrue(newTab.output, newTab.output.contains("上限"));
+        assertEquals("没有建出新页签", createdBefore, fake.count("Target.createTarget"));
+        assertEquals(2, fake.pages.size());
+        // 已经有名额的对话不受上限影响：换页签、关自己的页签照常
+        assertTrue(session.asToolOwner("sess-A", () -> session.closeTab(asTab, asTab)).contains("已关闭标签页"));
+        assertTrue(open(b, "http://oa.corp/b").ok);
+        assertNotEquals("P1", b.targetId());
+        assertEquals("sess-B", session.leases().ownerOf(b.targetId()));
     }
 }

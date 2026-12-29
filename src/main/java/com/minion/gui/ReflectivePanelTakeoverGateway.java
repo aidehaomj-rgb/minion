@@ -111,7 +111,7 @@ public final class ReflectivePanelTakeoverGateway implements PanelTakeoverGatewa
     private static JsonObject baselineResume(BrowserSession session, BrowserTabHandle tab) {
         try {
             JsonObject latch = tab != null && tab.bound()
-                    ? session.withHandle(tab, () -> session.resumeFromUserTakeover())
+                    ? session.asUser(() -> session.withHandle(tab, () -> session.resumeFromUserTakeover()))   // 用户在面板上亲手点的：不套对话租约
                     : session.resumeFromUserTakeover();
             return result(true, "", classify(latch, true));
         } catch (IOException | RuntimeException refused) {

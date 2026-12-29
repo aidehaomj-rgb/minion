@@ -85,7 +85,10 @@ public class BrowserLeaseLifecycleTest {
         manager.bindTabHandle("sess-A", handle);
         try {
             ToolResult out = new BrowserTool(manager, handle).execute(json("action", "open", "url", "http://oa.corp/a"));
-            assertTrue("专属页建不成回退共享页，open 照常可执行：" + out.output, out.ok);
+            assertFalse("专属页建不成：不回退共用页签，open 不执行：" + out.output, out.ok);
+            assertTrue(out.output, out.output.contains("页签隔离") && out.output.contains("没有落到任何页签上"));
+            assertTrue("没有页面副作用", out.noSideEffect);
+            assertEquals("共用默认页签没有被导航", "about:blank", fake.pages.get("P1").url);
             assertEquals("attach 失败刚建的空白页被 Target.closeTarget 回收一次", 1, closeTargets.get());
             assertTrue("回收的就是刚建的那个空白页 targetId", closedIds.get(0).startsWith("T"));
             assertEquals("失败后不留无主租约", 0, session.leases().size());
@@ -112,8 +115,9 @@ public class BrowserLeaseLifecycleTest {
                 assertEquals("P3", h.targetId());
                 assertNull("旧页租约已让出", session.leases().ownerOf("P2"));
                 session.bindHandleAndLease(h, "P1");
-                assertNull("共用默认页不登记成个人租约", session.leases().targetOf("sess-A"));
+                assertEquals("严格隔离：显式绑到共用默认页也是显式认领，登记成本对话的专属页签", "P1", session.leases().targetOf("sess-A"));
                 assertEquals("P1", h.targetId());
+                assertNull("被认领的页签不再当所有对话共用的默认页签", session.leases().ownerOf(session.sharedDefaultTabId()));
                 session.bindHandleAndLease(h, "P3");
                 assertEquals("P3", session.leases().targetOf("sess-A"));
 

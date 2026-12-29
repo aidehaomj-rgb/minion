@@ -360,12 +360,12 @@ public class BrowserPanelTakeoverTest {
         BrowserActionTool bTool = new BrowserActionTool(manager, new Workspace(tmp.getRoot().toString()), b, null);
         ToolResult sw = bTool.execute(json("action", "switch_tab", "targetId", spare));
         assertTrue("B switch_tab 不被 A 接管误拦：" + sw.output, sw.ok);
+        ToolResult close = bTool.execute(json("action", "close_tab", "targetId", spare));   // 严格隔离：close_tab 关的是自己租着的页签
+        assertTrue("B close_tab 不被误拦：" + close.output, close.ok);
         ToolResult nt = bTool.execute(json("action", "new_tab", "value", "http://oa.corp/b-new", "switch", true));
         assertTrue("B new_tab 不被误拦：" + nt.output, nt.ok);
         String bNewTab = new JsonParser().parseString(nt.output).getAsJsonObject().get("targetId").getAsString();
         assertFalse(bNewTab.isEmpty());
-        ToolResult close = bTool.execute(json("action", "close_tab", "targetId", spare));
-        assertTrue("B close_tab 不被误拦：" + close.output, close.ok);
         ToolResult openB = open(b, "http://oa.corp/b-after");
         assertTrue("B open 不被误拦：" + openB.output, openB.ok);
         assertTrue("B refresh 不被误拦：" + act(b, refresh()).output, act(b, refresh()).ok);

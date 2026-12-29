@@ -416,10 +416,10 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
     macroPrecheck=true   # 批量/宏静态预检：true=batch 与 flow_run 默认预检非法步骤与禁用动作、首错即停（单次可传 precheckAll=false 关闭）；false=batch 与 flow_run 都不做默认预检
     skillAdminAppendEnabled=true   # 技能小节追加：true=SkillAdmin update 支持 section 按小节追加不覆盖全文；false=不允许按小节追加（拒绝带 section 参数，不整篇覆盖）
     siteTimeoutsEnabled=true   # 站点模块默认超时：true=站点档案 timeouts 在未显式传 timeoutMs 时生效（1000–120000ms）；false=忽略站点超时
-    tabLeaseAutoCreate=true   # 首次专属页自动创建：true=未绑句柄首次用浏览器建专属页而不绑共享 current；false=回首次绑当前页
+    tabLeaseAutoCreate=true   # 专属页自动创建：true=对话没有自己的专属页签时自动新建一页并登记租约（只读调用也一样，不落共用页）；false=不自动新建——严格隔离下对话要先 new_tab / switch_tab 才有页签可操作（仍禁止动别人已租的页签）
     preserveLeaseOnRebind=true   # 重绑保留租约：true=工具重注册/重建句柄时尽量保留原租约绑定；false=重绑按新分配
-    tabLeaseEnforced=true   # 页签租约硬隔离：true=禁止跨会话操作他人租约页；false=不做跨会话租约拒绝
-    maxTabLeases=6   # 页签租约上限（1–32）：控制自动专属页最大数量，防 Win7 内存撑爆
+    tabLeaseEnforced=true   # 页签租约硬隔离（默认严格）：true=对话只能绑定/操作自己租约表里的页签，动作下发前再核对一次；别人的租约页、未被租的用户页签一律不自动认领不操作，名额满了或新建失败直接拒绝、不退回共用页；false=紧急回退到 2.4.44 的宽松行为
+    maxTabLeases=6   # 页签租约上限（1–32）：同时存在的专属页签最大数量（防 Win7 内存撑爆）；满了之后新对话的操作被拒绝并提示
     lockMode=tabStripe   # 浏览器执行守卫锁模式：tabStripe=只读豁免全局锁、写按条带分锁（忙返回 TAB_BUSY）；globalLegacy=回全局 BROWSER_LOCK
     sessionMonitorNarrowing=true   # 会话内核锁收窄：true=扁平连接下按目标页上下文收窄同步；false=回内核整段 session 监视器
     switchTabTouchGlobalCurrent=false   # switchTab 改全局 current：false=会话切页不污染全局共享 current/光标 epoch；true=回旧行为改全局 current

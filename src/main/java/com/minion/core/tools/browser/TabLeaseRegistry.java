@@ -61,6 +61,13 @@ public final class TabLeaseRegistry {
         }
     }
 
+    /** 只读判断：按现有租约和预订，这个持有者再要一张名额有没有（已有租约 / 已预订的持有者不受总数限制） */
+    public synchronized boolean hasSlotFor(String ownerKey, int maxLeases) {
+        if (blank(ownerKey)) return false;
+        if (targetByOwner.containsKey(ownerKey) || slotReservations.contains(ownerKey)) return true;
+        return byTarget.size() + slotReservations.size() < maxLeases;
+    }
+
     /** 给即将新建的专属页原子占一个名额（owner 已有名额或已预订时不重复占）：占不到返回 false */
     public synchronized boolean tryReserveSlot(String ownerKey, int maxLeases) {
         if (blank(ownerKey)) return false;
