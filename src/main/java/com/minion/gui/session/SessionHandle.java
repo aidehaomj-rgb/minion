@@ -114,6 +114,8 @@ public class SessionHandle {
     }
     /** 会话已删除（send 中据此中止，防已删除会话的文件/事件复活） */
     public volatile boolean deleted;
+    /** /btw 旁路只读问答（组合 A P0-1）：每个会话一份，负责在途计数与超时；没接过命令时为 null */
+    public volatile com.minion.core.agent.SideConversationService sideConversation;
     /** AskUserQuestion 挂起中（输入框进入回答模式；回答/中断/回合结束复位） */
     public volatile boolean askPending;
     /** AskUserQuestion 问题文本（回答模式占位提示用） */

@@ -218,6 +218,16 @@ public final class FeatureFlags {
             {"memory.procedureRecall.enabled", "true", "2.4.45", "立即", false},
             // 每次 aim/press/release/tick 现读：关掉立即回退旧光标的直接落点与立即按压行为
             {"ui.cursor.smoothGlide.enabled", "true", "2.4.45", "立即", false},
+            // ===== 2026-12-30 组合 A P0-1：/btw 旁路只读问答（每次发命令时现读，所以是「立即」） =====
+            // 关掉后 /btw 逐字回到接线前的占位提示；旁路请求本来就不带任何工具
+            {"agent.sideConversation.enabled", "true", "组合A-P0-1", "立即", false},
+            // ===== 2026-12-30 组合 A P0-2：额度/余额不足时按降级链自动换模型（装配会话时读一次） =====
+            // 默认 false：429 且响应体指向额度/余额不足时不长重试，只给一句可读的话；写 true 才允许自动换到 model.fallbackChain 的下一个模型
+            {"model.quotaFallback.enabled", "false", "组合A-P0-2", "新会话", false},
+            // ===== 2026-12-30 组合 A P0-3：自动压缩「刚压完又被撑满」保护（经 RuntimeFeatureSettings 装配会话时读一次） =====
+            // 默认 true：连续 3 次「成功压缩后 3 轮内又达到自动压缩阈值」就挂起本会话的自动压缩（手动 /compact 仍可用）；
+            // false 回到接线前的自动压缩逻辑
+            {"compaction.refillGuard.enabled", "true", "组合A-P0-3", "新会话", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));

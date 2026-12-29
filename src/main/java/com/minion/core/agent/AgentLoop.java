@@ -410,6 +410,12 @@ public class AgentLoop {
     volatile java.util.function.UnaryOperator<String> fallbackSwitch;
     /** §1.2 连续过载计数（529/overloaded_error）：≥3 触发降级或报"服务反复过载" */
     int consecutiveOverloads;
+    /** 组合 A P0-2：额度/余额不足（failureClass=quota）时是否允许按降级链自动换模型。
+     *  由 {@code model.quotaFallback.enabled} 在装配会话时写入，默认 false：不足时只给一句可读的话，绝不自动换模型。 */
+    private volatile boolean quotaFallbackEnabled;
+    /** 组合 A P0-2：把降级链上的一项（界面里是模型的显示名）解析成模型名，<b>只解析、不切换</b>；
+     *  找不到配置返回 null。额度切换前先用它排除「已经判过额度不足的模型」，不去碰客户端。 */
+    private volatile java.util.function.Function<String, String> quotaFallbackResolver;
 
     // ==================== §1.4 长度升档 + §1.5 token 预算（默认值=V68 现状） ====================
     /** §1.4 总开关（llm.autoContinue.enabled 默认 true） */
@@ -468,6 +474,8 @@ public class AgentLoop {
     public boolean toolSummaryEnabled;
     /** §5.3 压缩后文件重读（compact.restore.enabled 默认 true；无读状态时零影响） */
     public boolean compactRestoreEnabled = true;
+    /** 组合 A P0-3：自动压缩「刚压完又被撑满」保护（compaction.refillGuard.enabled 默认 true；只经 RuntimeFeatureSettings 写） */
+    public boolean compactionRefillGuardEnabled = true;
     /** §5.1 microcompact（microcompact.enabled 默认 false=legacy；replica-offline 开启） */
     public boolean microcompactEnabled = false;
     public int microcompactIdleMinutes = 60;
@@ -589,6 +597,7 @@ public class AgentLoop {
         @Override public Object artifactFence() { return artifactFence; }
         @Override public boolean compactRestoreEnabled() { return compactRestoreEnabled; }
         @Override public boolean sessionMemoryCompactEnabled() { return sessionMemoryCompactEnabled; }
+        @Override public boolean refillGuardEnabled() { return compactionRefillGuardEnabled; }
         @Override public int lastIneffectiveAutoCompressTokens() { return lastIneffectiveAutoCompressTokens; }
         @Override public void setLastIneffectiveAutoCompressTokens(int tokens) { lastIneffectiveAutoCompressTokens = tokens; }
         @Override public boolean historyRetrievalPending() { return historyRetrievalPending; }
@@ -624,9 +633,80 @@ public class AgentLoop {
 
     public void setModelFallback(String chainCsv, java.util.function.UnaryOperator<String> switcher) { turnRecoveryHandler.setModelFallback(chainCsv, switcher); }
 
+    /** 组合 A P0-2：见 {@link #quotaFallbackEnabled}；装配会话时按配置写一次 */
+    public void setQuotaFallbackEnabled(boolean enabled) { this.quotaFallbackEnabled = enabled; }
+
+    /** 组合 A P0-2：见 {@link #quotaFallbackResolver}；与 {@link #setModelFallback} 一起在装配会话时写一次 */
+    public void setQuotaFallbackResolver(java.util.function.Function<String, String> resolver) {
+        this.quotaFallbackResolver = resolver;
+    }
+
+    boolean quotaFallbackEnabled() { return quotaFallbackEnabled; }
+
     String nextFallbackModel() { return turnRecoveryHandler.nextFallbackModel(); }
 
     private static boolean isOverload(LlmException e) { return StreamRecoveryPolicy.isOverload(e); }
+
+    /** 组合 A P0-2：额度/余额不足（{@link com.minion.core.llm.ModelFailureClass.Kind#QUOTA}）——不长重试、不走单次重试 */
+    private static boolean isQuotaFailure(LlmException e) {
+        return e != null && e.failureClass() == com.minion.core.llm.ModelFailureClass.Kind.QUOTA;
+    }
+
+    /** 本会话里已经被判过「额度/余额不足」的模型（按模型名记，连同试过的链项）：换模型只往没被判过的换，
+     *  否则备用模型同样没额度时会换过去、再失败、再换回来，无限打转。 */
+    private final java.util.Set<String> quotaExhaustedModels =
+            java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<String>());
+
+    /**
+     * 组合 A P0-2：额度/余额不足时按降级链换模型。只有 {@code model.quotaFallback.enabled} 打开、链上有下一个模型
+     * 且切换成功才换；换成了写审计日志（DiagnosticLog）、注入系统提示、更新会话的模型字段
+     * （模型指纹由切换器重建客户端时更新）。返回 true = 已换模型（调用方重建请求整发）。
+     *
+     * <p>链上的每一项在一次会话里只试一次，每个模型只被判一次额度不足：已经判过的模型（包括链上后面的项指向的模型）
+     * 不再换过去——备用模型同样没额度时不会换回去、也不会打转。链项按顺序逐个看（不是 {@link #nextFallbackModel()}
+     * 的「当前 override 之后的下一项」）：链上写的是显示名、而 override 记的是模型名，按「下一项」会一直回到第一项。
+     * 先用 {@link #quotaFallbackResolver} 只解析不切换地排除已判过额度不足的模型，不去碰客户端。
+     */
+    private boolean tryQuotaFallbackSwitch(LlmException e) {
+        if (!quotaFallbackEnabled) return false;
+        String from = session.modelOverride != null ? session.modelOverride : session.modelName;
+        if (from != null) quotaExhaustedModels.add(from);
+        java.util.function.UnaryOperator<String> switcher = fallbackSwitch;
+        String[] chain = fallbackChain;
+        if (switcher == null || chain == null) return false;
+        java.util.function.Function<String, String> resolver = quotaFallbackResolver;
+        for (String entry : chain) {
+            if (entry == null || entry.isEmpty() || quotaExhaustedModels.contains(entry)) continue;   // 这一项本会话已试过
+            String target = resolver != null ? resolver.apply(entry) : entry;
+            if (target == null) continue;   // 链上没有这一项配置：换下一项（切换器没被调用）
+            if (target.equals(from) || quotaExhaustedModels.contains(target)) {
+                quotaExhaustedModels.add(entry);   // 指向已判过额度不足的模型：记下这一项，不再试
+                continue;
+            }
+            String switched = switcher.apply(entry);
+            if (switched == null) continue;   // 这一项切换失败（构造失败）：换下一项，与过载降级同口径
+            boolean alreadyExhausted = switched.equals(from) || quotaExhaustedModels.contains(switched);
+            quotaExhaustedModels.add(entry);
+            quotaExhaustedModels.add(switched);
+            if (alreadyExhausted) return false;   // 切到的模型已判过额度不足：到此为止
+            session.modelOverride = switched;
+            session.messages.add(Message.taskControl(
+                    "[系统提示] 当前模型额度或余额不足，已自动切换到 " + switched + "；本会话沿用该模型，可用 /model 切回"));
+            DiagnosticLog.info("model-quota-fallback",
+                    "task=" + session.taskState.id + " from=" + from + " to=" + switched + " http=" + e.httpCode);
+            ui.onWarning("当前模型额度或余额不足，已自动切换到 " + switched);
+            return true;
+        }
+        return false;
+    }
+
+    /** 组合 A P0-2：额度/余额不足时给用户的一句可读的话（不含会触发上下文压缩 / 图片降级判定的关键词） */
+    private String quotaErrorText(LlmException e) {
+        StringBuilder text = new StringBuilder("当前模型额度或余额不足（HTTP ").append(e.httpCode).append("），已停止重试；");
+        if (quotaFallbackEnabled) text.append("降级链上没有可用的下一个模型，请手动切换模型（/model）");
+        else text.append("请手动切换模型（/model），或打开 model.quotaFallback.enabled 让它自动换到降级链上的下一个模型");
+        return text.toString();
+    }
 
     private boolean escalateMaxTokens() { return streamRecovery.escalateMaxTokens(); }
 
@@ -1371,6 +1451,14 @@ public class AgentLoop {
     /** §7.1 SkillTool fork 用（受限子代理共享会话 LLM 与确认门） */
     public com.minion.core.llm.LlmClient llmClient() { return llm; }
 
+    /** 组合 A P0-2：把会话级的推理力度覆盖应用到当前模型客户端（每轮安全点、换客户端时调用）。
+     *  只写客户端的一个 volatile 字段：不打断在途的流、不取消在途的工具，下一轮请求才带上新档位。 */
+    void applyReasoningEffortOverride() {
+        LlmClient client = llm;
+        if (client == null) return;
+        client.setReasoningEffortOverride(session == null ? null : session.reasoningEffortOverride);
+    }
+
     public ToolResult executeSdkTool(String name, JsonObject arguments) { return toolExecutor.executeSdkTool(name, arguments); }
 
     public ConfirmGate confirmGate() { return confirmGate; }
@@ -1964,7 +2052,12 @@ public class AgentLoop {
             if (isImageRejection(e) && historyHasImages() && recoverFromImageRejection()) {
                 return response.restartRound();
             }
-            if (isContextOverflow(e) && noOutputYet(content, thinking)
+            if (isQuotaFailure(e)) {
+                // 组合 A P0-2：额度/余额不足不长重试；开关打开且链上有下一个模型才换模型，否则给一句可读的话结束本轮
+                if (noOutputYet(content, thinking) && tryQuotaFallbackSwitch(e)) return response.restartRound();
+                ui.onError(quotaErrorText(e));
+                return response.exitTurn();
+            } else if (isContextOverflow(e) && noOutputYet(content, thinking)
                     && recoverFromContextOverflow(response.contextRecoveryAttempts++)) {
                 return response.restartRound();
             } else if (isTransientError(e)
@@ -2000,6 +2093,7 @@ public class AgentLoop {
                 long retryStart = System.currentTimeMillis(); // 墙钟基准：含每次请求自身耗时
                 LlmException last = e;
                 boolean fallbackSwitched = false;
+                boolean quotaFailed = false;   // 组合 A P0-2：额度不足且没换成模型：只报一次可读的错误并结束本轮
                 boolean slowRecovered = false;   // 重试中再次超时后强制压缩成功：跳出重试循环，重建请求
                 inRetry[0] = true;
                 while (true) {
@@ -2020,6 +2114,12 @@ public class AgentLoop {
                         break;
                     } catch (LlmException re) {
                         if (interrupted || steerArrivedSinceRoundStart()) break;
+                        // 组合 A P0-2：重试中遇到额度/余额不足——不再重试；开关打开且链上有下一个模型才换模型
+                        if (isQuotaFailure(re)) {
+                            if (noOutputYet(content, thinking) && tryQuotaFallbackSwitch(re)) fallbackSwitched = true;
+                            else { ui.onError(quotaErrorText(re)); quotaFailed = true; }
+                            break;
+                        }
                         // §1.2 连续过载在内层同样计数（每次失败都可能是 529）；
                         // 达 3 走 §1.3 降级链，链空/切换失败则明确报错停止
                         if (isOverload(re)) consecutiveOverloads++; else consecutiveOverloads = 0;
@@ -2057,6 +2157,7 @@ public class AgentLoop {
                     }
                 }
                 if (inRetry[0]) { inRetry[0] = false; reportRetryProgress(RetryProgress.none()); } // 退出重试态统一复位（幂等）
+                if (quotaFailed) return response.exitTurn();   // 组合 A P0-2：额度不足已给过可读的错误，不再走下面的错误检查点重复报一次
                 if (interrupted) {
                     appendPartialAssistant(content, thinking);
                     return response.exitTurn();
@@ -3222,6 +3323,7 @@ public class AgentLoop {
                     exitCode = "task_budget"; ui.onWarning(exitReason); break;
                 }
                 configureTaskContext();
+                applyReasoningEffortOverride();   // 组合 A P0-2：/effort 的会话覆盖在本轮安全点生效（下一轮请求才带上新档位）
                 retireOutdatedCoordination();   // 用户补充让修订号变了：旧分工立刻停止，不等模型下一次调协调动作（此前旧子任务会白跑到那时）
                 ChildTaskHost pendingHost=childHost;
                 if(pendingHost!=null){

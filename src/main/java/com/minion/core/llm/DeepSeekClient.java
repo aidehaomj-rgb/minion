@@ -178,6 +178,19 @@ public class DeepSeekClient implements LlmClient {
         this.maxTokensOverride = override > 0 ? Math.min(override, 65536) : 0;
     }
 
+    /** 组合 A P0-2：会话级推理力度覆盖（/effort 写入；null = 继承模型配置）。volatile：只影响之后发出的请求 */
+    private volatile String reasoningEffortOverride;
+    @Override public void setReasoningEffortOverride(String effort) {
+        // 只认约定的档位：inherit / 空 / 认不出的值一律回到模型配置，不把杂值发进请求体
+        String tier = ReasoningEffortTiers.normalize(effort);
+        this.reasoningEffortOverride = ReasoningEffortTiers.INHERIT.equals(tier) ? null : tier;
+    }
+    /** 本次请求实际发出的力度档位：会话覆盖优先，否则用模型配置（与接线前逐字一致） */
+    String effectiveReasoningEffort() {
+        String override = reasoningEffortOverride;
+        return override == null ? reasoningEffort : override;
+    }
+
     private synchronized OkHttpClient http() {
         if (closed) throw new IllegalStateException("LLM client is closed");
         if (http == null) http = new OkHttpClient.Builder()
@@ -263,7 +276,7 @@ public class DeepSeekClient implements LlmClient {
         }
         // 按供应商生成思考参数（deepseek: thinking/reasoning_effort；qwen: enable_thinking）
         String effectiveProvider = effectiveProvider();
-        JsonObject tp = thinkingParams(effectiveProvider, thinking && !disableThinking, reasoningEffort);
+        JsonObject tp = thinkingParams(effectiveProvider, thinking && !disableThinking, effectiveReasoningEffort());
         // DeepSeek 默认可开启思考；恢复时省略 thinking 并不等于关闭。
         // required 在思考模式下不受支持，必须显式 disabled 后才发送。
         if (disableThinking && "deepseek".equalsIgnoreCase(effectiveProvider)) {
@@ -316,11 +329,19 @@ public class DeepSeekClient implements LlmClient {
 
     /** 兼容旧配置：模型名明确为 Qwen 时，即使 provider 误选 deepseek 也按 Qwen 协议发送。
      *  用户明确选了通用提供方 openai-compatible 时尊重用户的选择，不再按模型名改成 Qwen。 */
-    private String effectiveProvider() {
+    private String effectiveProvider() { return effectiveProviderOf(provider, model); }
+
+    /** 同上，静态口径：{@code /effort} 的状态文案也用它判断力度参数会不会随请求发出 */
+    static String effectiveProviderOf(String provider, String model) {
         if (OPENAI_COMPATIBLE.equalsIgnoreCase(provider)) return OPENAI_COMPATIBLE;
         if ("qwen".equalsIgnoreCase(provider)) return "qwen";
         return model != null && model.toLowerCase(java.util.Locale.ROOT).contains("qwen")
                 ? "qwen" : provider;
+    }
+
+    /** 该配置下请求里会不会带 reasoning_effort：未开深度思考不带；通用提供方（openai-compatible）按 OpenAI 标准不带 */
+    public static boolean sendsReasoningEffort(String provider, String model, boolean thinking) {
+        return thinking && !OPENAI_COMPATIBLE.equalsIgnoreCase(effectiveProviderOf(provider, model));
     }
 
     /** 按供应商生成思考参数；deepseek/未知关闭思考时返回 null（不发参数）。

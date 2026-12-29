@@ -63,6 +63,10 @@ public interface LlmClient {
     /** §1.4 长度升档：临时覆盖 max_tokens（正数生效，0=恢复配置值）；不支持升档的客户端可忽略 */
     default void setMaxTokensOverride(int override) { }
 
+    /** 组合 A P0-2：会话级推理力度覆盖（low|medium|high|xhigh|max；null / 空串 = 继承模型配置）。
+     *  只影响之后发出的请求，不打断在途的流；不支持该字段的客户端可忽略。 */
+    default void setReasoningEffortOverride(String effort) { }
+
     /** 释放底层资源（HTTP 连接池/线程）；默认无操作。关闭后不可再发起请求 */
     default void close() { }
 }
