@@ -95,6 +95,9 @@ final class BrowserFlowRunner {
                 String selector = literal(step, "selector");
                 if (NEEDS_TARGET.contains(action) && selector.isEmpty() && literal(step, "ref").isEmpty())
                     out.add(new String[]{String.valueOf(i + 1), where + "的 " + action + " 缺 selector（或者快照给的 ref）：没有目标，发出去也只会报错"});
+                // 虚拟滚动采集（规格 35 A1）：同样是 paginate、同样按写动作对待，只是不点「下一页」，改滚 selector 指的容器，所以必须有 rowSelector
+                else if ("paginate".equals(action) && flagOn(step, "virtualScroll") && !selector.isEmpty() && literal(step, "rowSelector").isEmpty())
+                    out.add(new String[]{String.valueOf(i + 1), where + "的 paginate(virtualScroll) 缺 rowSelector：虚拟滚动按行采集，没有行选择器采不出记录"});
                 else if (obviouslyInvalidSelector(selector))
                     out.add(new String[]{String.valueOf(i + 1), where + "的 selector「" + clip(selector) + "」不是合法的 CSS 选择器（括号 / 引号没闭合，或者组合符两边是空的）"});
             }
@@ -674,6 +677,14 @@ final class BrowserFlowRunner {
     private static String literal(JsonObject o, String key) {
         JsonElement v = o.get(key);
         return v == null || v.isJsonNull() || !v.isJsonPrimitive() || !v.getAsJsonPrimitive().isString() ? "" : v.getAsString().trim();
+    }
+
+    /** 写死的布尔开关是不是 true（只认真布尔 true 和字符串 "true"） */
+    private static boolean flagOn(JsonObject o, String key) {
+        JsonElement v = o.get(key);
+        if (v == null || v.isJsonNull() || !v.isJsonPrimitive()) return false;
+        com.google.gson.JsonPrimitive p = v.getAsJsonPrimitive();
+        return p.isBoolean() ? p.getAsBoolean() : p.isString() && "true".equalsIgnoreCase(p.getAsString().trim());
     }
 
     private static JsonObject args(String... pairs) {

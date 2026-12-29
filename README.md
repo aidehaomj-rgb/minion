@@ -445,6 +445,7 @@ jar 同目录 `session/<workSpaceName>/`，每会话一个 JSON 文件（每轮�
     cancelReceiptEnabled=false   # 取消回执分级：false=Process/Browser 取消相关返回与旧版一致；true=附 cancelReceipt（requested/driverAck/localExited/remoteConfirmed/unknown，默认绝不报 remoteConfirmed）
     siteManifestEnabled=false   # 站点能力包导入（P2-1）：false=site_save 不认 siteManifestPath；true=可以从工作区里带 RSA 签名的 JSON 能力包导入站点档案（离线验签，公钥见 siteManifestPublicKey；和手写档案一样要走确认卡）
     siteManifestPublicKey=    # 站点能力包的验签公钥（RSA，X.509 SubjectPublicKeyInfo 的 Base64，可带换行）：空 = 没配公钥，导入一律报 manifest_public_key_missing
+    virtualScrollHarvest=false   # 虚拟滚动列表证据化采集：false=paginate 不认 virtualScroll（带了也明确拒绝）；true=paginate 带 virtualScroll=true 时只滚 selector 指的滚动容器、按业务键分批去重，到下界才算 passed
 
 以上存在 `tools.json` 的浏览器插件段，设置窗「插件与工具」页管理；页面弹窗、允许 / 拒绝站点、危险动作、审计、站点并发锁、下载目录、实时画面收在弹窗的「高级配置」折叠块里（全是出厂值时默认收着，有一项不是默认值就展开）。`config.properties` 里另有 `browser.subagent.auto`（默认 `true`，见下面的「browser 子 Agent」）和 `browser.screencast.fps`（默认 `2`，见下面的「浏览器面板」）。
 

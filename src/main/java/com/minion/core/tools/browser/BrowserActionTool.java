@@ -123,7 +123,11 @@ public class BrowserActionTool implements Tool {
             + "limit=最多返回多少条（1–200，默认 50），匹配数超过 limit 时 truncated=true 并给出 matched；某条记录缺字段时该字段为空串；"
             + "单个字段值最多 1000 字符；"
             + "有最近一次 ax_snapshot 时每条记录尽量带可操作 ref（来自快照，点击时照常带 expectedVersion；没有快照或页面已变则不带 ref 并说明）。"
-            + "两个动作都只读、不排队站锁，查找元素都会穿透开放的 Shadow DOM。";
+            + "两个动作都只读、不排队站锁，查找元素都会穿透开放的 Shadow DOM。"
+            + "虚拟滚动列表（tools.json browser.virtualScrollHarvest=true，默认关）：paginate 带 virtualScroll=true、selector=滚动容器本身（必须唯一匹配）、rowSelector=行；"
+            + "只滚这个容器、不点任何东西，按 keySelector / keyAttribute 的业务键分批去重（不带键时只按行文字认记录，结论最高是 partial）；"
+            + "连续两批没有新记录并且容器到了下界（或 pageSelector 指的结束标记出现）才算 passed，否则是 partial 并在 checkpoint.nextAction 里说明下一步；"
+            + "可选 maxBatches / maxRows / maxChars / maxChangedRecords 上限和 expectedRecords 对数，outputPath / format=csv 的落盘规则与翻页相同。";
     /** 等待类动作（内网浏览器方案 BR6）：同上，单独放着 */
     static final String WAIT_HELP = "等待：wait_text（value=要等的文字，在页面渲染出来的文字里找；gone=true 等它消失）、wait_url（value=地址里要包含的文字，或 regex=true 时的正则；gone=true 等它不再匹配）、"
             + "wait_gone（selector 从页面上消失：不在文档里了，或者不占位置 / 不可见 / 透明；只是滚出视口不算）、wait / wait_selector 可带 state=visible|enabled|gone（带了就不带 interactive）。"
@@ -1694,6 +1698,11 @@ public class BrowserActionTool implements Tool {
     }
     private ToolResult paginate(BrowserSession s,JsonObject a)throws Exception {
         String container=text(a,"selector"),row=text(a,"rowSelector"),key=text(a,"keySelector"),attribute=text(a,"keyAttribute"),marker=text(a,"pageSelector"),frame=text(a,"frameSelector"),next=text(a,"nextSelector");
+        // 虚拟滚动采集（规格 35 A1）：只认显式请求 + tools.json 的开关；开关关着时明确拒绝，不退回去点「下一页」
+        if(ToolArguments.bool(a,"virtualScroll",false)){
+            if(!cfg().virtualScrollHarvest)return ToolResult.errorWithoutSideEffects("paginate 未执行：virtualScroll 需要 tools.json 的 browser.virtualScrollHarvest=true（默认关：滚动会触发额外请求，各站点滚动语义不同）；开启后再试，或改用 nextSelector 翻页");
+            return paginateVirtual(s,a);
+        }
         if(container.isEmpty()||row.isEmpty()||(key.isEmpty()&&attribute.isEmpty())||next.isEmpty())return ToolResult.error("paginate需要selector/rowSelector、keySelector或keyAttribute、nextSelector；禁止无唯一键盲抓取");
         String rawOutput=text(a,"outputPath");
         Path output=rawOutput.isEmpty()?null:path(rawOutput);
@@ -1732,6 +1741,31 @@ public class BrowserActionTool implements Tool {
             }catch(Exception e){s.reliability().failedUncertain("翻页回执不确定，禁止再次点击");JsonObject report=evidence.report(false,integer(a,"expectedPages",-1),integer(a,"expectedRecords",-1),integer(a,"firstPage",-1));report.addProperty("status","unknown");report.addProperty("reason",e.getMessage());report.add("automation",s.automationState());return save(report,output,csv);}
         }
         return save(evidence.report(exhausted,integer(a,"expectedPages",-1),integer(a,"expectedRecords",-1),integer(a,"firstPage",-1)),output,csv);
+    }
+    /**
+     * 虚拟滚动 / 动态列表的证据化采集：selector 必须是滚动容器本身（唯一匹配），只滚它、不点任何东西。结论与翻页采集同一套落盘规则
+     * （outputPath / format=csv 只输出按业务键核验过唯一的记录）；可选上限 maxBatches / maxRows / maxChars / maxChangedRecords，
+     * pageSelector 可以放站点的「没有更多了」标记，expectedRecords 给了就对数。
+     */
+    private ToolResult paginateVirtual(BrowserSession s,JsonObject a)throws Exception {
+        String container=text(a,"selector"),row=text(a,"rowSelector");
+        if(container.isEmpty()||row.isEmpty())return ToolResult.errorWithoutSideEffects("paginate(virtualScroll) 需要 selector（滚动容器本身，必须唯一匹配）和 rowSelector；keySelector / keyAttribute 可选，不带时只按行文字认记录、结论最高是 partial");
+        String rawOutput=text(a,"outputPath");
+        Path output=rawOutput.isEmpty()?null:path(rawOutput);
+        boolean csv="csv".equalsIgnoreCase(text(a,"format"))||(output!=null&&output.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".csv"));
+        if(csv&&output==null)return ToolResult.error("format=csv 需要新的 outputPath（.csv）");
+        if(csv&&!output.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".csv"))return ToolResult.error("format=csv 的 outputPath 须为 .csv");
+        if(output!=null&&Files.exists(output))return ToolResult.error("分页证据输出已存在，不覆盖: "+output);
+        if(csv&&Files.exists(evidenceOf(output)))return ToolResult.error("分页证据输出已存在，不覆盖: "+evidenceOf(output));
+        int timeout=siteOrLegacy(a,"paginate",s,LEGACY_TIMEOUT_MS),maxBatches=ToolArguments.intInRange(a,"maxBatches",BrowserVirtualHarvest.DEFAULT_MAX_BATCHES,1,BrowserVirtualHarvest.MAX_BATCHES);
+        int maxChars=ToolArguments.intInRange(a,"maxChars",0,0,BrowserVirtualHarvest.MAX_CHARS);
+        if(maxChars==0)maxChars=BrowserVirtualHarvest.DEFAULT_MAX_CHARS;
+        BrowserVirtualHarvest.Params p=new BrowserVirtualHarvest.Params(container,row,text(a,"keySelector"),text(a,"keyAttribute"),text(a,"pageSelector"),text(a,"frameSelector"),
+                maxBatches,ToolArguments.intInRange(a,"maxRows",BrowserVirtualHarvest.DEFAULT_MAX_ROWS,1,BrowserVirtualHarvest.MAX_ROWS),maxChars,
+                ToolArguments.intInRange(a,"maxChangedRecords",BrowserVirtualHarvest.DEFAULT_MAX_CHANGED,0,100000),integer(a,"expectedRecords",-1),
+                Math.max(500,Math.min(timeout,5000)),Math.max(10000L,Math.min(300000L,(long)timeout*Math.max(1,maxBatches))));
+        s.reliability().waitFor(container,text(a,"frameSelector"),false,timeout);
+        return save(BrowserVirtualHarvest.collect(s,p),output,csv);
     }
     private ToolResult save(JsonObject report,Path output,boolean csv)throws Exception {
         if(csv)return saveCsv(report,output);

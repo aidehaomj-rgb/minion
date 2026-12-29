@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>虚拟列表夹具</title>
+<style>
+#scroller{height:160px;width:420px;overflow-y:auto;border:1px solid #999}
+table{border-collapse:collapse;table-layout:fixed;width:100%}
+th,td{height:20px;line-height:20px;padding:0;border:0;font:14px monospace;overflow:hidden;white-space:nowrap;text-align:left}
+#end{display:none;margin-top:8px}
+</style>
+</head>
+<body>
+<h1>虚拟列表</h1>
+<div id="scroller">
+  <table>
+    <thead><tr><th>工号</th><th>姓名</th></tr></thead>
+    <tbody id="pool">
+      <tr id="topSpacer"><td id="topPad" colspan="2"></td></tr>
+      <tr id="bottomSpacer"><td id="bottomPad" colspan="2"></td></tr>
+    </tbody>
+  </table>
+</div>
+<div id="end">没有更多了</div>
+<script>
+(function(){
+  var q=location.search.replace('?','').split('&'),opt={},i,kv;
+  for(i=0;i<q.length;i++){kv=q[i].split('=');if(kv[0])opt[kv[0]]=kv[1];}
+  var ROW=20,POOL=12,limit=opt.async||opt.stuck?200:0,count=opt.count?parseInt(opt.count,10):200,data=[],lastTop=-1,renders=0,timer=null;
+  function make(n){for(var i2=data.length;i2<n;i2++)data.push({id:'R'+(1000+i2),name:'名称'+i2});}
+  make(opt.stuck?60:Math.min(count,limit||count));
+  var sc=document.getElementById('scroller'),pool=document.getElementById('pool'),bottomSpacer=document.getElementById('bottomSpacer');
+  var topPad=document.getElementById('topPad'),bottomPad=document.getElementById('bottomPad'),end=document.getElementById('end'),cells=[];
+  // 节点池只建一次：之后滚动只改这些节点上的文字和 data-key（离屏的行不留在 DOM 里）
+  for(i=0;i<POOL;i++){
+    var tr=document.createElement('tr'),td1=document.createElement('td'),td2=document.createElement('td');
+    tr.className='row';tr.appendChild(td1);tr.appendChild(td2);pool.insertBefore(tr,bottomSpacer);cells.push([tr,td1,td2]);
+  }
+  function render(){
+    var t=Math.max(0,Math.min(data.length-POOL,Math.floor(sc.scrollTop/ROW)));
+    if(t===lastTop)return;
+    lastTop=t;renders++;
+    for(var k=0;k<POOL;k++){
+      var d=data[t+k];if(!d)continue;var c=cells[k];
+      c[0].setAttribute('data-key',d.id);c[1].textContent=d.id;
+      c[2].textContent=opt.mutate?d.name+'#'+renders:d.name;   // mutate=1：每次重绘所有行的文字都变（重叠的行下一批就换了个写法）
+    }
+    topPad.style.height=(t*ROW)+'px';bottomPad.style.height=(Math.max(0,data.length-t-POOL)*ROW)+'px';
+  }
+  function loadMore(){
+    var next=Math.min(opt.stuck?data.length+40:limit,data.length+40);
+    make(next);lastTop=-1;render();
+    if(!opt.stuck&&opt.end&&data.length>=limit)end.style.display='block';
+  }
+  var jumped=false;
+  sc.onscroll=function(){
+    render();
+    // jump=1：页面上另有一段脚本会把容器一下子挪到很靠下的位置（跳过中间的行）
+    if(opt.jump&&!jumped){jumped=true;sc.scrollTop+=900;}
+    if((opt.async||opt.stuck)&&!timer&&sc.scrollTop+sc.clientHeight>=sc.scrollHeight-60){
+      timer=setTimeout(function(){timer=null;loadMore();},150);
+    }
+  };
+  // 真实的虚拟列表都关掉浏览器的滚动锚定（顶部占位一变高，锚定会把 scrollTop 带着走、跳过中间的行）
+  sc.style.overflowAnchor='none';
+  window.__renders=function(){return renders;};
+  render();
+})();
+</script>
+</body>
+</html>

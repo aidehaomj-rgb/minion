@@ -220,6 +220,9 @@ public class BrowserConfig {
     /** 验证站点能力包签名的 RSA 公钥（X.509 SubjectPublicKeyInfo 的 Base64，可带换行）；空 = 没配，导入一律报 manifest_public_key_missing */
     public String siteManifestPublicKey = "";
 
+    /** A1 虚拟滚动证据化采集（默认关）：true = paginate 带 virtualScroll=true 时按滚动批次按业务键去重采集；滚动会触发额外请求、各站点滚动语义不同，按任务显式开 */
+    public boolean virtualScrollHarvest = false;
+
     /** 复制一份（GUI 弹窗取消时不污染内存配置） */
     public BrowserConfig copy() {
         BrowserConfig c = new BrowserConfig();
@@ -293,6 +296,7 @@ public class BrowserConfig {
         c.cancelReceiptEnabled = cancelReceiptEnabled;
         c.siteManifestEnabled = siteManifestEnabled;
         c.siteManifestPublicKey = siteManifestPublicKey;
+        c.virtualScrollHarvest = virtualScrollHarvest;
         return c;
     }
 
@@ -369,6 +373,7 @@ public class BrowserConfig {
         this.cancelReceiptEnabled = other.cancelReceiptEnabled;
         this.siteManifestEnabled = other.siteManifestEnabled;
         this.siteManifestPublicKey = other.siteManifestPublicKey;
+        this.virtualScrollHarvest = other.virtualScrollHarvest;
         publishGlobals();
     }
 
