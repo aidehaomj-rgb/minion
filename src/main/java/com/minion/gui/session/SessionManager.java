@@ -313,6 +313,8 @@ public class SessionManager {
                 // /flow（内网浏览器方案 BR16）：同上，取浏览器插件那一份流程目录
                 .flowStore(() -> plugins == null ? null : plugins.browserManager().flows())
                 .skillEval(this::skillEvalCommand)
+                // /btw（组合 A P0-1）：旁路只读问答；开关关掉时逐字回到接线前的占位提示
+                .sideConversation(this::sideConversationCommand)
                 .queuePriority((h, text, priority) -> sendPrioritized(h, text, priority))
                 // 输入舱按钮 2026-11-28 起改为命令驱动：/model、/auto、/full、/default 在这里落到真正的会话级开关
                 .sessionControls(new CommandDispatcher.SessionControls() {
@@ -486,6 +488,48 @@ public class SessionManager {
     CommandDispatcher dispatcher() { return dispatcher; }
 
     String skillEvalCommand(final SessionHandle h, final String target) { return pluginCenter.skillEvalCommand(h, target); }
+
+    /**
+     * /btw 旁路只读问答（组合 A P0-1）：在<b>旁路线程</b>上发一次不带任何工具的纯文本请求，
+     * 立即回一句「已发出」，答案稍后经会话的命令回复行回显（不进 LLM 历史、不写会话主对话轮次）。
+     *
+     * <p>开关 {@code agent.sideConversation.enabled} 关掉时逐字回到接线前的占位提示；没有问题时给用法。
+     * 主线正在跑也安全：旁路不碰会话的串行队列、不取消在途的流与工具、不触发空闲续接。
+     */
+    String sideConversationCommand(final SessionHandle h, final String question) {
+        if (question == null || question.trim().isEmpty())
+            return com.minion.core.agent.SideConversationService.USAGE;
+        if (!config.sideConversationEnabled())
+            return com.minion.core.agent.SideConversationService.NOT_AVAILABLE;
+        if (h == null || h.deleted) return "无活动会话";
+        if (h.loop == null && !ensureLoaded(h)) return "会话加载失败";
+        com.minion.core.agent.SideConversationService service = h.sideConversation;
+        if (service == null) {
+            synchronized (h) {
+                service = h.sideConversation;
+                if (service == null) {
+                    service = new com.minion.core.agent.SideConversationService(
+                            new SessionSideChannel(this, h),
+                            () -> sideConversationBackground(h),
+                            text -> h.controller.onSystem(text),
+                            com.minion.core.agent.SideConversationService.DEFAULT_TIMEOUT_MS,
+                            () -> config.sideConversationEnabled());
+                    h.sideConversation = service;
+                }
+            }
+        }
+        return service.command(question);
+    }
+
+    /** 旁路问答的背景：只给主线的目标与必要背景（任务状态快照），不带整段消息历史 */
+    private String sideConversationBackground(SessionHandle h) {
+        try {
+            String state = h.session == null ? "" : h.session.taskState.render(null);
+            return state == null ? "" : state;
+        } catch (RuntimeException unavailable) {
+            return "";
+        }
+    }
 
     com.google.gson.JsonObject hostFacts(AgentLoop loop) {
         com.google.gson.JsonObject out = new com.google.gson.JsonObject();

@@ -74,6 +74,15 @@ public class CommandDispatcher {
         return this;
     }
 
+    /** /btw <旁支问题>（组合 A P0-1）：旁路只读问答。异步——立即返回一句「已发出」，答案稍后经会话的
+     *  命令回复行回显（不进 LLM 历史）。未接线（无界面 / 测试）时返回 null，命令退回接线前的占位提示。 */
+    private volatile java.util.function.BiFunction<SessionHandle, String, String> sideConversation = (h, question) -> null;
+
+    public CommandDispatcher sideConversation(java.util.function.BiFunction<SessionHandle, String, String> handler) {
+        this.sideConversation = handler == null ? (h, question) -> null : handler;
+        return this;
+    }
+
     private static final List<PluginCommand> NO_PLUGIN_COMMANDS = java.util.Collections.emptyList();
     /** §7.2 插件命令清单（已启用插件的 commands/*.md）；每次分发时取，/plugin reload 之后立即跟着变 */
     private volatile java.util.function.Supplier<List<PluginCommand>> pluginCommands = () -> NO_PLUGIN_COMMANDS;
@@ -315,7 +324,7 @@ public class CommandDispatcher {
         if ("/export".equals(cmd) || "/导出".equals(cmd)) return exportText(h);
         if ("/diff".equals(cmd) || "/变更".equals(cmd)) return dispatchLocalTool(h, "Git", gitDiffArgs());
         if ("/branch".equals(cmd) || "/fork".equals(cmd) || "/分叉".equals(cmd)) return branchText();
-        if ("/btw".equals(cmd) || "/旁支".equals(cmd)) return btwText(parts);
+        if ("/btw".equals(cmd) || "/旁支".equals(cmd)) return btwText(h, input, parts);
         if ("/insights".equals(cmd) || "/洞察".equals(cmd)) return "Insights 属 prompt 命令（分析历史会话）；请直接发送分析请求";
         if ("/mcp".equals(cmd)) return mcpStatusText(parts);
         if ("/security-review".equals(cmd) || "/安全审查".equals(cmd)) return armMode(h, ExecutionMode.REVIEW);
@@ -532,8 +541,16 @@ public class CommandDispatcher {
         return "分叉会话：请使用 GUI 侧边栏（右键→分叉）";
     }
 
-    private String btwText(String[] parts) {
+    /**
+     * /btw 旁路只读问答（组合 A P0-1）。接了线就走 {@link #sideConversation}：
+     * 没有问题给用法、开关关掉逐字回到接线前的占位提示、否则在旁路线程上发一次不带工具的请求并立即回一句「已发出」。
+     * 没接线（无界面 / 测试 / 开关关闭）时与接线前逐字一致。
+     */
+    private String btwText(SessionHandle h, String input, String[] parts) {
         if (parts.length < 2) return "用法: /btw <旁支问题>（不打断主线）";
+        java.util.function.BiFunction<SessionHandle, String, String> handler = sideConversation;
+        String started = handler == null ? null : handler.apply(h, arguments(input));
+        if (started != null) return started;
         return "旁支提问请使用 task 工具（mode=explore）或 AgentControl side_query：\n/btw 的独立通道随 §8.1 接线";
     }
 
@@ -578,6 +595,7 @@ public class CommandDispatcher {
                 + "/flow [list|show|remove|edit]  可复用流程：list 列出、show <id> 看一份、remove <id> 删除、edit <id> 文件位置（在一个站点上反复做的同一串步骤，存一次、以后 flow_run）\n"
                 + "/batch <流程> <输入表>  批量作业：按行跑同一个可复用流程（status <批次id> 看进度、stop <批次id> 停、resume <批次id> <流程> <输入表> 只跑没跑过的行；开跑前确认一次）\n"
                 + "/compact         立即压缩上下文\n"
+                + "/btw <旁支问题>  旁路只读问答：不打断主线，答案稍后显示在这里（不写进主对话历史）\n"
                 + "/diagnostics [export]  运行环境诊断/导出报告\n"
                 + "/logs [行数|export|metrics|metrics-export]  查看/导出脱敏日志与本地指标\n"
                 + "/update          检查离线更新包与备份\n"

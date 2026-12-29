@@ -218,6 +218,9 @@ public final class FeatureFlags {
             {"memory.procedureRecall.enabled", "true", "2.4.45", "立即", false},
             // 每次 aim/press/release/tick 现读：关掉立即回退旧光标的直接落点与立即按压行为
             {"ui.cursor.smoothGlide.enabled", "true", "2.4.45", "立即", false},
+            // ===== 2026-12-30 组合 A P0-1：/btw 旁路只读问答（每次发命令时现读，所以是「立即」） =====
+            // 关掉后 /btw 逐字回到接线前的占位提示；旁路请求本来就不带任何工具
+            {"agent.sideConversation.enabled", "true", "组合A-P0-1", "立即", false},
         };
         for (Object[] r : rows)
             m.put((String) r[0], new Flag((String) r[0], (String) r[1], (String) r[2], (String) r[3], (Boolean) r[4]));
