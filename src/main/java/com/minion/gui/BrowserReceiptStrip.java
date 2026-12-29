@@ -16,7 +16,7 @@ import java.util.List;
 
 /**
  * 浏览器写动作回执缩略图的折叠条（M4-A，2026-12-20）：默认收起成「浏览器回执（N）」，点开后展示 ≤320px 宽的内存缩略图。
- * 供 ReplyCard 与 WorkspaceRuntimePane 共用；只在 JavaFX 线程上更新；没有回执时整体隐藏、不占位置。
+ * 供 WorkspaceRuntimePane 使用（回复卡按产品要求不展示回执）；只在 JavaFX 线程上更新；没有回执时整体隐藏、不占位置。
  */
 public final class BrowserReceiptStrip extends VBox {
     private static final int MAX_SHOWN = 6;
