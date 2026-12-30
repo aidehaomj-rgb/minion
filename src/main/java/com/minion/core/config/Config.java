@@ -431,6 +431,9 @@ public class Config {
     /** P2-2 交付物摘要清单开关（默认 false，关闭时 status 输出与旧版逐字一致、不建 deliverables/ 目录；每次用时现读）。 */
     public boolean deliverableManifestEnabled() { return Boolean.parseBoolean(get("deliverable.manifest.enabled", "false")); }
 
+    /** 组合 2 第一批 证据图摘要导出开关（默认 true，只导出哈希与引用、不存正文；关闭时不写任何文件；每次用时现读）。 */
+    public boolean evidenceGraphEnabled() { return Boolean.parseBoolean(get("evidence.graph.enabled", "true")); }
+
     /** P2-3 跨工具诊断 ring buffer 开关（默认 false；关闭时每次工具调用只多一次开关判断，不解析不分配；每次用时现读）。 */
     public boolean diagnosticRingEnabled() { return Boolean.parseBoolean(get("diagnostic.ring.enabled", "false")); }
     /** P2-3 诊断 ring buffer 容量（默认 256，解析不出来按 256，夹到 32..1024）；新建会话装配工具时读一次。 */
