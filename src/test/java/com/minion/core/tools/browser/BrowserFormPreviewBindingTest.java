@@ -430,6 +430,18 @@ public class BrowserFormPreviewBindingTest {
         assertEquals(0, writes() - before);
     }
 
+    @Test public void callNamingAnUnknownTabGetsThePlainCardAndIsStillRefused() throws Exception {
+        snapshot(form("张三", "10"));
+        JsonObject elsewhere = args("action", "type", "ref", "@e2", "expectedVersion", "ax-" + session.enterContext("").snapshotVersion,
+                "value", "20", "submit", "true", "targetId", "P9");
+        // 参数点名的是不存在的页签：没有可预演的快照，卡片与原先一字不差，也不登记令牌
+        assertEquals("在网页里输入文字后按回车（可能提交表单或发送内容）", tool.riskDetail(elsewhere));
+        int before = writes();
+        ToolResult refused = tool.execute(elsewhere);
+        assertFalse(refused.output, refused.ok);
+        assertEquals(0, writes() - before);
+    }
+
     @Test public void unreadableFreshSnapshotRefusesClosed() throws Exception {
         snapshot(form("张三", "10"));
         JsonObject type = typeSubmit("20");
