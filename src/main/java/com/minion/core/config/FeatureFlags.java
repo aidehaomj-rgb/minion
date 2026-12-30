@@ -221,6 +221,8 @@ public final class FeatureFlags {
             // ===== 2026-12-30 组合 A P0-1：/btw 旁路只读问答（每次发命令时现读，所以是「立即」） =====
             // 关掉后 /btw 逐字回到接线前的占位提示；旁路请求本来就不带任何工具
             {"agent.sideConversation.enabled", "true", "组合A-P0-1", "立即", false},
+            // ===== 2026-12-30 2.4.45 启动提速：产物清理的引用集后台收集（启动时读一次，所以是「重启」） =====
+            {"session.artifactCleanup.async.enabled", "true", "会话与存储", "重启", false},
             // ===== 2026-12-30 组合 A P0-2：额度/余额不足时按降级链自动换模型（装配会话时读一次） =====
             // 默认 false：429 且响应体指向额度/余额不足时不长重试，只给一句可读的话；写 true 才允许自动换到 model.fallbackChain 的下一个模型
             {"model.quotaFallback.enabled", "false", "组合A-P0-2", "新会话", false},

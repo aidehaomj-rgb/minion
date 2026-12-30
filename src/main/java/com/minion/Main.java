@@ -25,6 +25,12 @@ public class Main {
      *  单会话读取失败 → 该会话子目录保守保留；目录级枚举失败 → 全部保守保留（宁可不删）。 */
     public static java.util.function.Predicate<java.nio.file.Path> artifactCleanupGuard(
             java.nio.file.Path jarDir, WorkspaceManager workspaces) {
+        return buildArtifactCleanupKeep(jarDir, workspaces);
+    }
+
+    /** 同步构建完整的产物引用集；{@link #artifactCleanupGuard} 与后台收集共用这一份口径。 */
+    private static java.util.function.Predicate<java.nio.file.Path> buildArtifactCleanupKeep(
+            java.nio.file.Path jarDir, WorkspaceManager workspaces) {
         java.util.Set<java.nio.file.Path> referenced = new java.util.HashSet<>();
         java.util.Set<String> unreadable = new java.util.HashSet<>();
         boolean[] listFailed = {false};
@@ -70,6 +76,65 @@ public class Main {
         } catch (RuntimeException invalid) { }
     }
 
+    /**
+     * 后台并行收集完整产物引用集，返回的 Predicate 在引用集就绪前阻塞调用方（只在后台清理线程调用），
+     * 收集失败 / 超时 / 取消 / 中断时恒返回 true（全部豁免，宁可不删）。
+     */
+    public static java.util.function.Predicate<java.nio.file.Path> artifactCleanupGuardAsync(
+            final java.nio.file.Path jarDir, final WorkspaceManager workspaces) {
+        final java.util.concurrent.CompletableFuture<java.util.function.Predicate<java.nio.file.Path>> future =
+                new java.util.concurrent.CompletableFuture<java.util.function.Predicate<java.nio.file.Path>>();
+        Thread worker = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    future.complete(buildArtifactCleanupKeep(jarDir, workspaces));
+                } catch (Throwable failed) {
+                    future.completeExceptionally(failed);
+                }
+            }
+        }, "minion-artifact-ref-index");
+        worker.setDaemon(true);
+        worker.setPriority(Thread.MIN_PRIORITY);
+        worker.start();
+        return keepPredicateFromFuture(future, 180_000L);
+    }
+
+    /** 「未来引用集 → 安全 Predicate」：timeout 只限等待未完成 future 的毫秒数，拿不到完整引用集就不删。 */
+    public static java.util.function.Predicate<java.nio.file.Path> keepPredicateFromFuture(
+            final java.util.concurrent.Future<java.util.function.Predicate<java.nio.file.Path>> future,
+            final long timeoutMs) {
+        return new java.util.function.Predicate<java.nio.file.Path>() {
+            private volatile java.util.function.Predicate<java.nio.file.Path> resolved;
+
+            @Override public boolean test(java.nio.file.Path p) {
+                java.util.function.Predicate<java.nio.file.Path> keep = resolved;
+                if (keep == null) {
+                    keep = awaitCleanupKeep(future, timeoutMs);
+                    if (keep == null) return true;
+                    resolved = keep;
+                }
+                try {
+                    return keep.test(p);
+                } catch (RuntimeException failed) {
+                    return true;
+                }
+            }
+        };
+    }
+
+    /** 阻塞直到完整引用集就绪；超时 / 异常 / 取消 / 中断返回 null（调用方据此不删任何文件）。 */
+    public static java.util.function.Predicate<java.nio.file.Path> awaitCleanupKeep(
+            java.util.concurrent.Future<java.util.function.Predicate<java.nio.file.Path>> future, long timeoutMs) {
+        try {
+            return future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return null;
+        } catch (Exception failed) {
+            return null;
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         com.minion.core.tools.WindowsAppIdentity.initialize();
         Config config = Config.load();
@@ -77,7 +142,10 @@ public class Main {
         WorkspaceManager workspaces = WorkspaceManager.load(jarDir);
 
         // 过期输出清理不挡在窗口出现前；交给低优先级后台线程。F5：被产物登记表引用的文件豁免。
-        java.util.function.Predicate<java.nio.file.Path> artifactKeep = artifactCleanupGuard(jarDir, workspaces);
+        // 引用集默认也在后台收集（清理线程用到时才等它就绪），不占主线程；开关关掉回到启动前同步收集。
+        java.util.function.Predicate<java.nio.file.Path> artifactKeep = config.sessionArtifactCleanupAsyncEnabled()
+                ? artifactCleanupGuardAsync(jarDir, workspaces)
+                : artifactCleanupGuard(jarDir, workspaces);
         Thread cleanup = new Thread(() -> OutputDump.cleanup(
                 jarDir.resolve(".session").resolve("tmp"), OutputDump.RETENTION_MS, artifactKeep), "minion-temp-cleanup");
         cleanup.setDaemon(true);

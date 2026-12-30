@@ -225,6 +225,7 @@ jar 自举行为（启动器内置，双击 / 命令行同样生效）：
 - 双击 jar（javaw、无控制台）默认隐藏控制台：javaw 直启无多余窗口；排障需看日志时，在 jar 同目录 `config.properties` 设 `boot.console=true` 恢复开窗
 - 终端 `java -jar` 启动：命令行窗口不隐藏（启动器只在无控制台场景才改用 javaw；mintty/Git Bash 因 `System.console()==null` 误判为无控制台，`boot.console=true` 时仍会额外开窗——真实 Windows 控制台 cmd/PowerShell 无此问题）
 - 当前 JVM 非 JDK 8 时自动切换：按 `MINION_JAVA` → `JAVA_HOME` → 常见 JDK 8 安装位置的顺序探测含 JavaFX 的 JDK 8 并重启，全程无感
+- 免自举直启（2.4.45）：当前已是 JDK 8 + JavaFX，且启动参数带齐显式 `-Xmx` 与 `-XX:MaxMetaspaceSize=`，`file.encoding` 与系统原生编码一致（启动器没有用 `-Dfile.encoding=...` 强改成其它编码）、`boot.console` 保持默认隐藏时，在当前进程内直接启动，不再先起父 JVM 自举重启一次。带 `-Dfile.encoding=UTF-8` 的非原生编码启动脚本（如启动包里的 `启动Minion.cmd`）为保住 GBK 运行语义，仍保留一次安全自举；未带显式内存参数的旧 `Minion.exe` 启动器也保留一次自举（补齐 `-Xmx1536m` / `MaxMetaspaceSize=256m` / OOM 保护）。外部 `config.properties` 写 `boot.skipRelaunchWhenConfigured=false` 可强制恢复旧的自举重启路径
 - 找不到 JDK 8 但当前 JVM 能运行 → 照常启动并弹窗提示建议安装 JDK 8（可关闭，不影响使用）；当前 JVM 连 JavaFX 都没有 → 错误弹窗并退出
 - 渲染管线默认 `es2,sw`（OpenGL 硬件加速优先，失败自动回退软件渲染）：JDK 8 的 D3D 管线在 VM/低端显卡上，消息区切页签等节点突发后设备状态损坏，渲染线程每帧抛 `D3DTexture.getContext` NPE（刷屏+界面卡死，2026-08-16 实证），故默认候选**不含 d3d**；旧默认纯软件渲染（`prism.order=sw`）在 4K 屏上全局卡顿（悬停/打字慢 1 秒，2026-08-17 实测），es2 在集成显卡上不可用时自动回退 sw 与旧行为一致（候选列表须逗号分隔，空格会被当作单一管线名导致启动崩溃）。手动覆盖：`set MINION_PRISM=d3d|es2|sw` 再启动
 - 环境变量 `MINION_JAVA`（java.exe 全路径）优先于一切探测，显式指定即信任
@@ -663,3 +664,7 @@ Read 读取 PNG/JPEG/GIF/BMP 时会附上真实图片像素；ViewImage 支持�
 - **压缩回填熔断**（`compaction.refillGuard.enabled`，出厂 `true`）：一次自动压缩被采纳后，若 3 轮内又被撑满并连续发生 3 次，本会话暂停自动压缩并提示「手动 `/compact`、缩小工具结果或开新会话」；正常对话与模型请求不受影响，手动 `/compact` 仍可用，成功后自动压缩恢复。压缩失败、429 / 529 不计入回填。改成 `false` 即旧逻辑。
 - **`/preset office` 办公预设**：白名单 12 项（`config.properties` 9 项 + `tools.json` 的 browser 段 3 项），新增工具结果预算 4 项（`context.toolBudget.enabled`、`context.toolBudget.singleMaxChars`、`context.toolBudget.batchMaxChars`、`context.toolExternalize.enabled`）与只读并行调度 1 项（`tools.orderedConcurrency.enabled`，出厂默认仍为 `false`，预设里才打开）。`/preset office preview|apply|reset` 的预览、备份、原子写与按字节还原口径不变；不碰微压缩、工具预算的 token 上限与档位、权限窗口等危险键。
 - **只读工具并行调度**（`tools.orderedConcurrency.enabled`，出厂 `false`）：打开后同一批里多个只读工具调用并行推进，写调用仍互斥且先后顺序不变，工具回执按调用顺序提交；关闭时为原有分波次行为。
+
+## 2.4.45 启动提速
+
+- **产物清理引用集后台收集**（`session.artifactCleanup.async.enabled`，出厂 `true`）：临时输出三天清理的「被产物引用豁免」引用集在后台守护线程并行收集，不阻塞窗口出现；清理开始前会等完整引用集就绪（等不到就一律不删）。设 `false` 恢复启动前同步收集的旧路径（会话多时拖慢窗口出现）。

@@ -42,6 +42,28 @@ public final class JdkResolver {
         return javaVersion != null && javaVersion.startsWith("1.8");
     }
 
+    /**
+     * 当前 JVM 启动参数是否已显式给出非空 -Xmx 与非空 -XX:MaxMetaspaceSize=（两者都是 JVM 启动后不可再改的参数）。
+     * 齐备时直接沿用当前 JVM 无需 relaunch 补内存默认；仅 -Xms 不算。
+     */
+    public static boolean hasExplicitHeapAndMetaspace(List<String> inputArgs) {
+        if (inputArgs == null || inputArgs.isEmpty()) return false;
+        boolean hasXmx = false, hasMetaMax = false;
+        for (String arg : inputArgs) {
+            if (arg == null) continue;
+            if (arg.startsWith("-Xmx") && arg.length() > 4) hasXmx = true;
+            if (arg.startsWith("-XX:MaxMetaspaceSize=") && arg.length() > "-XX:MaxMetaspaceSize=".length()) hasMetaMax = true;
+        }
+        return hasXmx && hasMetaMax;
+    }
+
+    /** 当前 file.encoding 与系统原生文件名编码一致（未被启动脚本强改成非原生编码）时才允许免 relaunch。 */
+    public static boolean isNativeFileEncoding(String fileEncoding, String sunJnuEncoding) {
+        return fileEncoding != null && !fileEncoding.isEmpty()
+                && sunJnuEncoding != null && !sunJnuEncoding.isEmpty()
+                && fileEncoding.equalsIgnoreCase(sunJnuEncoding);
+    }
+
     /** 该 JDK 目录（JAVA_HOME 或安装根目录）是否含 JavaFX：jre\lib\ext\jfxrt.jar 存在 */
     public static boolean hasJfx(Path javaHomeOrJdkDir) {
         return Files.exists(javaHomeOrJdkDir.resolve("jre").resolve("lib").resolve("ext").resolve("jfxrt.jar"));

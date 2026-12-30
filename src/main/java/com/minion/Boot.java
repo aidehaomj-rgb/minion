@@ -35,8 +35,27 @@ public class Boot {
         boolean is8 = JdkResolver.isJdk8Version(version);
         boolean hasJfx = currentHasJfx();
         String currentJavaExe = Paths.get(System.getProperty("java.home"), "bin", "java.exe").toString();
-        Path found = JdkResolver.findJdk8(System.getenv(), JdkResolver.defaultCandidates());
         boolean consoleAttached = System.console() != null;
+        if (is8 && hasJfx) {
+            // 当前已是 JDK8+JavaFX、启动器显式给了 -Xmx/MaxMetaspaceSize、默认编码仍是系统原生编码且没要求开控制台：
+            // 直接在本 JVM 启动，不再先起父 JVM 自举重启一次。带 -Dfile.encoding=UTF-8 的启动脚本在中文 Windows 上
+            // file.encoding 与原生编码不一致，照旧走下面的安全自举（子进程保持平台默认编码）。
+            Path configFile = jarDir().resolve("config.properties");
+            boolean consoleHidden = JdkResolver.consoleHidden(configFile);
+            java.util.Properties bootProps = JdkResolver.loadProperties(configFile);
+            String skipProp = bootProps.getProperty("boot.skipRelaunchWhenConfigured");
+            boolean skipRelaunch = skipProp == null || Boolean.parseBoolean(skipProp.trim());
+            if (consoleHidden && skipRelaunch
+                    && JdkResolver.hasExplicitHeapAndMetaspace(JdkResolver.currentJvmInputArguments())
+                    && JdkResolver.isNativeFileEncoding(System.getProperty("file.encoding"),
+                                                         System.getProperty("sun.jnu.encoding"))) {
+                startGui(args);
+                return;
+            }
+        }
+        // currentIsJdk8 && currentHasJfx 时 decide 不会用到 foundJavaExe，故此时不跑 findJdk8；其它情况照旧探测
+        Path found = (is8 && hasJfx) ? null
+                : JdkResolver.findJdk8(System.getenv(), JdkResolver.defaultCandidates());
 
         JdkResolver.Decision d = JdkResolver.decide(true, is8, hasJfx, currentJavaExe,
                 found != null ? found.toString() : null, consoleAttached);

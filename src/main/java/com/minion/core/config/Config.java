@@ -180,6 +180,8 @@ public class Config {
     public String knowledgeSiteUrls() { return get("knowledge.site.urls", ""); }
     /** 三批 B3：会话历史主动召回工具 SessionRecall（默认 true；纯只读本地，仅当前项目）。 */
     public boolean sessionRecallEnabled() { return Boolean.parseBoolean(get("session.recall.enabled", "true")); }
+    /** 2.4.45 启动提速：临时输出清理的产物引用集在后台收集，不挡窗口出现（默认 true）；false 回到启动前同步收集。 */
+    public boolean sessionArtifactCleanupAsyncEnabled() { return Boolean.parseBoolean(get("session.artifactCleanup.async.enabled", "true")); }
     /** 三批 D1：澄清策略 conservative（默认，零行为变化）/ proactive（opt-in 主动澄清）。 */
     public String intentClarifyPolicy() { return get("intent.clarify.policy", "conservative"); }
     /** 三批 D4：问题台账去重（默认 true；false 仅记录不去重）。 */
