@@ -19,6 +19,13 @@ public class JvmOptionsProbe {
         lines.add("logDir=" + System.getProperty(CrashDiagnostics.LOG_DIR_PROPERTY));
         lines.add("file.encoding=" + System.getProperty("file.encoding"));
         lines.add("args=" + java.util.Arrays.toString(args));
-        Files.write(Paths.get(args[0]), lines, StandardCharsets.UTF_8);
+        java.nio.file.Path target = Paths.get(args[0]);
+        java.nio.file.Path tmp = target.resolveSibling(target.getFileName().toString() + ".tmp");
+        Files.write(tmp, lines, StandardCharsets.UTF_8);
+        try {
+            Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.AtomicMoveNotSupportedException notAtomic) {
+            Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
     }
 }
