@@ -247,6 +247,32 @@ public class TaskRoutingGuardWiringTest {
         assertTrue(handoffText(loop).contains("model.taskRouting.enabled = false"));
     }
 
+    @Test public void highStakesOnStopsEveryAutomaticSwitchEvenForAWhitelistedModel() throws Exception {
+        DiagnosticLog.initialize(tmp.newFolder("diag-high-stakes").toPath());
+        FakeLlmClient main = quotaAlways();
+        FakeLlmClient backup = new FakeLlmClient();
+        backup.addTurn("不该被问到");
+        Session s = Session.create(tmp.getRoot().getPath(), "main-model");
+        AgentLoop loop = loopWith(main, s, new ToolRegistry());
+        List<String> switches = new ArrayList<String>();
+        wireChain(loop, switches, backup, backup);
+        loop.setTaskRouting(true, 3, "backup-model", true);   // 白名单里有备用模型，但本机任务按高风险处理
+
+        loop.runUserTurn("干活");
+
+        assertEquals("高风险：白名单里的模型也不自动切换", java.util.Collections.<String>emptyList(), switches);
+        assertEquals(0, backup.requests.size());
+        assertNull(s.modelOverride);
+        assertEquals("到头还是报原来那句可读的话", java.util.Collections.singletonList(ERROR_SWITCH_ON), ui.errors);
+        assertEquals("链上两个候选各记一行拒绝", 2, deniedLines());
+        int highStakesLines = 0;
+        for (String candidate : DiagnosticLog.tail(500))
+            if (candidate.contains("model-task-routing-denied") && candidate.contains("reason=high_stakes")) highStakesLines++;
+        assertEquals(2, highStakesLines);
+        assertTrue(loop.handoffLedger().snapshot().entries().isEmpty());
+        assertTrue("/handoff 如实显示开关", handoffText(loop).contains("model.taskRouting.highStakes = true"));
+    }
+
     @Test public void switchingRebuildsTheRequestWithoutReplayingTheFinishedWriteTool() throws Exception {
         WriteCounter write = new WriteCounter();
         ToolRegistry registry = new ToolRegistry();

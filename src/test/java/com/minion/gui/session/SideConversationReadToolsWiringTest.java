@@ -40,7 +40,7 @@ import static org.junit.Assert.*;
  * CommandDispatcher / SessionSideChannel，旁路请求打到本机 MockWebServer，文件只建在临时目录里）。
  *
  * <p>证明：① 开关不写时旁路请求与 2.4.45 逐字相同——没有 tools、系统提示是原来那一句；
- * ② 开关打开后旁路请求只带四类只读工具的 schema，模型调用 Read 后拿到的结果里有工作区文件的内容；
+ * ② 开关打开后旁路请求只带 Read / Glob / Grep 三个本地文件只读工具的 schema，模型调用 Read 后拿到的结果里有工作区文件的内容；
  * ③ 旁路里出现的工具调用与结果都不进 {@code session.messages}；
  * ④ 旁路没提供的工具（写文件）绝不执行，工作区之外的文件读不到。
  */
@@ -237,11 +237,9 @@ public class SideConversationReadToolsWiringTest {
         JsonObject first = body(manager.side.takeRequest(10, TimeUnit.SECONDS));
         assertTrue("请求带上了工具 schema", first.has("tools"));
         List<String> offered = toolNames(first);
-        for (String name : new String[]{"Read", "Glob", "Grep", "Knowledge"})
-            assertTrue("四类只读工具都在：" + offered, offered.contains(name));
-        for (String name : offered)
-            assertTrue("只有四类只读工具：" + offered,
-                    "Read".equals(name) || "Glob".equals(name) || "Grep".equals(name) || "Knowledge".equals(name));
+        java.util.Collections.sort(offered);
+        assertEquals("请求里只有 Read / Glob / Grep 三个本地文件只读工具的 schema（没有 Knowledge、写工具、Bash 等）",
+                java.util.Arrays.asList("Glob", "Grep", "Read"), offered);
         assertFalse("不指定工具选择（由模型决定要不要用）", first.has("tool_choice"));
         assertEquals("系统提示 + 一条提问，不带主线历史", 2, first.getAsJsonArray("messages").size());
         assertEquals("带工具时用另一句系统提示", com.minion.core.agent.SideConversationReadTools.SYSTEM_PROMPT,

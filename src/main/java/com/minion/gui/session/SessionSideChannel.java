@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * {@code /btw} 旁路问答的模型通道（组合 A P0-1）：为这一次提问新建一条<b>独立</b>的模型连接，
  * 用 {@code completeChat} 发一次<b>不带任何工具</b>的纯文本请求。
- * 2.4.46 组合 1：{@code agent.sideConversation.readTools} 打开且会话里确有四类只读工具时，改走
+ * 2.4.46 组合 1：{@code agent.sideConversation.readTools} 打开且会话里确有 Read / Glob / Grep 三类只读工具时，改走
  * {@link com.minion.core.agent.SideConversationReadTools#run} 的薄只读循环（另一句系统提示）；其余情况不变。
  *
  * <ul>

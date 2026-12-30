@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.Assert.*;
 
 /**
- * 2.4.46 组合 1：{@code /btw} 可选的只读工具——四类白名单筛选与薄只读循环（用脚本桩模型 + 真实的 ReadTool / KnowledgeTool）。
+ * 2.4.46 组合 1：{@code /btw} 可选的只读工具——三类白名单筛选与薄只读循环（用脚本桩模型 + 真实的 ReadTool / KnowledgeTool）。
  * 工作区文件只建在临时目录里，不读任何真实文件。
  */
 public class SideConversationReadToolsTest {
@@ -58,9 +58,9 @@ public class SideConversationReadToolsTest {
         return request;
     }
 
-    // ===== 白名单：只认四个类本身的实例 =====
+    // ===== 白名单：只认三个本地文件只读工具本身的实例 =====
 
-    @Test public void onlyTheFourReadToolClassesThemselvesPassTheFilter() {
+    @Test public void onlyTheThreeReadToolClassesThemselvesPassTheFilter() {
         Tool looksLikeRead = new Tool() {
             @Override public String name() { return "Read"; }
             @Override public String description() { return "名字叫 Read，但不是 ReadTool"; }
@@ -84,13 +84,15 @@ public class SideConversationReadToolsTest {
 
         List<Tool> kept = SideConversationReadTools.filter(mixed);
 
-        assertEquals("混入的其它工具被过滤，只剩四类本身，顺序不变", Arrays.<Tool>asList(knowledge, read, grep, glob), kept);
+        assertEquals("混入的其它工具（含 KnowledgeTool）被过滤，只剩三类本身，顺序不变",
+                Arrays.<Tool>asList(read, grep, glob), kept);
+        assertFalse("KnowledgeTool 不在白名单里", SideConversationReadTools.isAllowed(knowledge));
         assertTrue(SideConversationReadTools.filter(null).isEmpty());
         assertTrue(SideConversationReadTools.filter(new ArrayList<Tool>()).isEmpty());
         List<JsonObject> schemas = SideConversationReadTools.schemas(kept);
-        assertEquals(4, schemas.size());
-        assertEquals("Read", schemas.get(1).getAsJsonObject("function").get("name").getAsString());
-        assertEquals("工具 schema 原样带过去", read.schema(), schemas.get(1).getAsJsonObject("function").get("parameters"));
+        assertEquals(3, schemas.size());
+        assertEquals("Read", schemas.get(0).getAsJsonObject("function").get("name").getAsString());
+        assertEquals("工具 schema 原样带过去", read.schema(), schemas.get(0).getAsJsonObject("function").get("parameters"));
     }
 
     // ===== 薄只读循环 =====
@@ -160,19 +162,41 @@ public class SideConversationReadToolsTest {
         assertEquals("写工具自始至终没有被执行", 0, executions.get());
     }
 
-    @Test public void callsTheToolDoesNotDeclareReadOnlyAreRefusedWithoutRunning() {
+    @Test public void knowledgeIsNotOfferedAndNeverRunsInTheSideChannel() throws Exception {
         Path knowledgeRoot = root.resolve(".minion").resolve("knowledge");
         KnowledgeTool knowledge = new KnowledgeTool(workspace);
-        ToolResult refused = SideConversationReadTools.execute(Arrays.<Tool>asList(knowledge),
+        ReadTool read = new ReadTool(workspace);
+
+        // 直接点名 Knowledge（哪怕它的实例就在传入的清单里）：只得到一句「不提供」，不执行
+        ToolResult add = SideConversationReadTools.execute(Arrays.<Tool>asList(knowledge, read),
                 call("k1", "Knowledge", "{\"action\":\"add\",\"title\":\"旁路\",\"content\":\"不该写进去\"}"));
-        assertFalse(refused.ok);
-        assertTrue(refused.output, refused.output.contains("只允许只读的操作"));
+        assertFalse(add.ok);
+        assertTrue(add.output, add.output.contains("旁路不提供工具 Knowledge"));
+        ToolResult list = SideConversationReadTools.execute(Arrays.<Tool>asList(knowledge, read),
+                call("k2", "Knowledge", "{\"action\":\"list\"}"));
+        assertFalse("查询也一样：Knowledge 不在提供列表里", list.ok);
+        assertTrue(list.output, list.output.contains("旁路不提供工具 Knowledge"));
         assertEquals("知识库目录没有被创建，什么都没写", false, Files.exists(knowledgeRoot));
 
-        ToolResult listed = SideConversationReadTools.execute(Arrays.<Tool>asList(knowledge),
-                call("k2", "Knowledge", "{\"action\":\"list\"}"));
-        assertFalse("KnowledgeTool 没有声明任何只读操作：连查询也按拒绝处理（宁可不给，不放行写）", listed.ok);
-        assertTrue(listed.output, listed.output.contains("只允许只读的操作"));
+        // 整个循环：请求里没有 Knowledge 的 schema，模型调用它时只拿到拒绝说明
+        FakeLlmClient llm = new FakeLlmClient();
+        List<ToolCall> first = new ArrayList<ToolCall>();
+        first.add(call("k3", "Knowledge", "{\"action\":\"search\",\"query\":\"旁路\"}"));
+        first.add(call("r3", "Read", "{\"path\":\"note.txt\"}"));
+        llm.addTurnWithTools(first, null);
+        llm.addTurn("只读到了 note.txt");
+        SideConversationReadTools.run(llm, question(), Arrays.<Tool>asList(knowledge, read));
+
+        List<JsonObject> offered = llm.requests.get(0).tools;
+        assertEquals("请求里只有 Read 的 schema", 1, offered.size());
+        assertEquals("Read", offered.get(0).getAsJsonObject("function").get("name").getAsString());
+        Message refused = llm.requests.get(1).messages.get(3);
+        assertEquals("k3", refused.toolCallId);
+        assertTrue(refused.content, refused.content.contains("旁路不提供工具 Knowledge"));
+        Message fileContent = llm.requests.get(1).messages.get(4);
+        assertEquals("r3", fileContent.toolCallId);
+        assertTrue(fileContent.content, fileContent.content.contains("SIDE-CONTENT-42"));
+        assertEquals("知识库目录仍然不存在", false, Files.exists(knowledgeRoot));
     }
 
     @Test public void readingOutsideTheWorkspaceIsRefusedByTheToolsOwnGuard() throws Exception {
