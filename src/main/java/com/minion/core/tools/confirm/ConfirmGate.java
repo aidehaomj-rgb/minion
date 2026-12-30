@@ -136,7 +136,13 @@ public class ConfirmGate {
     private volatile java.util.function.BiPredicate<String, JsonObject> scheduledGrant;
 
     /** 项目门；自己就是项目门时返回 this */
-    private ConfirmGate owner() { return project != null ? project : this; }
+    /** 根项目门（自己就是根时返回自己）。沿 project 链一直走到头：会话视图上面可能还套着一层视图
+     *  （内置 browser 子 Agent 的派生门挂在父会话视图上），而询问锁、设置文件、工作区根、规则库缓存都只存在根门上，所有视图共用同一份 */
+    private ConfirmGate owner() {
+        ConfirmGate p = this;
+        while (p.project != null) p = p.project;
+        return p;
+    }
 
     /** Relative paths in file tools are resolved against the active workspace, never JVM user.dir. */
     public void setWorkspaceRoot(Path root) {

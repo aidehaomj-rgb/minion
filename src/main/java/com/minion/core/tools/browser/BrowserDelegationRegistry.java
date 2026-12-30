@@ -42,6 +42,16 @@ public final class BrowserDelegationRegistry {
         ENTRIES.remove(childSessionId.trim());
     }
 
+    /** 根会话没了（关闭、删除）时把它名下还挂着的委托一起收走：只按租约归属精确相等，不碰别的会话。
+     *  不去动写门里正被持有的占位——正在写的那个线程照旧由自己的 finally 释放；这里只让之后的调用不再进写门 */
+    public static void removeFamilyForOwner(String ownerKey) {
+        if (ownerKey == null || ownerKey.trim().isEmpty()) return;
+        String owner = ownerKey.trim();
+        for (java.util.Map.Entry<String, Entry> e : ENTRIES.entrySet())
+            if (e.getValue() != null && e.getValue().delegation != null && owner.equals(e.getValue().delegation.leaseOwnerKey))
+                ENTRIES.remove(e.getKey());
+    }
+
     /** 这个子会话的委托；子会话号空白或没有委托是 null */
     public static Entry find(String childSessionId) {
         if (childSessionId == null || childSessionId.trim().isEmpty()) return null;

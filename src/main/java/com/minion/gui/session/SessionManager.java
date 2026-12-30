@@ -1363,6 +1363,8 @@ public class SessionManager {
         } catch (RuntimeException ignored) { /* 租约释放不挡会话回收 */ }
         if (sessionId == null || sessionId.trim().isEmpty()) return;
         try { com.minion.core.agent.ChildBrowserLifecycleHooks.unregisterFamily(sessionId); } catch (RuntimeException ignored) { /* 同上 */ }
+        // 2.4.46 委托批：这个根会话名下还挂着的浏览器委托（卡住没走到收尾的子 Agent 留下的）一起收走
+        try { com.minion.core.tools.browser.BrowserDelegationRegistry.removeFamilyForOwner(sessionId); } catch (RuntimeException ignored) { /* 同上 */ }
         for (WorkspaceCtx ctx : ctxByName.values()) { try { ctx.forgetGateFamily(sessionId); } catch (RuntimeException ignored) { /* 同上 */ } }
     }
 
