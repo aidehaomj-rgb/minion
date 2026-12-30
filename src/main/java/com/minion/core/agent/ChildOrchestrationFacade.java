@@ -732,8 +732,10 @@ final class ChildOrchestrationFacade {
                 return result;
             }
             sub=new SubAgentLoop(childSystemPrompt(child),child.assignment,runtime.workspace.workDir(),runtime.client,runtime.tools,agentLoop.confirmGate,childUi);
-            // 浏览器工具的派生确认门：和子 Agent 工具里拿到的是同一个实例（外层检查与内层工具看到同一扇门）
-            if(delegatedChildSessionId!=null)sub.delegatedBrowserConfirmGate=com.minion.core.tools.browser.BrowserDelegationRegistry.derivedGateFor(delegatedChildSessionId);
+            // 浏览器工具的派生确认门：只有子 Agent 实际拿到的 BrowserAction 工具手里就是这次委托的派生门时才挂（外层检查与内层工具看到同一扇门）。
+            // 手工拼的工具表、自定义运行时工厂没把派生门交给工具时外层不挂，照旧用循环自己的 confirmGate——不然外层换了门、内层没换，会把子 Agent 的浏览器调用误拦
+            if(delegatedChildSessionId!=null&&resolveOuterBrowserGate(runtime.tools,delegatedChildSessionId)!=null)
+                sub.delegatedBrowserConfirmGate=com.minion.core.tools.browser.BrowserDelegationRegistry.derivedGateFor(delegatedChildSessionId);
             sub.roundLimit=child.maxRounds==null?agentLoop.childRoundLimit:Math.min(agentLoop.childRoundLimit,child.maxRounds);
             sub.setPreservePrefixCache(agentLoop.contextManager!=null&&agentLoop.contextManager.preservePrefixCache());   // 子 Agent 沿用根任务的前缀稳定设置
             if(agentLoop.contextManager!=null)sub.inheritToolBudget(agentLoop.contextManager);   // 大结果预算同口径（开关默认开，显式设 false 回退时照旧不外置）
@@ -815,6 +817,21 @@ final class ChildOrchestrationFacade {
             // 2.4.46 委托批：委托随子任务结束收回。放在成功终态清理之后——那次清理只放子会话名下的租约和句柄，父会话的租约不动
             if(delegatedChildSessionId!=null)com.minion.core.tools.browser.BrowserDelegationRegistry.remove(delegatedChildSessionId);
         }
+    }
+
+    /**
+     * 2.4.47 返工：子 Agent 循环的外层检查该不该挂这次委托的派生确认门。纯函数，便于单测。
+     * 只有子 Agent 实际拿到的 BrowserAction 工具手里就是登记表里那把派生门时才返回它（BrowserPlugin 建工具时几个浏览器工具拿的是同一把，
+     * 所以生产里外层和内层看到的是同一扇门）。自定义运行时工厂、手工拼的工具表没有把派生门交给工具时返回 null：外层照旧用循环自己的
+     * confirmGate，不会出现「外层换了派生门、内层还是原来的门」而把子 Agent 的浏览器调用误拦。
+     */
+    static com.minion.core.tools.confirm.ConfirmGate resolveOuterBrowserGate(com.minion.core.tools.ToolRegistry childTools, String delegatedChildSessionId) {
+        if (childTools == null || delegatedChildSessionId == null) return null;
+        com.minion.core.tools.confirm.ConfirmGate derived = com.minion.core.tools.browser.BrowserDelegationRegistry.derivedGateFor(delegatedChildSessionId);
+        if (derived == null) return null;
+        com.minion.core.tools.Tool t = childTools.get("BrowserAction");
+        if (!(t instanceof com.minion.core.tools.browser.BrowserActionTool)) return null;
+        return ((com.minion.core.tools.browser.BrowserActionTool) t).browserConfirmGate() == derived ? derived : null;
     }
 
     /**

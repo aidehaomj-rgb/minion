@@ -1545,6 +1545,8 @@ public class BrowserActionTool implements Tool {
     }
     Workspace workspaceOf(){return workspace;}
     ConfirmGate gateOf(){return confirmGate;}
+    /** 这个工具实际过的是哪扇确认门（只读）。子 Agent 循环的外层检查据此和工具里的门对上：两边是同一扇才换，不是就照旧 */
+    public com.minion.core.tools.confirm.ConfirmGate browserConfirmGate(){return confirmGate;}
 
     /**
      * 此刻所在页面的站点档案（browser 子 Agent 派出去那一刻写进它系统提示词用）：没绑页签、或固定 session 的用法 = 会话当前的页签（工具第一次用时就落在它上面）；
