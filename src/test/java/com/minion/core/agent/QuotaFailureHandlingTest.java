@@ -385,4 +385,119 @@ public class QuotaFailureHandlingTest {
         assertEquals(1, warnings.size());
         assertTrue(warnings.get(0), warnings.get(0).startsWith("主模型连续过载（连续 3 次）"));
     }
+
+    // ===== 智谱周 / 月套餐额度用完（错误码 1310，type 写的是 rate_limit_error）=====
+
+    /** 这种 429 字面上是限流、实际是额度不足：必须走额度的路，立刻停，不进限流的长重试 */
+    @Test public void zhipuWeeklyQuota1310StopsAtOnceInsteadOfTheLongRateLimitRetry() throws Exception {
+        String body = "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"code\":\"1310\","
+                + "\"message\":\"[1310][您已达到每周/每月使用上限，您的限额将在 2026-12-30 07:13:04 重置。]"
+                + "[20261228214806ba8447bf07614cd5]\"}}";
+        FakeLlmClient main = new FakeLlmClient();
+        for (int i = 0; i < 5; i++) main.addTurnThrow(LlmException.of(429, body));
+        Session s = Session.create(tmp.getRoot().getPath(), "main-model");
+        AgentLoop loop = loopWith(main, s);
+        AtomicInteger switched = new AtomicInteger();
+        loop.setModelFallback("backup-model", next -> { switched.incrementAndGet(); return next; });
+
+        loop.runUserTurn("干活");
+
+        assertEquals("只发了一次请求：不进限流的长重试", 1, main.requests.size());
+        assertEquals(0, switched.get());
+        assertEquals("报的是额度不足", 1, ui.errors.size());
+        assertEquals(ERROR_SWITCH_OFF, ui.errors.get(0));
+        assertTrue("没有进长重试", ui.retryProgress.isEmpty());
+        assertTrue("没有自动重试的警告", ui.warnings.isEmpty());
+    }
+
+    // ===== 已试记录按根任务分代 =====
+
+    private static final String TWO_MODEL_CHAIN = "main-model,backup-model";
+
+    /** 根任务 1：主模型额度不足，换到备用并答完。新的根任务里备用模型也额度不足：主模型重新可选（套餐额度已经重置） */
+    @Test public void aNewRootTaskMakesTheModelsExhaustedEarlierSelectableAgain() throws Exception {
+        FakeLlmClient main = new FakeLlmClient();
+        main.addTurnThrow(QUOTA);
+        FakeLlmClient backup = new FakeLlmClient();
+        backup.addTurn("备用模型完成");
+        Session s = Session.create(tmp.getRoot().getPath(), "main-model");
+        AgentLoop loop = loopWith(main, s);
+        loop.setQuotaFallbackEnabled(true);
+        List<String> switches = new java.util.ArrayList<String>();
+        loop.setModelFallback(TWO_MODEL_CHAIN, next -> {
+            switches.add(next);
+            loop.setLlm("backup-model".equals(next) ? backup : main);
+            return next;
+        });
+
+        loop.runUserTurn("统计一遍报表");
+        assertEquals(java.util.Arrays.asList("backup-model"), switches);
+        assertEquals("backup-model", s.modelOverride);
+        String firstTask = s.taskState.id;
+
+        backup.addTurnThrow(QUOTA);        // 新任务里备用模型额度不足
+        main.addTurn("主模型恢复后完成");   // 主模型的额度已经重置
+        loop.runUserTurn("新任务：把报表重新统计一遍");
+
+        assertNotEquals("第二条消息开启了新的根任务", firstTask, s.taskState.id);
+        assertEquals("新根任务里换回了上一个根任务判过额度不足的模型", java.util.Arrays.asList("backup-model", "main-model"), switches);
+        assertEquals("main-model", s.modelOverride);
+        assertTrue("链上有可用的模型就不报错：" + ui.errors, ui.errors.isEmpty());
+        assertTrue("主模型的回答进了历史", hasNote(loop, "主模型恢复后完成"));
+    }
+
+    /** 同一个根任务里续着问：上一个回合判过额度不足的模型不再换回去，不打转 */
+    @Test public void continuingTheSameRootTaskKeepsTheTriedModelsAndNeverSwitchesBack() throws Exception {
+        FakeLlmClient main = new FakeLlmClient();
+        for (int i = 0; i < 5; i++) main.addTurnThrow(QUOTA);
+        FakeLlmClient backup = new FakeLlmClient();
+        backup.addTurn("备用模型完成");
+        Session s = Session.create(tmp.getRoot().getPath(), "main-model");
+        AgentLoop loop = loopWith(main, s);
+        loop.setQuotaFallbackEnabled(true);
+        List<String> switches = new java.util.ArrayList<String>();
+        loop.setModelFallback(TWO_MODEL_CHAIN, next -> {
+            switches.add(next);
+            loop.setLlm("backup-model".equals(next) ? backup : main);
+            return next;
+        });
+
+        loop.runUserTurn("干活");
+        assertEquals(java.util.Arrays.asList("backup-model"), switches);
+        String rootTask = s.taskState.id;
+
+        backup.addTurnThrow(QUOTA);
+        loop.runUserTurn("继续");
+
+        assertEquals("续接仍在同一个根任务里", rootTask, s.taskState.id);
+        assertEquals("不换回主模型", java.util.Arrays.asList("backup-model"), switches);
+        assertEquals("主模型不再被请求", 1, main.requests.size());
+        assertEquals("备用模型只多问这一次", 2, backup.requests.size());
+        assertEquals("backup-model", s.modelOverride);
+        assertEquals(1, ui.errors.size());
+        assertEquals(ERROR_SWITCH_ON, ui.errors.get(0));
+    }
+
+    /** 开关关着：不管是不是新的根任务，额度不足都立刻停，不换模型 */
+    @Test public void withTheSwitchOffQuotaStopsAtOnceInEveryRootTask() throws Exception {
+        FakeLlmClient main = new FakeLlmClient();
+        for (int i = 0; i < 5; i++) main.addTurnThrow(QUOTA);
+        Session s = Session.create(tmp.getRoot().getPath(), "main-model");
+        AgentLoop loop = loopWith(main, s);
+        AtomicInteger switched = new AtomicInteger();
+        loop.setModelFallback(TWO_MODEL_CHAIN, next -> { switched.incrementAndGet(); return next; });
+
+        loop.runUserTurn("干活");
+        String firstTask = s.taskState.id;
+        loop.runUserTurn("新任务：再来一次");
+
+        assertNotEquals(firstTask, s.taskState.id);
+        assertEquals("每个根任务都只问一次", 2, main.requests.size());
+        assertEquals(0, switched.get());
+        assertNull(s.modelOverride);
+        assertEquals("每个根任务各报一次错", 2, ui.errors.size());
+        assertEquals(ERROR_SWITCH_OFF, ui.errors.get(0));
+        assertEquals(ERROR_SWITCH_OFF, ui.errors.get(1));
+        assertTrue(ui.retryProgress.isEmpty());
+    }
 }

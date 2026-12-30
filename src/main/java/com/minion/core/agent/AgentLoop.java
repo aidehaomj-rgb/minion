@@ -660,22 +660,44 @@ public class AgentLoop {
         return response.exitTurn();
     }
 
-    /** 本会话里已经被判过「额度/余额不足」的模型（按模型名记，连同试过的链项）：换模型只往没被判过的换，
+    /** 同一个根任务里已经被判过「额度/余额不足」的模型（按模型名记，连同试过的链项）：换模型只往没被判过的换，
      *  否则备用模型同样没额度时会换过去、再失败、再换回来，无限打转。 */
     private final java.util.Set<String> quotaExhaustedModels =
             java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<String>());
+    /** {@link #quotaExhaustedModels} 是哪个根任务（{@code session.taskState.id}）的：换了一个新的用户根任务就重新记 */
+    private String quotaExhaustedTaskId;
 
     /**
      * 组合 A P0-2：额度/余额不足时按降级链换模型。只有 {@code model.quotaFallback.enabled} 打开、链上有下一个模型
      * 且切换成功才换；换成了写审计日志（DiagnosticLog）、注入系统提示、更新会话的模型字段
      * （模型指纹由切换器重建客户端时更新）。返回 true = 已换模型（调用方重建请求整发）。
      *
-     * <p>链上的每一项在一次会话里只试一次，每个模型只被判一次额度不足：已经判过的模型（包括链上后面的项指向的模型）
+     * <p>链上的每一项在同一个根任务里只试一次，每个模型只被判一次额度不足：已经判过的模型（包括链上后面的项指向的模型）
      * 不再换过去——备用模型同样没额度时不会换回去、也不会打转。链项按顺序逐个看（不是 {@link #nextFallbackModel()}
      * 的「当前 override 之后的下一项」）：链上写的是显示名、而 override 记的是模型名，按「下一项」会一直回到第一项。
      * 先用 {@link #quotaFallbackResolver} 只解析不切换地排除已判过额度不足的模型，不去碰客户端。
+     *
+     * <p>已试过的记录按根任务分代：同一个根任务里的重试、换模型后的整发、自动续接、父 Agent 恢复都沿用同一份记录，
+     * 不会换回去打转；新的用户消息开启了另一个根任务时，记录清空重来——套餐额度按周、按月重置之后，
+     * 长期会话里的新任务还能选回之前判过额度不足的模型。
      */
     private boolean tryQuotaFallbackSwitch(LlmException e) {
+        synchronized (quotaExhaustedModels) {   // 记录的读、写、清都在这一把锁里
+            retireExhaustionOfEarlierRootTask();
+            return tryQuotaFallbackSwitchOfCurrentTask(e);
+        }
+    }
+
+    /** 根任务换了（{@code session.taskState.id} 不一样）：上一个根任务的已试记录作废 */
+    private void retireExhaustionOfEarlierRootTask() {
+        String task = session.taskState == null ? null : session.taskState.id;
+        if (task == null || task.equals(quotaExhaustedTaskId)) return;
+        quotaExhaustedTaskId = task;
+        quotaExhaustedModels.clear();
+    }
+
+    /** {@link #tryQuotaFallbackSwitch} 的主体，调用方已经拿着 {@link #quotaExhaustedModels} 的锁 */
+    private boolean tryQuotaFallbackSwitchOfCurrentTask(LlmException e) {
         if (!quotaFallbackEnabled) return false;
         String from = session.modelOverride != null ? session.modelOverride : session.modelName;
         if (from != null) quotaExhaustedModels.add(from);
@@ -684,7 +706,7 @@ public class AgentLoop {
         if (switcher == null || chain == null) return false;
         java.util.function.Function<String, String> resolver = quotaFallbackResolver;
         for (String entry : chain) {
-            if (entry == null || entry.isEmpty() || quotaExhaustedModels.contains(entry)) continue;   // 这一项本会话已试过
+            if (entry == null || entry.isEmpty() || quotaExhaustedModels.contains(entry)) continue;   // 这一项本根任务已试过
             String target = resolver != null ? resolver.apply(entry) : entry;
             if (target == null) continue;   // 链上没有这一项配置：换下一项（切换器没被调用）
             if (target.equals(from) || quotaExhaustedModels.contains(target)) {
