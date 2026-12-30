@@ -12,6 +12,7 @@ import java.nio.charset.Charset;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -20,12 +21,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Codex-style patch tool for atomic add/update/delete operations across files.
  * Initial format: *** Begin Patch / Add File / Update File / Delete File / *** End Patch.
+ * Update File 段内可用 *** Move to: 把文件改名或移动（可同时带 hunk 改内容；applyPatch.move.enabled=false 时拒绝）。
  * 匹配走四级容错（L0 精确 / L1 行尾空白 / L2 两端空白 / L3 Unicode 标点，后者默认关），
  * 每级候选必须唯一；跨文件预演全过 + 写前原始字节复核一致才落盘，失败回执附 PATCH_ERROR_JSON。
  */
@@ -78,12 +81,13 @@ public class ApplyPatchTool implements Tool {
 
     @Override public boolean isHighRisk(JsonObject args) { return true; }
 
-    /** Paths named by a patch, for lock/resource/evidence planning before execution. */
+    /** Paths named by a patch, for lock/resource/evidence planning before execution (moves name both ends). */
     public static List<String> targetPaths(String patch) {
         List<String> paths = new ArrayList<String>();
         try {
             for (Op op : parse(TextEditSupport.normalizeNewlines(patch == null ? "" : patch))) {
                 if (!paths.contains(op.path)) paths.add(op.path);
+                if (op.moveTo != null && !paths.contains(op.moveTo)) paths.add(op.moveTo);
             }
         } catch (RuntimeException ignored) {
             // Malformed patches are rejected by execute(); callers use an empty conservative set.
@@ -103,7 +107,14 @@ public class ApplyPatchTool implements Tool {
             for (Op op : parsed) op.parsedHunks = PatchMatchEngine.toHunks(op.hunks, op.hunkHeaders);
         } catch (IllegalArgumentException invalid) {
             return failure("INVALID_PATCH", "", -1, "", null,
-                    "补丁格式错误: " + invalid.getMessage(), "请按 Codex 补丁格式修正后重发（支持 Add/Update/Delete File，不支持 Move to）。");
+                    "补丁格式错误: " + invalid.getMessage(), "请按 Codex 补丁格式修正后重发（支持 Add/Update/Delete File；Update File 段内可用 *** Move to 改名或移动）。");
+        }
+        for (Op op : parsed) {
+            if (op.moveTo != null && !moveEnabled()) {
+                return failure("INVALID_PATCH", op.path, -1, "", null,
+                        "暂不支持 *** Move to（改名）：applyPatch.move.enabled 当前关闭",
+                        "请先用 Update File 改内容，改名用 Bash 执行 git mv（或 move）");
+            }
         }
         if (parsed.isEmpty()) {
             return failure("INVALID_PATCH", "", -1, "", null,
@@ -123,8 +134,7 @@ public class ApplyPatchTool implements Tool {
                 return failure("PATH_OUTSIDE_WORKSPACE", op.path, -1, "", null,
                         "非法或越界文件路径: " + op.path, "请改用工作区内相对路径。");
             }
-            String identity = path.toAbsolutePath().normalize().toString();
-            if (isWindows()) identity = identity.toLowerCase(Locale.ROOT);
+            String identity = identityOf(path);
             if (seen.containsKey(identity)) {
                 return failure("INVALID_PATCH", op.path, -1, "", null,
                         "同一路径在补丁中出现多次: " + op.path, "请把同一文件的改动合并到一个 Update File 段内。");
@@ -158,11 +168,21 @@ public class ApplyPatchTool implements Tool {
             }
             seen.put(identity, path);
             ops.put(path, op);
+            if (op.moveTo != null) {
+                ToolResult rejected = planMove(op, path, args, seen);
+                if (rejected != null) return rejected;
+            }
         }
 
         List<Path> paths = new ArrayList<Path>(ops.keySet());
         Collections.sort(paths, (a, b) -> a.toString().compareToIgnoreCase(b.toString()));
-        List<ReentrantLock> locks = PathLocks.forPaths(paths);
+        // 锁必须同时盖住移动目标：别的操作（如 Add 同名文件）不能在改名落盘前后插进来
+        List<Path> lockPaths = new ArrayList<Path>(paths);
+        for (Op op : ops.values()) {
+            if (op.moveToPath != null && !lockPaths.contains(op.moveToPath)) lockPaths.add(op.moveToPath);
+        }
+        Collections.sort(lockPaths, (a, b) -> a.toString().compareToIgnoreCase(b.toString()));
+        List<ReentrantLock> locks = PathLocks.forPaths(lockPaths);
         List<ReentrantLock> acquired = new ArrayList<ReentrantLock>();
         try {
             for (ReentrantLock lock : locks) {
@@ -188,6 +208,68 @@ public class ApplyPatchTool implements Tool {
         }
     }
 
+    private boolean moveEnabled() {
+        return config == null || Boolean.parseBoolean(config.get("applyPatch.move.enabled", "true"));
+    }
+
+    private static String identityOf(Path path) {
+        String identity = path.toAbsolutePath().normalize().toString();
+        if (isWindows()) identity = identity.toLowerCase(Locale.ROOT);
+        return identity;
+    }
+
+    /** 移动目标的所有预检都在任何写盘之前完成；返回 null 表示可以移动 */
+    private ToolResult planMove(Op op, Path source, JsonObject args, Map<String, Path> seen) {
+        Path target;
+        try {
+            target = PathsGuard.resolve(workspace.cwd().toString(), op.moveTo);
+        } catch (RuntimeException badPath) {
+            return failure("PATH_OUTSIDE_WORKSPACE", op.path, -1, "", null,
+                    "非法或越界的移动目标路径: " + op.moveTo, "请改用工作区内相对路径作为 *** Move to 的目标。");
+        }
+        Path sourceAbs = source.toAbsolutePath().normalize();
+        Path targetAbs = target.toAbsolutePath().normalize();
+        // WindowsPath.equals 本身不区分大小写，这里必须按拼写比较
+        if (sourceAbs.toString().equals(targetAbs.toString())) {
+            return failure("INVALID_PATCH", op.path, -1, "", null,
+                    "源路径与目标路径相同: " + op.path, "改名请给出一个不同的目标路径；只改内容请去掉 *** Move to。");
+        }
+        String sourceRoot = sourceAbs.getRoot() == null ? "" : sourceAbs.getRoot().toString();
+        String targetRoot = targetAbs.getRoot() == null ? "" : targetAbs.getRoot().toString();
+        if (!sourceRoot.equalsIgnoreCase(targetRoot)) {
+            return failure("INVALID_PATCH", op.path, -1, "", null,
+                    "不支持跨盘移动: " + op.path + " -> " + targetAbs, "请把目标放在与工作区相同的磁盘上。");
+        }
+        ToolResult outside = TextEditSupport.outside(workspace, skillsDir, tmpDir, target);
+        if (outside != null && (confirm == null || !confirm.checkEscapeWrite(this, args, target.toString()))) {
+            return failure("PATH_OUTSIDE_WORKSPACE", op.path, -1, "", null,
+                    "移动目标" + outside.output + "（已拒绝，未修改任何文件）",
+                    "只允许移动到工作区内的相对路径；请把目标移到工作区内并重新生成补丁。");
+        }
+        // Windows 不区分大小写：仅大小写不同的目标是同一个文件的改名，不是新建
+        boolean caseOnlyRename = isWindows() && identityOf(source).equals(identityOf(target));
+        if (!caseOnlyRename) {
+            if (Files.isDirectory(target)) {
+                return failure("INVALID_PATCH", op.path, -1, "", null,
+                        "移动目标是已存在的目录: " + target, "请换一个目标路径；不能把文件移动到已有目录的名下。");
+            }
+            if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) {
+                return failure("TARGET_ALREADY_EXISTS", op.path, -1, "", null,
+                        "移动目标已存在: " + target, "不会覆盖已有文件；请换一个目标路径，或先把目标文件改名。");
+            }
+            String targetIdentity = identityOf(target);
+            if (seen.containsKey(targetIdentity)) {
+                return failure("INVALID_PATCH", op.path, -1, "", null,
+                        "路径冲突: 移动目标已被补丁中的其它操作占用: " + op.moveTo,
+                        "同一份补丁里，移动目标不能同时是另一个操作的目标或源（不支持链式改名）。");
+            }
+            seen.put(targetIdentity, target);
+        }
+        op.moveToPath = target;
+        op.caseOnlyRename = caseOnlyRename;
+        return null;
+    }
+
     private PatchMatchEngine.Options matchOptions() {
         PatchMatchEngine.Options o = new PatchMatchEngine.Options();
         o.fuzzyWhitespaceEnabled = config == null
@@ -205,6 +287,8 @@ public class ApplyPatchTool implements Tool {
             Prepared p = new Prepared();
             p.path = path;
             p.op = op;
+            p.moveTarget = op.moveToPath;
+            p.caseOnlyRename = op.caseOnlyRename;
             if ("delete".equals(op.kind)) {
                 p.original = Files.readAllBytes(path);
             } else if (!"add".equals(op.kind)) {
@@ -245,6 +329,9 @@ public class ApplyPatchTool implements Tool {
                 p.next = joinLines(lines, true).getBytes(StandardCharsets.UTF_8);
             } else if ("delete".equals(p.op.kind)) {
                 p.delete = true;
+            } else if (p.moveTarget != null && p.op.parsedHunks.isEmpty()) {
+                // 纯改名：原始字节原样搬到目标，不重新编码、不改换行符
+                p.next = p.original;
             } else {
                 PatchMatchEngine.FileResult matched = PatchMatchEngine.apply(
                         p.decodedText, p.op.parsedHunks, options, p.op.path);
@@ -301,6 +388,10 @@ public class ApplyPatchTool implements Tool {
             if (!Arrays.equals(p.original, now)) {
                 return concurrentFailure(p.op.path, "补丁计算期间文件已被外部修改（原始字节不一致），已放弃整份补丁: " + p.path);
             }
+            if (p.moveTarget != null && !p.caseOnlyRename
+                    && Files.exists(p.moveTarget, LinkOption.NOFOLLOW_LINKS)) {
+                return concurrentFailure(p.op.path, "移动目标在补丁计算期间已被外部创建，已放弃整份补丁: " + p.moveTarget);
+            }
         }
 
         List<Prepared> written = new ArrayList<Prepared>();
@@ -308,10 +399,25 @@ public class ApplyPatchTool implements Tool {
             for (Prepared p : prepared.values()) {
                 if (p.delete) {
                     if (!Files.deleteIfExists(p.path)) throw new IOException("删除失败: " + p.path);
-                } else {
+                    written.add(p);
+                } else if (p.moveTarget == null) {
                     AtomicFiles.writeBytes(p.path, p.next);
+                    written.add(p);
+                } else if (p.caseOnlyRename) {
+                    renameCaseOnly(p.path, p.moveTarget);
+                    p.moveCommitted = true;
+                    written.add(p);
+                    if (p.next != p.original) AtomicFiles.writeBytes(p.moveTarget, p.next);
+                } else {
+                    AtomicFiles.writeBytes(p.moveTarget, p.next);
+                    p.moveCommitted = true;
+                    written.add(p);
+                    try {
+                        Files.delete(p.path);
+                    } catch (IOException sourceStuck) {
+                        throw new IOException("移动目标已写出但删除源文件失败: " + p.path + "（" + sourceStuck.getMessage() + "）");
+                    }
                 }
-                written.add(p);
             }
         } catch (IOException failure) {
             List<String> stuck = rollback(written);
@@ -325,12 +431,36 @@ public class ApplyPatchTool implements Tool {
                     "请从检查点恢复上述文件或手动核对后重试。");
         }
         for (CheckpointStore.Entry entry : checkpointsCreated) checkpoints.seal(entry);
+        int moved = 0;
         for (Prepared p : prepared.values()) {
             if (p.delete) {
                 if (readState != null) readState.forget(p.path);
+            } else if (p.moveTarget != null) {
+                moved++;
+                if (readState != null) readState.forget(p.path);
+                TextEditSupport.updateReadState(p.moveTarget, readState);
             } else TextEditSupport.updateReadState(p.path, readState);
         }
-        return ToolResult.success("补丁已原子应用: " + prepared.size() + " 个文件");
+        if (moved == 0) return ToolResult.success("补丁已原子应用: " + prepared.size() + " 个文件");
+        return ToolResult.success("补丁已原子应用: " + prepared.size() + " 个文件（其中 " + moved + " 个已移动/重命名）");
+    }
+
+    /** 仅大小写不同的改名分两步走：先改到同目录的唯一临时名，再改成目标名；第二步失败时尽力改回原名 */
+    private static void renameCaseOnly(Path from, Path to) throws IOException {
+        Path middle = from.getParent().resolve(".minion-move-" + UUID.randomUUID() + ".tmp");
+        Files.move(from, middle);
+        try {
+            Files.move(middle, to);
+        } catch (IOException renameFailed) {
+            try {
+                Files.move(middle, from);
+            } catch (IOException stranded) {
+                IOException report = new IOException("改名中断，文件暂留在临时名: " + middle, renameFailed);
+                report.addSuppressed(stranded);
+                throw report;
+            }
+            throw renameFailed;
+        }
     }
 
     private static ToolResult concurrentFailure(String relFile, String text) {
@@ -396,19 +526,30 @@ public class ApplyPatchTool implements Tool {
         }
     }
 
-    /** 倒序把已写的文件恢复到补丁前的内容；返回没能恢复的路径 */
+    /** 倒序把已写的文件恢复到补丁前的内容（已落盘的移动项：目标清掉、源路径写回原字节）；返回没能恢复的路径 */
     private static List<String> rollback(List<Prepared> written) {
         List<String> stuck = new ArrayList<String>();
         for (int i = written.size() - 1; i >= 0; i--) {
             Prepared p = written.get(i);
             try {
-                if (p.original == null) Files.deleteIfExists(p.path);
+                if (p.moveTarget != null && p.moveCommitted) {
+                    if (p.caseOnlyRename) renameCaseOnly(p.moveTarget, p.path);
+                    else Files.deleteIfExists(p.moveTarget);
+                    restoreBytes(p.path, p.original);
+                } else if (p.original == null) Files.deleteIfExists(p.path);
                 else AtomicFiles.writeBytes(p.path, p.original);
             } catch (IOException notRestored) {
                 stuck.add(p.path.toString());
             }
         }
         return stuck;
+    }
+
+    /** 源文件还在且字节没变时不动它（它可能正被别的句柄占用，重写会失败） */
+    private static void restoreBytes(Path path, byte[] original) throws IOException {
+        if (original != null && Files.isRegularFile(path)
+                && Arrays.equals(original, Files.readAllBytes(path))) return;
+        AtomicFiles.writeBytes(path, original);
     }
 
     private static List<Op> parse(String patch) {
@@ -438,8 +579,20 @@ public class ApplyPatchTool implements Tool {
                 if (current != null) ops.add(current);
                 current = new Op("delete", line.substring("*** Delete File: ".length()).trim());
             } else if (line.startsWith("*** Move to:")) {
-                throw new IllegalArgumentException("暂不支持 *** Move to（改名）：请先用 Update File 改内容，"
-                        + "改名用 Bash 执行 git mv（或 move）");
+                String target = line.substring("*** Move to:".length()).trim();
+                if (current == null || !"update".equals(current.kind)) {
+                    throw new IllegalArgumentException("*** Move to 只能写在 *** Update File 段内");
+                }
+                if (current.moveTo != null) {
+                    throw new IllegalArgumentException("同一个 Update File 段只能有一个 *** Move to");
+                }
+                if (!current.hunks.isEmpty()) {
+                    throw new IllegalArgumentException("*** Move to 必须位于该文件的 @@ hunk 之前");
+                }
+                if (target.isEmpty()) {
+                    throw new IllegalArgumentException("*** Move to 后面缺少目标路径");
+                }
+                current.moveTo = target;
             } else if (current != null) {
                 if (line.startsWith("@@")) {
                     current.hunks.add(new ArrayList<String>());
@@ -490,6 +643,9 @@ public class ApplyPatchTool implements Tool {
         final List<List<String>> hunks = new ArrayList<List<String>>();
         final List<String> hunkHeaders = new ArrayList<String>();
         List<PatchMatchEngine.Hunk> parsedHunks;
+        String moveTo;
+        Path moveToPath;
+        boolean caseOnlyRename;
         Op(String kind, String path) {
             this.kind = kind;
             this.path = path;
@@ -505,5 +661,8 @@ public class ApplyPatchTool implements Tool {
         boolean bom;
         String decodedText;
         boolean delete;
+        Path moveTarget;
+        boolean caseOnlyRename;
+        boolean moveCommitted;
     }
 }

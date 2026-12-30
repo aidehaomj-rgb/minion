@@ -1,6 +1,7 @@
 package com.minion.core.tools;
 
 import com.google.gson.JsonObject;
+import com.minion.core.config.Config;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -152,12 +153,18 @@ public class ApplyPatchToolTest {
         assertTrue(bare.output, bare.output.contains("补丁格式错误"));
     }
 
-    /** *** Move to（改名）不支持：给一句能照着办的话，而不是混进 hunk 报“含非法行” */
+    /** 回退开关 applyPatch.move.enabled=false 时 Move 被拒绝，且给一句能照着办的话 */
     @Test public void moveToStringIsRejectedWithAnActionableMessage() throws Exception {
         Path file = tmp.newFile("a.txt").toPath();
         Files.write(file, "x\n".getBytes(StandardCharsets.UTF_8));
 
-        ToolResult result = new ApplyPatchTool(new Workspace(tmp.getRoot().toString())).execute(args(
+        Path cfgDir = tmp.newFolder("cfg").toPath();
+        Files.write(cfgDir.resolve("config.properties"),
+                "applyPatch.move.enabled=false\n".getBytes(StandardCharsets.UTF_8));
+        ApplyPatchTool switchedOff = new ApplyPatchTool(new Workspace(tmp.getRoot().toString()));
+        switchedOff.setConfig(Config.load(cfgDir));
+
+        ToolResult result = switchedOff.execute(args(
                 "*** Begin Patch\n*** Update File: a.txt\n*** Move to: b.txt\n@@\n-x\n+y\n*** End Patch"));
 
         assertFalse(result.output, result.ok);
