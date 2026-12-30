@@ -264,6 +264,14 @@ public class SessionManager {
         }
 
         void forgetGate(String sessionId) { sessionGates.remove(sessionId); }
+
+        /** 2.4.46：主会话没了时，它自己和它派出的子 Agent 的确认门一起忘掉（子会话号以「主会话号-agent-」开头） */
+        void forgetGateFamily(String rootSessionId) {
+            if (rootSessionId == null || rootSessionId.trim().isEmpty()) return;
+            String root = rootSessionId.trim(), prefix = root + "-agent-";
+            for (String key : sessionGates.keySet())
+                if (key.equals(root) || (key.startsWith(prefix) && key.length() > prefix.length())) sessionGates.remove(key);
+        }
     }
 
     static boolean isConversationPermission(String value) { return WorkspaceRegistry.isConversationPermission(value); }
@@ -1347,8 +1355,15 @@ public class SessionManager {
     /** 会话关闭 / 删除 / 工作区删除时释放它的浏览器专属页租约（页签本身不关，名额立刻让出来） */
     void releaseBrowserTabLease(String sessionId) {
         try {
-            if (plugins != null && plugins.browserManager() != null) plugins.browserManager().releaseTabLease(sessionId);
+            if (plugins != null && plugins.browserManager() != null) {
+                plugins.browserManager().releaseTabLease(sessionId);
+                // 2.4.46：连同它派出的子 Agent 的一起放开（家族清理本身含主会话）；页签本身不关
+                plugins.browserManager().releaseTabLeaseFamily(sessionId);
+            }
         } catch (RuntimeException ignored) { /* 租约释放不挡会话回收 */ }
+        if (sessionId == null || sessionId.trim().isEmpty()) return;
+        try { com.minion.core.agent.ChildBrowserLifecycleHooks.unregisterFamily(sessionId); } catch (RuntimeException ignored) { /* 同上 */ }
+        for (WorkspaceCtx ctx : ctxByName.values()) { try { ctx.forgetGateFamily(sessionId); } catch (RuntimeException ignored) { /* 同上 */ } }
     }
 
     public void activateSession(SessionHandle h) { sessionQueries.activateSession(h); }

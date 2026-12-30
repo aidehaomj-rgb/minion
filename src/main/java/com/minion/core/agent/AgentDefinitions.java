@@ -108,7 +108,7 @@ public final class AgentDefinitions {
     }
     private static final String POINT_2 = "报错就按报错里的当前地址和状态判断下一步，不要盲目重试，不要换别的办法绕过去。优先语义动作，BrowserEval 只在前者做不了时用。\n";
     private static final String POINT_4 = "4. 提交、删除、审批这类有业务后果的动作按工具的确认要求带 userConfirmed；被拒绝就停下如实报告。\n";
-    private static final String NO_CONFIRM_CHANNEL = "后台运行时你没有确认通道：upload、命中危险字样的点击、要用户在确认卡上同意的 site_save 都执行不了，被拒绝就停下如实报告、不要反复尝试，需要的话写在 next 里请主 Agent 去做。\n";
+    private static final String NO_CONFIRM_CHANNEL = "确认与续跑规则：upload、命中危险字样的点击、site_save 等高危动作一律先走标准确认，不得自行免审。确认请求已冒泡到用户界面时，耐心等待用户决定，不要让主 Agent 重复执行同一动作；只有工具明确返回「没有确认通道」或「后台问即拒」时，才对该动作无副作用停止（no-side-effect），并在 next 里写清具体 blocker。用户已拒绝或权限未解除前，禁止换路径重试同一动作。页面引用过期（stale_page 或 stale_ax_snapshot）时先重新 status 或 ax_snapshot 观察；仅当工具明确证明写命令尚未发出且候选目标唯一时，才允许用 reobserve=true 重试一次，禁止复制旧 ref 盲目重发。\n";
     private static final String QUICK_NOTE = "已有档案的站点上摸清了新的走法（入口地址、稳定选择器、结果锚点文字、典型超时坑）时，用 site_save（siteId + appendNote，quickNote=true）当场追加一条备注到它的档案：只追加备注、而且当前页面就在这个站点上时不用确认卡，你没有确认通道也能存；不要写密码、token 或业务敏感数据。";
 
     /** 2.4.40 的 browser 子 Agent 提示词（browser.disciplinePrompt=false 时用的就是它，一个字不改） */

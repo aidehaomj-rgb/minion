@@ -807,7 +807,20 @@ final class ChildOrchestrationFacade {
                     agentLoop.session.taskState.finishChild(child.id,result,sub!=null&&sub.succeeded(),child.transcript);
                 }
             }
+            fireChildTerminal(child, sub, duplicate);
         }
+    }
+
+    /** 2.4.46：子 Agent 到了成功的终态时通知登记的清理钩子（放开它的页签租约、忘记它的确认门）。
+     *  失败、超时、取消、异常、重复派发都不通知：钩子、租约和页签留着，供 resumeSubAgent 续跑时重新观察 */
+    private void fireChildTerminal(TaskState.Child child, SubAgentLoop sub, boolean duplicate) {
+        try {
+            boolean okTerm = sub != null && sub.succeeded() && !duplicate;
+            TaskState.Child st = agentLoop.session.taskState.child(child.id);
+            if (st != null && "cancelled".equals(st.status)) okTerm = false;
+            String fullChildId = com.minion.core.agent.ChildBrowserLifecycleHooks.keyFor(agentLoop.session.id, child.id);
+            if (fullChildId != null) com.minion.core.agent.ChildBrowserLifecycleHooks.fire(fullChildId, okTerm);
+        } catch (RuntimeException ignored) { /* 清理钩子出错不能连累子任务的收尾 */ }
     }
 
     /** W13：子 Agent 的技能只读加载器——会话装配了主会话的 Skill 工具才有；按调用时的技能表解析（动态技能也跟得上） */

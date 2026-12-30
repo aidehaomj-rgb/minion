@@ -118,6 +118,27 @@ public class BrowserManager {
         if (handle != null && config.tabLeaseEnforced) handle.reset();
     }
 
+    /** 2.4.46：放开一整个对话家族的页签租约——主会话本身，加上它派出的子 Agent（会话号以「主会话号-agent-」开头）。
+     *  不连 Chrome、不关页面，只放开租约、解绑句柄。「s10-agent-」「s1-agent2-」这种长得像但不是同一家族的键不碰 */
+    public void releaseTabLeaseFamily(String rootSessionId) {
+        if (rootSessionId == null || rootSessionId.trim().isEmpty()) return;
+        String root = rootSessionId.trim(), prefix = root + "-agent-";
+        java.util.TreeSet<String> keys = new java.util.TreeSet<String>();
+        keys.add(root);
+        for (String key : tabHandles.keySet()) if (familyKey(key, root, prefix)) keys.add(key);
+        BrowserSession s = existingSession();
+        if (s != null) {
+            for (com.minion.core.tools.browser.TabLeaseRegistry.Lease lease : s.browserLeaseSnapshot()) {
+                if (lease != null && familyKey(lease.ownerKey, root, prefix)) keys.add(lease.ownerKey);
+            }
+        }
+        for (String key : keys) { try { releaseTabLease(key); } catch (RuntimeException oneKeyFailed) { /* 一个放不开不挡其余 */ } }
+    }
+
+    private static boolean familyKey(String key, String root, String prefix) {
+        return key != null && (key.equals(root) || (key.startsWith(prefix) && key.length() > prefix.length()));
+    }
+
     /** Browser 工具的审计记不记动作页签的真实地址（tools.json 的 browser.auditActualTargetUrl 与 actionAuditActualTargetUrl 配套 AND） */
     public boolean auditActualTargetUrl() { return config.auditActualTargetUrlEnabled(); }
 
@@ -187,6 +208,58 @@ public class BrowserManager {
         return s.currentTabId();
     }
 
+    /** 2.4.46 只读：镜像观看用的本会话租约页签（读页签租约表，不受工具注册表重建换句柄的影响；不启动 Chrome、不改租约）。 */
+    public String leasedMirrorTargetId(String sessionId) {
+        BrowserSession s = existingSession();
+        return s == null ? null : s.leasedTargetForOwner(sessionId);
+    }
+
+    /** 2.4.46 只读：本对话家族（本会话，或会话号以「主会话号-agent-」开头的子 Agent）最近活跃的租约页签（按最近使用时间最大的那个）。
+     *  不启动 Chrome、不改租约；没有是 null */
+    public String familyRecentLeasedTargetId(String mainSessionId) {
+        if (mainSessionId == null || mainSessionId.trim().isEmpty()) return null;
+        BrowserSession s = existingSession();
+        return s == null ? null : pickFamilyRecentLeaseTarget(s.browserLeaseSnapshot(), mainSessionId.trim());
+    }
+
+    /** 纯函数：从租约快照里挑本对话家族最近活跃的页签。「s10-agent-」「s1-agent2-」这种长得像但不是同一家族的绝不入选 */
+    static String pickFamilyRecentLeaseTarget(java.util.List<com.minion.core.tools.browser.TabLeaseRegistry.Lease> leases, String mainSessionId) {
+        if (leases == null || mainSessionId == null || mainSessionId.trim().isEmpty()) return null;
+        String main = mainSessionId.trim(), childPrefix = main + "-agent-", best = null;
+        long bestAt = Long.MIN_VALUE;
+        for (com.minion.core.tools.browser.TabLeaseRegistry.Lease lease : leases) {
+            if (lease == null || lease.ownerKey == null || lease.targetId == null || lease.targetId.trim().isEmpty()) continue;
+            boolean isOwn = lease.ownerKey.equals(main);
+            boolean isChild = lease.ownerKey.startsWith(childPrefix) && lease.ownerKey.length() > childPrefix.length();
+            if (!isOwn && !isChild) continue;
+            if (lease.lastUsedAt() >= bestAt) { bestAt = lease.lastUsedAt(); best = lease.targetId.trim(); }
+        }
+        return best;
+    }
+
+    /** 2.4.46 只读：页签租约归属的会话号（供下拉框标「当前对话 / 子任务 / 其它对话」，不连 Chrome）；没有租约是 null */
+    public String leaseOwnerOfTarget(String targetId) {
+        BrowserSession s = existingSession();
+        return s == null ? null : s.leaseOwnerOfTarget(targetId);
+    }
+
+    /** 2.4.46 只读：「运行」页按会话家族过滤浏览器回执用的页签集合——主会话自己的租约页、家族（主会话或「主会话号-agent-」子会话）的租约页、
+     *  家族已绑句柄的页签。只是内存快照，不启动 Chrome、不改租约 */
+    public java.util.Set<String> familyTargetIds(String mainSessionId) {
+        java.util.Set<String> out = new java.util.TreeSet<String>();
+        if (mainSessionId == null || mainSessionId.trim().isEmpty()) return java.util.Collections.unmodifiableSet(out);
+        String root = mainSessionId.trim(), prefix = root + "-agent-";
+        for (java.util.Map.Entry<String, com.minion.core.tools.browser.BrowserTabHandle> e : tabHandles.entrySet())
+            if (familyKey(e.getKey(), root, prefix) && e.getValue() != null && e.getValue().bound()
+                    && e.getValue().targetId() != null && !e.getValue().targetId().isEmpty()) out.add(e.getValue().targetId());
+        BrowserSession s = existingSession();
+        if (s != null) {
+            for (com.minion.core.tools.browser.TabLeaseRegistry.Lease lease : s.browserLeaseSnapshot())
+                if (lease != null && familyKey(lease.ownerKey, root, prefix) && lease.targetId != null && !lease.targetId.trim().isEmpty()) out.add(lease.targetId.trim());
+        }
+        return java.util.Collections.unmodifiableSet(out);
+    }
+
     /** 镜像面板上一次查端点时 Chrome 报的版本（只读一个 volatile 字段，哪个线程上调都不卡）；没查到过是 null */
     private volatile String mirrorVersion;
 
@@ -238,6 +311,26 @@ public class BrowserManager {
         Listener who = listener;
         if (who == null) return;
         try { who.pageOpened(sessionOf(handle)); } catch (RuntimeException uiBusy) { /* 界面那边的异常不能连累工具 */ }
+    }
+
+    /** 模型在某个会话里做了真实的页面动作（看快照、点击、输入等）时要告诉谁（主窗口据此把工作区挂到这个动作实际作用的页签）。在工具线程上调，实现里要快、不抛 */
+    public interface ActivityListener {
+        /** sessionId 是这个句柄登记给的 minion 会话（认不出是 null，这时不会调）；targetId 是动作真正落在的页签；action 是动作名 */
+        void onBrowserActivity(String sessionId, String targetId, String action);
+    }
+
+    private volatile ActivityListener activityListener;
+
+    public void setActivityListener(ActivityListener who) { this.activityListener = who; }
+
+    /** 模型做了一次真实的页面动作并且成功（BrowserActionTool 收尾时调）：只转给界面。不改句柄、不碰租约、不切页签；
+     *  不调 {@link #pageOpened}——open、new_tab 成功时已经各通知过一次，这里再通知会重复 */
+    public void browserActivity(com.minion.core.tools.browser.BrowserTabHandle handle, String targetId, String action) {
+        ActivityListener who = activityListener;
+        if (who == null) return;
+        String sid = sessionOf(handle);
+        if (sid == null || sid.trim().isEmpty() || targetId == null || targetId.trim().isEmpty()) return;
+        try { who.onBrowserActivity(sid, targetId.trim(), action); } catch (RuntimeException uiBusy) { /* 界面那边的异常不能连累工具 */ }
     }
 
     /** 这个句柄是登记给哪个会话的（BrowserPlugin 建工具时登记的那个）；没登记过是 null */

@@ -185,6 +185,13 @@ final class RuntimeConfigurer {
             }
             Session child=Session.create(isolated.workDir(),mc.modelName);
             child.id=parent.id+"-agent-"+id; child.modelDisplayName=mc.displayName;
+            // 2.4.46：这个子 Agent 到了成功的终态时，放开它的页签租约、忘记它的确认门（失败、超时、取消都保留，供续跑；绝不碰主会话的）
+            com.minion.core.agent.ChildBrowserLifecycleHooks.register(child.id, (fullChildId, ok) -> {
+                if (!ok) return;
+                com.minion.core.tools.plugin.BrowserManager bm = manager.plugins() == null ? null : manager.plugins().browserManager();
+                if (bm != null) bm.releaseTabLease(fullChildId);
+                ctx.forgetGate(fullChildId);
+            });
             LlmClient client=manager.newLlm(mc);
             try {
                 int safe=safeContextLimit(mc,child);

@@ -395,6 +395,24 @@ public class BrowserSession {
         return releaseOwnerAudited(ownerKey, reason);
     }
 
+    /** 只读：某个会话 ownerKey 当前持有的页签租约 targetId（无锁读 ConcurrentMap，不拿会话锁、不连 Chrome、不启动 Chrome）。供右侧工作区「看哪一页」使用，不改任何租约。 */
+    public String leasedTargetForOwner(String ownerKey) {
+        if (ownerKey == null || ownerKey.trim().isEmpty()) return null;
+        String t = leases.targetOf(ownerKey.trim());
+        return t == null || t.trim().isEmpty() ? null : t.trim();
+    }
+
+    /** 只读：当前页签租约快照副本（不拿会话锁、不改租约）。 */
+    public java.util.List<TabLeaseRegistry.Lease> browserLeaseSnapshot() {
+        return leases.snapshot();
+    }
+
+    /** 只读：某个页签当前租约持有者 ownerKey（没有租约为 null）。 */
+    public String leaseOwnerOfTarget(String targetId) {
+        if (targetId == null || targetId.trim().isEmpty()) return null;
+        return leases.ownerOf(targetId.trim());
+    }
+
     /** 在这一个工具调用里把所属对话号固定为 {@code ownerKey}（会话页签管理动作不经过 withHandle 时也能拿到本对话 owner） */
     public <T> T asToolOwner(String ownerKey, java.util.concurrent.Callable<T> call) throws IOException {
         String previous = toolOwnerScope.get();

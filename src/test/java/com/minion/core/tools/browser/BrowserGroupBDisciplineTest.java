@@ -161,7 +161,10 @@ public class BrowserGroupBDisciplineTest {
             BuiltinSkills.fastLocatorTimeout = true;
             String v2 = AgentDefinitions.browser().systemPrompt, legacy = AgentDefinitions.browser(false).systemPrompt;
             assertTrue(v2, v2.contains("操作纪律（每一条都要遵守）：\n" + BrowserActionTool.disciplineHelp(true)));
-            assertTrue(v2, v2.contains("没有确认通道：upload、命中危险字样的点击、要用户在确认卡上同意的 site_save 都执行不了"));
+            // 2.4.46：确认会冒泡到用户界面，新的合同是等用户决定、不重复执行、拒绝后不换路径重试
+            for (String rule : new String[]{"确认请求已冒泡", "等待用户决定", "不要让主 Agent 重复执行", "no-side-effect", "禁止换路径重试", "reobserve=true", "禁止复制旧 ref"})
+                assertTrue(rule, v2.contains(rule));
+            assertFalse(v2, v2.contains("需要的话写在 next 里请主 Agent 去做"));
             assertTrue(v2, v2.contains("site_save（siteId + appendNote，quickNote=true）") && v2.contains("不要写密码、token 或业务敏感数据"));
             for (String old : new String[]{"浏览器操作纪律", "没有确认通道", "quickNote"})
                 assertFalse(old, legacy.contains(old));
