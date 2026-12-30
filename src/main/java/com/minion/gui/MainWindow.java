@@ -658,6 +658,11 @@ public class MainWindow {
                     } else {
                         closeArtifactPreview(); // 预览属于原会话；新会话可通过“成果”再次打开
                         workspaceDock.clear();
+                        // 2.4.46 委托批：工作区没开着时，把「预览」页的成果列表换成新对话的（只换列表，不弹文件、不展开工作区）
+                        if (artifactPreview != null && shouldSyncPreviewOnSwitch(workspaceCfg, h != null && !h.deleted && h.session != null)) {
+                            artifactPreview.setArtifacts(com.minion.gui.artifact.ArtifactSelection.ordered(h.session));
+                            previewOwner = h;
+                        }
                     }
                     updateReportButton(h);
                     if (chatView != null) chatView.rememberVvalue(chatScroll.getVvalue()); // 切走前记滚动位置
@@ -1842,6 +1847,12 @@ public class MainWindow {
         if(h.suppressBrowserAutoShow||workspaceDock==null||workspaceSplit==null)return;
         if(!browserWorkspaceAutoShowOn())return;   // 总开关 browser.workspaceAutoShow.enabled：关掉后只在你手动打开时挂载
         revealBrowserWorkspace(h,sessionId,preferredTargetId);
+    }
+
+    /** 2.4.46 委托批：切对话后工作区没开着时，要不要把「预览」页的成果列表换成新对话的
+     *  （browser.workspacePreviewSyncEnabled，默认开；没有配置时按开）。只换列表，不弹文件、不展开工作区 */
+    static boolean shouldSyncPreviewOnSwitch(com.minion.core.config.Config cfg, boolean sessionUsable) {
+        return sessionUsable && (cfg == null || cfg.browserWorkspacePreviewSyncEnabled());
     }
 
     /** 工作区自动挂载的总开关（browser.workspaceAutoShow.enabled，默认开；没有配置时按开） */

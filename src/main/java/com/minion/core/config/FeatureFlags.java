@@ -176,6 +176,9 @@ public final class FeatureFlags {
             {"browser.mirrorSessionSwitchFollowEnabled", "true", "工作区显示内容-53", "立即", false},
             {"browser.mirrorViewerSuspendedEnabled", "true", "工作区显示内容-53", "立即", false},
             {"browser.runtimeReceiptSessionScopeEnabled", "true", "工作区显示内容-53", "立即", false},
+            // ===== 2026-12-31 2.4.46 委托批：browser 子 Agent 继承父页面租约、预览页成果列表跟随切对话 =====
+            {"browser.childInheritParentTab.enabled", "true", "2.4.46-委托批", "立即", false},
+            {"browser.workspacePreviewSyncEnabled", "true", "2.4.46-委托批", "立即", false},
             // ===== 2026-12-22 P0-A 任务状态恢复与 StopGate capability 路由 =====
             {"recovery.ledger.enabled", "true", "P0-A", "立即", false},
             {"recovery.autoRetry.maxAttempts", "1", "P0-A", "未接线（预留）", false},

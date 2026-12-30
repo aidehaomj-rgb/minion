@@ -94,26 +94,42 @@ public class BrowserPlugin implements ToolPlugin {
         // 按会话 id 记下这份句柄（内网浏览器方案 BR13）：右侧「浏览器」面板据此知道「当前会话绑的是哪个页签」；
         // 每次建工具注册表都换一个新的句柄，所以后建的覆盖先建的（会话重装工具之后面板跟新的走）
         if (manager != null) manager.bindTabHandle(ctx == null ? null : ctx.sessionId, handle);
+        // 2.4.46 委托批：内置 browser 子 Agent 继承父页面租约。句柄仍按子会话号登记在上面（面板、回执按「父会话号-agent-子任务号」认出它属于这个家族），
+        // 所以这几行必须放在 bindTabHandle 之后：归属改成父会话，实际下命令的记成子会话；父会话此刻有租约页就先绑上
+        // （只读内存里的租约表，查不到再用建立委托时记下的那一页，都查不到就保持未绑定、走后面正常的认领；不启动 Chrome）
+        com.minion.core.tools.browser.BrowserDelegation del = ctx == null ? null : ctx.getBrowserDelegation();
+        if (del != null) {
+            handle.own(del.leaseOwnerKey);
+            handle.actor(del.actorKey);
+            if (!handle.bound()) {
+                String pt = manager == null ? null : manager.leasedMirrorTargetId(del.leaseOwnerKey);
+                if (pt == null || pt.trim().isEmpty()) pt = del.initialTargetId;   // 实时租约页优先，没有再用建立委托时记下的那一页
+                if (pt != null && !pt.trim().isEmpty()) handle.bind(pt.trim());    // 都没有：保持未绑定，走后面正常的认领
+            }
+        }
+        // 确认门：委托子的这几个浏览器工具用它自己的派生门（带回父会话的允许与拒绝，不带放行态）；没有委托就是原来那个门
+        final com.minion.core.tools.confirm.ConfirmGate browserGate =
+                (ctx != null && ctx.getDelegatedBrowserGate() != null) ? ctx.getDelegatedBrowserGate() : gate;
         // 审计（内网浏览器方案 BR8）：<程序目录>/.minion/browser/audit.jsonl。记不记由 browser.auditEnabled 在每次记的时候现看，这里只挂上
         if (manager != null)
             manager.bindAudit(new com.minion.core.tools.browser.BrowserAudit(
                     com.minion.core.config.Config.jarDir().resolve(".minion").resolve("browser").resolve("audit.jsonl")));
         List<Tool> list = new ArrayList<Tool>();
-        BrowserTool browser = new BrowserTool(manager, handle, gate);
+        BrowserTool browser = new BrowserTool(manager, handle, browserGate);
         BrowserScreenshotTool screenshot = new BrowserScreenshotTool(manager,
                 ctx == null ? null : ctx.workspace,
                 ctx == null ? null : ctx.skillsDir,
                 ctx == null ? null : ctx.tmpDir,
-                ctx == null ? null : ctx.confirmGate,
+                browserGate,
                 handle);
-        BrowserDebugTool debug = new BrowserDebugTool(manager, handle, gate);
+        BrowserDebugTool debug = new BrowserDebugTool(manager, handle, browserGate);
         list.add(browser);
-        if (config.evalEnabled) list.add(new BrowserEvalTool(manager, handle, gate));
+        if (config.evalEnabled) list.add(new BrowserEvalTool(manager, handle, browserGate));
         list.add(screenshot);
         list.add(debug);
         // 确认门按会话给（危险点击要用户点头；内网浏览器方案 BR8）：不能挂在各会话共用的 BrowserSession / BrowserManager 上
         com.minion.core.tools.browser.BrowserActionTool action =
-                new com.minion.core.tools.browser.BrowserActionTool(manager, ctx == null ? null : ctx.workspace, handle, gate);
+                new com.minion.core.tools.browser.BrowserActionTool(manager, ctx == null ? null : ctx.workspace, handle, browserGate);
         // 可复用流程（内网浏览器方案 BR16）：流程里的每一步调的就是本会话这几个工具（同一个页签句柄、同一个确认门），不另造一份
         action.bindFlowTools(browser, screenshot, debug);
         list.add(action);
@@ -123,7 +139,7 @@ public class BrowserPlugin implements ToolPlugin {
         limits.maxRows = config.batchMaxRows;
         limits.rowTimeoutMs = config.batchRowTimeoutMs;
         limits.retries = config.batchRetries;
-        list.add(new com.minion.core.tools.browser.BrowserBatchTool(manager, action, ctx == null ? null : ctx.workspace, gate, limits));
+        list.add(new com.minion.core.tools.browser.BrowserBatchTool(manager, action, ctx == null ? null : ctx.workspace, browserGate, limits));
         return list;
     }
 

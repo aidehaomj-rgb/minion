@@ -721,6 +721,8 @@ final class ChildOrchestrationFacade {
                 return "子Agent原记录使用模型「"+child.model+"」，当前主模型为「"+parentModel
                         +"」；为避免跨模型续接旧推理，请核对文件后选择重试";
         }
+        // 2.4.46 委托批：内置 browser 子 Agent 继承父页面租约。委托必须赶在建子运行时之前登记（那时建它的工具注册表、要到委托）；收尾的 finally 里移除
+        final String delegatedChildSessionId=registerBrowserDelegation(child);
         try(AgentRuntime runtime=childRuntime(requestedModel,child.id,executionRoot)) {
             if(cancellation!=null)cancellation.check();
             if (resume && child.model != null && !child.model.trim().isEmpty()
@@ -730,6 +732,8 @@ final class ChildOrchestrationFacade {
                 return result;
             }
             sub=new SubAgentLoop(childSystemPrompt(child),child.assignment,runtime.workspace.workDir(),runtime.client,runtime.tools,agentLoop.confirmGate,childUi);
+            // 浏览器工具的派生确认门：和子 Agent 工具里拿到的是同一个实例（外层检查与内层工具看到同一扇门）
+            if(delegatedChildSessionId!=null)sub.delegatedBrowserConfirmGate=com.minion.core.tools.browser.BrowserDelegationRegistry.derivedGateFor(delegatedChildSessionId);
             sub.roundLimit=child.maxRounds==null?agentLoop.childRoundLimit:Math.min(agentLoop.childRoundLimit,child.maxRounds);
             sub.setPreservePrefixCache(agentLoop.contextManager!=null&&agentLoop.contextManager.preservePrefixCache());   // 子 Agent 沿用根任务的前缀稳定设置
             if(agentLoop.contextManager!=null)sub.inheritToolBudget(agentLoop.contextManager);   // 大结果预算同口径（开关默认开，显式设 false 回退时照旧不外置）
@@ -808,7 +812,45 @@ final class ChildOrchestrationFacade {
                 }
             }
             fireChildTerminal(child, sub, duplicate);
+            // 2.4.46 委托批：委托随子任务结束收回。放在成功终态清理之后——那次清理只放子会话名下的租约和句柄，父会话的租约不动
+            if(delegatedChildSessionId!=null)com.minion.core.tools.browser.BrowserDelegationRegistry.remove(delegatedChildSessionId);
         }
+    }
+
+    /**
+     * 2.4.46 委托批：这个子 Agent 要不要按「继承父页面租约」委托出去。纯函数，便于单测。
+     * childRole 是子 Agent 的类型（child.subagentType，也就是它的定义名）：只有内置的 browser 子 Agent 才委托。
+     * 普通 worker / explore / plan、自定义角色、项目里自己写的 .minion/agents/browser.md（同名但不是内置定义）一律不委托。
+     */
+    static boolean shouldDelegateBuiltinBrowserChild(String rootSessionId, String taskChildId, String childRole, String defName, String defSource,
+                                                     boolean configOn, boolean parentAlreadyDelegated) {
+        if (!configOn || parentAlreadyDelegated) return false;
+        if (rootSessionId == null || rootSessionId.trim().isEmpty() || taskChildId == null || taskChildId.trim().isEmpty()) return false;
+        return AgentDefinitions.BROWSER_TYPE.equalsIgnoreCase(childRole == null ? "" : childRole.trim())
+                && AgentDefinitions.BROWSER_TYPE.equals(defName) && AgentDefinitions.SOURCE_BUILTIN.equals(defSource);
+    }
+
+    /**
+     * 2.4.46 委托批：该委托就登记一次（委托 + 派生确认门），返回子会话的完整会话号；不该委托、或者登记不成就返回 null，子 Agent 照第一批的行为各用各的页签。
+     * 不连接浏览器、不启动 Chrome，不拿会话的锁。开关是 config.properties 的 browser.childInheritParentTab.enabled（没有配置时按开）。
+     */
+    private String registerBrowserDelegation(TaskState.Child child) {
+        try {
+            String root = agentLoop.session == null ? null : agentLoop.session.id;
+            // 防子再委托：派出它的这一方自己已经是委托子，就不再往下委托
+            boolean parentAlreadyDelegated = root == null || com.minion.core.tools.browser.BrowserDelegationRegistry.hasActiveDelegationForSession(root);
+            com.minion.core.tools.confirm.ConfirmGate parentGate = agentLoop.confirmGate;
+            boolean configOn = parentGate != null && parentGate.config() != null ? parentGate.config().browserChildInheritParentTabEnabled() : true;
+            AgentDefinitions.Definition def = definitionOf(child);
+            if (child == null || !shouldDelegateBuiltinBrowserChild(root, child.id, child.subagentType, def == null ? null : def.name,
+                    def == null ? null : def.source, configOn, parentAlreadyDelegated)) return null;
+            String childSessionId = root + "-agent-" + child.id;
+            // 建立委托那一刻父会话在用哪一页这里不去查（不碰浏览器）：建子句柄时会实时查父租约页
+            com.minion.core.tools.browser.BrowserDelegation delegation = new com.minion.core.tools.browser.BrowserDelegation(childSessionId, root, null);
+            com.minion.core.tools.confirm.ConfirmGate derived = com.minion.core.tools.confirm.ConfirmGate.forBrowserChild(parentGate, childSessionId);
+            com.minion.core.tools.browser.BrowserDelegationRegistry.register(delegation, derived);
+            return childSessionId;
+        } catch (RuntimeException failed) { return null; }   // 委托建不起来（没有确认门之类）：照不委托处理，不挡子任务
     }
 
     /** 2.4.46：子 Agent 到了成功的终态时通知登记的清理钩子（放开它的页签租约、忘记它的确认门）。

@@ -31,6 +31,9 @@ public class SubAgentLoop {
     private final LlmClient llm;
     private final ToolRegistry registry;
     private final ConfirmGate confirmGate;
+    /** 2.4.46 委托批：内置 browser 子 Agent 继承父页面租约时，浏览器工具用的派生确认门（只对浏览器工具生效，其余工具照旧走 confirmGate）。
+     *  默认 null。和子 Agent 工具里拿到的是同一个实例：外层检查与内层工具看到同一扇门 */
+    public volatile ConfirmGate delegatedBrowserConfirmGate;
     private final AgentUi ui;
     /** 瞬时错误长重试策略（与主循环一致；测试可覆写小参数） */
     public RetryPolicy retryPolicy = RetryPolicy.transientErrors();
@@ -1224,12 +1227,19 @@ public class SubAgentLoop {
         return confirmForChildOrRefuse(tool, tool.name(), args);
     }
 
+    /** 这次工具调用该过哪扇确认门：浏览器委托子上的浏览器工具用它自己的派生门，其余都是这轮循环的 confirmGate */
+    ConfirmGate gateForTool(Tool tool) {
+        ConfirmGate g = delegatedBrowserConfirmGate;
+        return (g != null && tool != null && com.minion.core.tools.browser.BrowserSteerAbort.browserTool(tool.name())) ? g : confirmGate;
+    }
+
     /** 冒泡关闭或界面不支持：直接走确认门（后台“问 = 拒”），逐字保持原来的行为 */
     private boolean confirmForChild(Tool tool, JsonObject args) {
-        if (!permissionBubble || !confirmGate.supportsBubble()) return confirmGate.check(tool, args);
+        final ConfirmGate gate = gateForTool(tool);
+        if (!permissionBubble || !gate.supportsBubble()) return gate.check(tool, args);
         final boolean[] asked = {false};
         boolean allowed = ConfirmGate.bubblingFrom(bubbleSource(),
-                () -> withUserWaitClock(tool, args, asked, () -> confirmGate.check(tool, args)));
+                () -> withUserWaitClock(tool, args, asked, () -> gate.check(tool, args)));
         if (!allowed && asked[0] && ConfirmGate.isNonInteractive()) {
             // 后台子 Agent 问到了用户，用户说不行。界面没弹成卡（界面被关掉等）时同样落在这里：按拒绝结束，不会当成可重试的失败。
             // 不在非交互作用域里的（技能 fork 跑在主会话线程上）保持原样：拒绝只是一次工具失败，不结束

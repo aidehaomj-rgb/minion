@@ -44,6 +44,8 @@ final class WorkspaceChangesPane extends BorderPane {
     private final TextField filter = new TextField();
     private final ComboBox<String> group = new ComboBox<String>();
     private final Label status = new Label();
+    /** 2.4.46（53 B2-c）：工作目录不是 Git 仓库时接在状态行后面的一句口径。这里只统计工作目录的未提交改动，本会话的产物在「预览」页 */
+    static final String NOT_A_REPOSITORY_NOTE = "；Git 变更列表只统计工作目录的未提交改动，本会话的产物请到「预览」页查看";
     private final java.util.function.Consumer<Path> open;
     private SessionHandle handle;
     /** 当前对照的那个文件，以及对照时看到的两个字节串（块回滚动手前要核对它们没变） */
@@ -122,11 +124,11 @@ final class WorkspaceChangesPane extends BorderPane {
         Path root=Paths.get(current.loop.workspace().workDir()).toAbsolutePath().normalize();
         all.clear();showDiff(null,null);status.setText("正在读取…");
         Thread worker=new Thread(()->{
-            List<Change> rows=new ArrayList<Change>();String error="";boolean cut=false;
+            List<Change> rows=new ArrayList<Change>();String error="";boolean cut=false,notARepository=false;
             try{
                 GitCommand.Result top=GitCommand.run(root,Arrays.asList("rev-parse","--show-toplevel"),5000,64*1024);
-                if(top.exitCode!=0)throw new IllegalStateException(top.stderr==null||top.stderr.trim().isEmpty()
-                        ?"当前目录不是 Git 仓库":top.stderr.trim());
+                if(top.exitCode!=0){notARepository=true;throw new IllegalStateException(top.stderr==null||top.stderr.trim().isEmpty()
+                        ?"当前目录不是 Git 仓库":top.stderr.trim());}
                 Path repoRoot=Paths.get(top.text().trim()).toAbsolutePath().normalize();
                 GitCommand.Result result=GitCommand.run(repoRoot,Arrays.asList(
                         "-c","core.quotepath=false","status","--porcelain=v1","-z",
@@ -134,13 +136,13 @@ final class WorkspaceChangesPane extends BorderPane {
                 if(result.exitCode!=0)error=result.stderr==null?"Git status 失败":result.stderr.trim();
                 else {rows.addAll(parseStatus(result.bytes,repoRoot,root));cut=result.truncated;}
             }catch(Exception failed){error=failed.getMessage();}
-            final String message=error==null?"":error;final List<Change> ready=rows;final boolean truncated=cut;
+            final String message=error==null?"":error;final List<Change> ready=rows;final boolean truncated=cut;final boolean noRepository=notARepository;
             final Path keepPath=keep;
             Platform.runLater(()->{
                 if(ticket!=viewGeneration)return;
                 all.setAll(ready);
                 // Git 输出被截断时列表不完整：要说出来，不能让用户以为只有这些变更
-                status.setText(!message.isEmpty()?"读取失败: "+message
+                status.setText(!message.isEmpty()?"读取失败: "+message+(noRepository?NOT_A_REPOSITORY_NOTE:"")
                         :ready.size()+" 个文件"+(truncated?"（文件太多，列表不完整）":""));
                 Change again=null;
                 for(Change change:ready)if(keepPath!=null&&change.path.equals(keepPath))again=change;

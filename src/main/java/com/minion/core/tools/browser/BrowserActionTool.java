@@ -698,8 +698,8 @@ public class BrowserActionTool implements Tool {
             // tabMonitorNarrowing（2026-12-25 对标优化 P0-2）：开着、而且是扁平连接时，这次调用不再整段占着会话的监视器——
             // 会话里每一步自己上是短锁，等的那些轮询（定位、等页面、等回执）之间监视器是空着的：只读的 status / 快照、面板上的接管和继续不用排在长动作后面。
             // 关着、或者浏览器连的是直连页面端点（切页签要断开重连，不能并发）时，照旧整次调用占着会话锁
-            if (narrowedMonitor(session)) return onSession(session, args, earlyAction);
-            synchronized (session) { return onSession(session, args, earlyAction); }
+            if (narrowedMonitor(session)) return underFamilyWriteGate(session, args, earlyAction, false);
+            return underFamilyWriteGate(session, args, earlyAction, true);
         } finally {
             if (outerStale != null) STALE_OBSERVATION.set(outerStale);
             else STALE_OBSERVATION.remove();
@@ -713,6 +713,68 @@ public class BrowserActionTool implements Tool {
         if (!cfg().tabMonitorNarrowing || !cfg().sessionMonitorNarrowing) return false;
         try { return session.isFlatten(); }
         catch (RuntimeException unknown) { return false; }
+    }
+
+    /** 闭环收尾认的写动作之外，同页单写者还要拦的写动作（只多不少；读动作、帮助、状态、档案、流程、配置类都不拿写门） */
+    private static final java.util.Set<String> EXTRA_FAMILY_WRITE_ACTIONS = java.util.Collections.unmodifiableSet(
+            new java.util.HashSet<String>(java.util.Arrays.asList(
+                    "press_key", "scroll", "paginate", "upload", "xy_click", "xy_drag", "xy_scroll", "submit")));
+
+    /** 这个动作算不算「写页面」（同页单写者的口径，包内可见便于单测）：闭环收尾认的写动作，加上按键、滚动、翻页、上传、坐标点击与拖动 */
+    static boolean isFamilyWriteAction(String action) {
+        if (action == null) return false;
+        String a = action.trim().toLowerCase(Locale.ROOT);
+        return BrowserClosedLoopSupport.isClosedLoopWriteAction(a) || EXTRA_FAMILY_WRITE_ACTIONS.contains(a);
+    }
+
+    /**
+     * 2.4.46 委托批：同页单写者。有活跃委托的父会话名下（它和它委托的 browser 子 Agent 共用父的页面租约），写动作进页之前先占位：
+     * 这一页正被另一个 actor 写着就立刻回「没发出命令」——不排队、不发任何 CDP 命令、不进闭环收尾和审计的成功分支。
+     * 没有活跃委托的会话（普通对话、不继承父租约的子 Agent）、读动作、没有句柄的调用：原样执行，行为不变。
+     *
+     * @param wholeCallMonitor true = 这次调用整段占着会话的监视器（浏览器连的是直连页面端点、或者监视器收窄关着时的老路）
+     */
+    private ToolResult underFamilyWriteGate(final BrowserSession session, final JsonObject args, final String earlyAction,
+                                            final boolean wholeCallMonitor) {
+        final String owner = handle == null ? "" : handle.ownerKey();
+        if (handle == null || !isFamilyWriteAction(earlyAction) || !BrowserDelegationRegistry.hasActiveDelegationForOwner(owner))
+            return wholeCallMonitor ? monitoredCall(session, args, earlyAction) : onSession(session, args, earlyAction);
+        final String actor = handle.actorKey();
+        final String target = familyWriteTarget(session, args);
+        // 只有占到位子才进 try/finally：没占到位子不能去释放别人的
+        if (!BrowserFamilyWriteGate.SHARED.tryEnter(owner, actor, target)) return familyBusyResult();
+        try {
+            return wholeCallMonitor ? monitoredCall(session, args, earlyAction) : onSession(session, args, earlyAction);
+        } finally {
+            BrowserFamilyWriteGate.SHARED.exit(owner, actor, target);
+        }
+    }
+
+    /** 这次调用整段占着会话监视器的老路 */
+    private ToolResult monitoredCall(BrowserSession session, JsonObject args, String earlyAction) {
+        synchronized (session) { return onSession(session, args, earlyAction); }
+    }
+
+    /** 写门按哪一页算：这次调用指定的页签，其次句柄绑着的页签，其次这个归属会话的租约页（刚换过句柄、还没绑上时也落到同一页），
+     *  最后才是当前页签。查租约页只读内存，不启动 Chrome */
+    private String familyWriteTarget(BrowserSession session, JsonObject args) {
+        String target = text(args, "targetId").trim();
+        if (target.isEmpty() && handle != null && handle.bound()) target = handle.targetId();
+        if (target.isEmpty() && handle != null && manager != null && !handle.ownerKey().isEmpty()) {
+            String leased = manager.leasedMirrorTargetId(handle.ownerKey());
+            if (leased != null) target = leased.trim();
+        }
+        if (target.isEmpty()) target = session.currentTabId();
+        return target == null ? "" : target.trim();
+    }
+
+    /** 「另一边正在写同一页签」的结果：没执行、没有副作用，让模型重新观察后再试 */
+    private static ToolResult familyBusyResult() {
+        JsonObject busy = new JsonObject();
+        busy.addProperty("status", "browser_family_busy");
+        busy.addProperty("browser_family_busy", true);
+        busy.addProperty("message", "另一对话内 Agent 正在写同一页签，本次写命令未发出，请重新观察后再试");
+        return ToolResult.errorWithoutSideEffects(busy.toString());
     }
 
     /**

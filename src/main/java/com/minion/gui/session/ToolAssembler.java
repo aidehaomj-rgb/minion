@@ -279,6 +279,15 @@ final class ToolAssembler {
         if (manager.plugins != null) {
             // 带上会话 id：浏览器插件按它登记这个会话绑的页签，右侧「浏览器」面板据此画面（内网浏览器方案 BR13）
             ToolContext tc = new ToolContext(workspace, skillsDir, tmpDir, gate, manager.config, sessionId);
+            // 2.4.46 委托批：这份工具属于一个继承父页面租约的内置 browser 子 Agent 时，把委托和派生确认门交给工具上下文。
+            // 委托条目在子任务执行期间一直在（ChildOrchestrationFacade 开跑前登记、收尾时移除），按会话号查得到，不靠线程传递；
+            // 只有浏览器插件读这两项，其它插件不受影响
+            com.minion.core.tools.browser.BrowserDelegationRegistry.Entry bde =
+                    com.minion.core.tools.browser.BrowserDelegationRegistry.find(sessionId);
+            if (bde != null && bde.delegation != null) {
+                tc.setBrowserDelegation(bde.delegation);
+                tc.setDelegatedBrowserGate(bde.derivedGate);
+            }
             for (ToolPlugin p : manager.plugins.plugins()) {
                 for (Tool t : p.createTools(tc)) registry.register(p.id(), t);
             }

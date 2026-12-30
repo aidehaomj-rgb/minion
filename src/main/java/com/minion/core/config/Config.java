@@ -610,6 +610,10 @@ public class Config {
     public boolean browserMirrorViewerSuspendedEnabled() { return Boolean.parseBoolean(get("browser.mirrorViewerSuspendedEnabled", "true")); }
     /** 2.4.46 「运行」页的浏览器回执只显示当前对话及其子 Agent 家族的 */
     public boolean browserRuntimeReceiptSessionScopeEnabled() { return Boolean.parseBoolean(get("browser.runtimeReceiptSessionScopeEnabled", "true")); }
+    /** 2.4.46 委托批：内置 browser 子 Agent 继承父页面租约（自己的句柄，租约归在父会话名下、下命令的记成子会话）；关掉回第一批的独立子租约 */
+    public boolean browserChildInheritParentTabEnabled() { return Boolean.parseBoolean(get("browser.childInheritParentTab.enabled", "true")); }
+    /** 2.4.46 委托批：切对话后工作区没开着时，把「预览」页的成果列表换成新对话的（只换列表，不弹文件） */
+    public boolean browserWorkspacePreviewSyncEnabled() { return Boolean.parseBoolean(get("browser.workspacePreviewSyncEnabled", "true")); }
 
     /** WP14：自动化调度参数（都是数值，不是开关；装配调度器时经 {@code LocalJobs#tune} 生效）。
      *  到点之后这么久还没能派给对话（对话一直忙、机器休眠）就记一次「已跳过」，等下一次，不补跑（秒，夹 10..86400） */
