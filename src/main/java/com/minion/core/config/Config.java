@@ -649,6 +649,18 @@ public class Config {
     public boolean compactionRefillGuardEnabled() { return Boolean.parseBoolean(get("compaction.refillGuard.enabled", "true")); }
     /** /btw 旁路只读问答（组合 A P0-1）：默认 true；false 时 /btw 逐字回到接线前的占位提示。每次发命令时现读 */
     public boolean sideConversationEnabled() { return Boolean.parseBoolean(get("agent.sideConversation.enabled", "true")); }
+    /** 任务级模型路由（2.4.46 组合 1）：默认 false，额度不足时保持 model.quotaFallback.enabled 的行为；true 时候选模型先过 ModelRoutingPolicy。装配会话时读一次 */
+    public boolean taskRoutingEnabled() { return Boolean.parseBoolean(get("model.taskRouting.enabled", "false")); }
+    /** 每个根任务里最多自动切换几次模型（model.taskRouting.maxSwitches）：默认 3，收到 1..20。装配会话时读一次 */
+    public int taskRoutingMaxSwitches() {
+        return com.minion.core.llm.ModelRoutingPolicy.parseMaxSwitches(get("model.taskRouting.maxSwitches", "3"));
+    }
+    /** 允许自动切换到的模型白名单（model.taskRouting.whitelist）：逗号分隔、精确匹配、忽略大小写；默认空 = 路由打开时不自动切任何模型。装配会话时读一次 */
+    public String taskRoutingWhitelist() { String v = get("model.taskRouting.whitelist", ""); return v == null ? "" : v.trim(); }
+    /** 本机任务是否高风险（model.taskRouting.highStakes）：默认 false；true 时路由打开后不自动切换模型。装配会话时读一次 */
+    public boolean taskRoutingHighStakes() { return Boolean.parseBoolean(get("model.taskRouting.highStakes", "false")); }
+    /** /btw 旁路问答是否附带只读工具（agent.sideConversation.readTools，2.4.46 组合 1）：默认 false，旁路请求不带任何工具。每次发命令时现读 */
+    public boolean sideConversationReadToolsEnabled() { return Boolean.parseBoolean(get("agent.sideConversation.readTools", "false")); }
     /** 子任务结构化成果清单（2.4.45 B1）：子任务返回的 *.manifest.json 经核对后记入协调记录/通知台账；默认 true，false 恢复纯摘要 */
     public boolean structuredArtifactsEnabled() { return Boolean.parseBoolean(get("agent.structuredArtifacts.enabled", "true")); }
     public boolean partialResultsEnabled() { return Boolean.parseBoolean(get("agent.partialResults.enabled", "true")); }

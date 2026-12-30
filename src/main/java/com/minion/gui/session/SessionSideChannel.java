@@ -12,6 +12,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * {@code /btw} 旁路问答的模型通道（组合 A P0-1）：为这一次提问新建一条<b>独立</b>的模型连接，
  * 用 {@code completeChat} 发一次<b>不带任何工具</b>的纯文本请求。
+ * 2.4.46 组合 1：{@code agent.sideConversation.readTools} 打开且会话里确有四类只读工具时，改走
+ * {@link com.minion.core.agent.SideConversationReadTools#run} 的薄只读循环（另一句系统提示）；其余情况不变。
  *
  * <ul>
  *   <li>请求里没有 tools 数组 → 写工具、危险 Bash、审批改动在这条通道里根本不存在（只读边界）；</li>
@@ -29,10 +31,14 @@ final class SessionSideChannel implements SideConversationService.Channel {
 
     private final SessionManager manager;
     private final SessionHandle handle;
+    /** 2.4.46 组合 1：{@code agent.sideConversation.readTools} 打开时给出的只读工具（每次提问现取）；空 = 不带工具 */
+    private final java.util.function.Supplier<List<com.minion.core.tools.Tool>> readTools;
 
-    SessionSideChannel(SessionManager manager, SessionHandle handle) {
+    SessionSideChannel(SessionManager manager, SessionHandle handle,
+                       java.util.function.Supplier<List<com.minion.core.tools.Tool>> readTools) {
         this.manager = manager;
         this.handle = handle;
+        this.readTools = readTools;
     }
 
     @Override public Call open(String question, String background) {
@@ -45,7 +51,9 @@ final class SessionSideChannel implements SideConversationService.Channel {
             private final AtomicBoolean closed = new AtomicBoolean();
 
             @Override public String await() throws Exception {
-                return client.completeChat(request, SYSTEM_PROMPT);
+                List<com.minion.core.tools.Tool> tools = readTools == null ? null : readTools.get();
+                if (tools == null || tools.isEmpty()) return client.completeChat(request, SYSTEM_PROMPT);
+                return com.minion.core.agent.SideConversationReadTools.run(client, request, tools);
             }
 
             @Override public void cancel() {

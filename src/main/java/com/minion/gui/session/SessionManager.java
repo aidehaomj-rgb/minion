@@ -317,6 +317,8 @@ public class SessionManager {
                 .sideConversation(this::sideConversationCommand)
                 // /effort（组合 A P0-2）：本会话的推理力度覆盖；没接线时逐字回到接线前的提示
                 .effort(this::effortCommand)
+                // /handoff（2.4.46 组合 1）：本会话的模型切换账本，只读
+                .handoff((h, argument) -> h == null || h.loop == null ? "无活动会话" : h.loop.handoffText())
                 .queuePriority((h, text, priority) -> sendPrioritized(h, text, priority))
                 // 输入舱按钮 2026-11-28 起改为命令驱动：/model、/auto、/full、/default 在这里落到真正的会话级开关
                 .sessionControls(new CommandDispatcher.SessionControls() {
@@ -511,7 +513,9 @@ public class SessionManager {
                 service = h.sideConversation;
                 if (service == null) {
                     service = new com.minion.core.agent.SideConversationService(
-                            new SessionSideChannel(this, h),
+                            new SessionSideChannel(this, h, () -> config.sideConversationReadToolsEnabled()
+                                    ? com.minion.core.agent.SideConversationReadTools.filter(h.loop.registry().all())
+                                    : java.util.Collections.<com.minion.core.tools.Tool>emptyList()),
                             () -> sideConversationBackground(h),
                             text -> h.controller.onSystem(text),
                             com.minion.core.agent.SideConversationService.DEFAULT_TIMEOUT_MS,

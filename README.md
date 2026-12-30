@@ -658,12 +658,18 @@ Read 读取 PNG/JPEG/GIF/BMP 时会附上真实图片像素；ViewImage 支持�
 - **`ArtifactVerification` 的 `data` 动作**（只读）：核对数据报告里的行数、总计、分组小计。`expectedText` 给调用方期望值，或写 `csv:<源表.csv>,<数值列>[,<分组列>]` 指定工作区内的源 CSV，由宿主独立现算真值（可加 `sheet=<工作表名>`）。JDBC SQL 独立真值目前只是库级能力（`DataDeliveryVerifier.truthFromJdbcAggregate`），没有接模型入口。
 ## 组合 A：日常长任务提效（2026-12-30）
 
-- **`/btw <问题>`**：旁路只读问答。问题与回答走独立通道，不进主对话历史、不写进会话主回合、不触发续接；只读边界与主对话一致。开关 `agent.sideConversation.enabled` 出厂 `true`；改成 `false` 恢复原来的占位提示文字。
+- **`/btw <问题>`**：旁路只读问答。问题与回答走独立通道，不进主对话历史、不写进会话主回合、不触发续接；只读边界与主对话一致。开关 `agent.sideConversation.enabled` 出厂 `true`；改成 `false` 恢复原来的占位提示文字。可选的 `agent.sideConversation.readTools` 出厂 `false`：改成 `true` 后旁路请求附带当前会话里 `Read` / `Glob` / `Grep` / `Knowledge` 四类工具（只执行其中的只读调用，最多 4 轮，路径守卫与主对话相同）；出厂 `false` 时旁路请求不带任何工具，与之前一致。
 - **`/effort [low|medium|high|xhigh|max|inherit]`**：不带参数显示当前生效档位（含 `inherit` 与当前模型）与可用档位；带参数只写**当前会话下一轮**的推理力度覆盖，不写全局配置、不打断正在进行的流式回复，下一轮建请求时按覆盖值发出；`inherit` 恢复模型默认。未知参数只给一行用法，原覆盖不变。
 - **额度不足快速失败**：模型返回「余额 / 额度不足」类错误（`LlmException.failureClass=quota`）时不再长时间重试，直接给出可读错误。`model.quotaFallback.enabled` 出厂 `false`：为 `false` 时绝不自动换模型，只提示当前模型额度不足、请手动切换；改成 `true` 才按回退链自动切换并写审计与模型指纹。限流（`rate`）与过载（`overload`）的退避 / 529 回退行为不变。
 - **压缩回填熔断**（`compaction.refillGuard.enabled`，出厂 `true`）：一次自动压缩被采纳后，若 3 轮内又被撑满并连续发生 3 次，本会话暂停自动压缩并提示「手动 `/compact`、缩小工具结果或开新会话」；正常对话与模型请求不受影响，手动 `/compact` 仍可用，成功后自动压缩恢复。压缩失败、429 / 529 不计入回填。改成 `false` 即旧逻辑。
 - **`/preset office` 办公预设**：白名单 12 项（`config.properties` 9 项 + `tools.json` 的 browser 段 3 项），新增工具结果预算 4 项（`context.toolBudget.enabled`、`context.toolBudget.singleMaxChars`、`context.toolBudget.batchMaxChars`、`context.toolExternalize.enabled`）与只读并行调度 1 项（`tools.orderedConcurrency.enabled`，出厂默认仍为 `false`，预设里才打开）。`/preset office preview|apply|reset` 的预览、备份、原子写与按字节还原口径不变；不碰微压缩、工具预算的 token 上限与档位、权限窗口等危险键。
 - **只读工具并行调度**（`tools.orderedConcurrency.enabled`，出厂 `false`）：打开后同一批里多个只读工具调用并行推进，写调用仍互斥且先后顺序不变，工具回执按调用顺序提交；关闭时为原有分波次行为。
+
+## 2.4.46 任务级模型路由（组合 1，出厂关闭）
+
+- **`/handoff`**：查看本会话的模型切换账本——两个开关（`model.taskRouting.enabled`、`model.quotaFallback.enabled`）的当前值、路由白名单与每个根任务的切换上限，以及每一次自动切换的「原模型 → 新模型、原因、HTTP 码、当时的任务状态与子任务完成数」。每个会话保留最近 100 条，总次数单独累计。无参数、只读，不改任何配置。
+- **任务级模型路由**（`model.taskRouting.enabled`，出厂 `false`）：出厂时额度 / 余额不足的自动换模型仍只由 `model.quotaFallback.enabled` 决定（见上文「额度不足快速失败」）。改成 `true` 后，要换到的模型必须先过四道判定：在白名单 `model.taskRouting.whitelist` 里（逗号分隔的模型名，**精确匹配**、忽略大小写与首尾空白，不做前缀或通配匹配；降级链上的显示名或它对应的模型名任一命中即可）、本根任务的切换次数未到 `model.taskRouting.maxSwitches`（出厂 `3`，可设 1–20）、不是当前模型也不是本根任务已试过的模型、且 `model.taskRouting.highStakes` 不为 `true`。白名单留空时路由打开也不自动切换任何模型。切换次数按根任务计：新的用户任务从头计，同一任务内续接累计。
+- **账本**：无论路由是否打开，只要发生了自动切换（额度不足降级）都会记入会话账本，`/handoff` 可查；任务状态与子任务数是切换那一刻的只读快照，当时没有任务就如实写「无任务」。
 
 ## 2.4.45 启动提速
 

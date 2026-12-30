@@ -416,6 +416,19 @@ public class AgentLoop {
     /** 组合 A P0-2：把降级链上的一项（界面里是模型的显示名）解析成模型名，<b>只解析、不切换</b>；
      *  找不到配置返回 null。额度切换前先用它排除「已经判过额度不足的模型」，不去碰客户端。 */
     private volatile java.util.function.Function<String, String> quotaFallbackResolver;
+    /** 2.4.46 组合 1：任务级模型路由（model.taskRouting.enabled，默认 false）。false 时额度不足的换模型只由
+     *  {@link #quotaFallbackEnabled} 决定；true 时候选模型先过 {@link com.minion.core.llm.ModelRoutingPolicy}。装配会话时写入 */
+    private volatile boolean taskRoutingEnabled;
+    /** 每个根任务里最多自动切换几次（model.taskRouting.maxSwitches，1..20） */
+    private volatile int taskRoutingMaxSwitches = com.minion.core.llm.ModelRoutingPolicy.DEFAULT_MAX_SWITCHES;
+    /** 允许自动切换到的模型白名单（model.taskRouting.whitelist：逗号分隔、精确匹配、忽略大小写）；空 = 路由打开时也不切 */
+    private volatile String taskRoutingWhitelist = "";
+    /** 高风险任务（model.taskRouting.highStakes）：路由打开时不自动切换 */
+    private volatile boolean taskRoutingHighStakes;
+    /** 本根任务里已经自动切换的次数；换了一个新的根任务就从头计（与已试记录同一处清零） */
+    private int taskRoutingSwitches;
+    /** 本会话的模型切换账本：无论路由是否打开，发生过的自动切换都记一笔 */
+    private final com.minion.core.llm.HandoffLedger handoffLedger = new com.minion.core.llm.HandoffLedger();
 
     // ==================== §1.4 长度升档 + §1.5 token 预算（默认值=V68 现状） ====================
     /** §1.4 总开关（llm.autoContinue.enabled 默认 true） */
@@ -643,6 +656,38 @@ public class AgentLoop {
 
     boolean quotaFallbackEnabled() { return quotaFallbackEnabled; }
 
+    /** 2.4.46 组合 1：任务级模型路由的四项设置；装配会话时按配置写一次 */
+    public void setTaskRouting(boolean enabled, int maxSwitches, String whitelist, boolean highStakes) {
+        this.taskRoutingEnabled = enabled;
+        this.taskRoutingMaxSwitches = com.minion.core.llm.ModelRoutingPolicy.clampMaxSwitches(maxSwitches);
+        this.taskRoutingWhitelist = whitelist == null ? "" : whitelist.trim();
+        this.taskRoutingHighStakes = highStakes;
+    }
+
+    public com.minion.core.llm.HandoffLedger handoffLedger() { return handoffLedger; }
+
+    boolean taskRoutingEnabled() { return taskRoutingEnabled; }
+    int taskRoutingMaxSwitches() { return taskRoutingMaxSwitches; }
+    String taskRoutingWhitelist() { return taskRoutingWhitelist; }
+
+    /** 本根任务里已经自动切换的次数（与切换在同一把锁里读） */
+    int taskRoutingSwitches() { synchronized (quotaExhaustedModels) { return taskRoutingSwitches; } }
+
+    /** /handoff 的正文：两个开关、白名单、上限与切换账本（只读） */
+    public String handoffText() {
+        synchronized (quotaExhaustedModels) {
+            StringBuilder out = new StringBuilder("模型切换与路由：\n")
+                    .append("model.taskRouting.enabled = ").append(taskRoutingEnabled).append('\n')
+                    .append("model.quotaFallback.enabled = ").append(quotaFallbackEnabled).append('\n')
+                    .append("model.taskRouting.highStakes = ").append(taskRoutingHighStakes).append('\n')
+                    .append("model.taskRouting.whitelist = ")
+                    .append(taskRoutingWhitelist.isEmpty() ? "（空：路由打开时也不自动切换）" : taskRoutingWhitelist).append('\n')
+                    .append("model.taskRouting.maxSwitches = ").append(taskRoutingMaxSwitches)
+                    .append("（每个根任务；本根任务已切换 ").append(taskRoutingSwitches).append(" 次）");
+            return out.append('\n').append(handoffLedger.renderSummary()).toString();
+        }
+    }
+
     String nextFallbackModel() { return turnRecoveryHandler.nextFallbackModel(); }
 
     private static boolean isOverload(LlmException e) { return StreamRecoveryPolicy.isOverload(e); }
@@ -694,6 +739,33 @@ public class AgentLoop {
         if (task == null || task.equals(quotaExhaustedTaskId)) return;
         quotaExhaustedTaskId = task;
         quotaExhaustedModels.clear();
+        taskRoutingSwitches = 0;
+    }
+
+    /** 2.4.46 组合 1：路由打开时，降级链上的一项要先过 {@link com.minion.core.llm.ModelRoutingPolicy}；被拒只记诊断日志，接着看下一项 */
+    private boolean routingAllows(String entry, String target, String from, LlmException e) {
+        com.minion.core.llm.ModelRoutingPolicy.Decision decision = com.minion.core.llm.ModelRoutingPolicy.evaluate(
+                entry, target, from, taskRoutingWhitelist, taskRoutingSwitches, taskRoutingMaxSwitches,
+                taskRoutingHighStakes ? com.minion.core.llm.ModelRoutingPolicy.Risk.HIGH_STAKES
+                        : com.minion.core.llm.ModelRoutingPolicy.Risk.NORMAL,
+                quotaExhaustedModels);
+        if (decision.allowed) return true;
+        DiagnosticLog.info("model-task-routing-denied", "task=" + (session.taskState == null ? null : session.taskState.id)
+                + " from=" + from + " candidate=" + entry + " reason=" + decision.reason + " http=" + e.httpCode);
+        return false;
+    }
+
+    /** 记一笔切换账本：任务状态与子任务数取切换这一刻的只读快照，没有任务就记 null / 0 */
+    private void recordHandoff(String from, String to, String reason, LlmException e) {
+        TaskState task = session.taskState;
+        int childTasks = 0, childDone = 0;
+        if (task != null && task.children != null) {
+            childTasks = task.children.size();
+            for (TaskState.Child child : task.children)
+                if (child != null && "completed".equals(child.status)) childDone++;
+        }
+        handoffLedger.record(from, to, reason, e == null ? 0 : e.httpCode, task == null ? null : task.id,
+                task == null ? null : task.status, childTasks, childDone);
     }
 
     /** {@link #tryQuotaFallbackSwitch} 的主体，调用方已经拿着 {@link #quotaExhaustedModels} 的锁 */
@@ -713,6 +785,7 @@ public class AgentLoop {
                 quotaExhaustedModels.add(entry);   // 指向已判过额度不足的模型：记下这一项，不再试
                 continue;
             }
+            if (taskRoutingEnabled && !routingAllows(entry, target, from, e)) continue;   // 2.4.46：路由不许可的候选不碰切换器
             String switched = switcher.apply(entry);
             if (switched == null) continue;   // 这一项切换失败（构造失败）：换下一项，与过载降级同口径
             boolean alreadyExhausted = switched.equals(from) || quotaExhaustedModels.contains(switched);
@@ -725,6 +798,8 @@ public class AgentLoop {
             DiagnosticLog.info("model-quota-fallback",
                     "task=" + session.taskState.id + " from=" + from + " to=" + switched + " http=" + e.httpCode);
             ui.onWarning("当前模型额度或余额不足，已自动切换到 " + switched);
+            recordHandoff(from, switched, com.minion.core.llm.HandoffLedger.REASON_QUOTA, e);   // 2.4.46：账本与根任务计数
+            taskRoutingSwitches++;
             return true;
         }
         return false;

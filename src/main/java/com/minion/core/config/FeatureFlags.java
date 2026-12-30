@@ -226,6 +226,18 @@ public final class FeatureFlags {
             // ===== 2026-12-30 组合 A P0-2：额度/余额不足时按降级链自动换模型（装配会话时读一次） =====
             // 默认 false：429 且响应体指向额度/余额不足时不长重试，只给一句可读的话；写 true 才允许自动换到 model.fallbackChain 的下一个模型
             {"model.quotaFallback.enabled", "false", "组合A-P0-2", "新会话", false},
+            // ===== 2026-12-30 2.4.46 组合 1：任务级模型路由（装配会话时读一次） =====
+            // 默认 false：额度不足时仍是 model.quotaFallback.enabled 的行为；true 时候选模型先过白名单、上限、已试、高风险四道判定
+            {"model.taskRouting.enabled", "false", "组合1-路由", "新会话", false},
+            // 每个根任务里最多自动切换几次（1..20）；路由打开才生效
+            {"model.taskRouting.maxSwitches", "3", "组合1-路由", "新会话", false},
+            // 允许自动切换到的模型白名单（逗号分隔、精确匹配、忽略大小写）；空 = 路由打开时不自动切任何模型
+            {"model.taskRouting.whitelist", "", "组合1-路由", "新会话", false},
+            // 高风险任务不自动切换模型（路由打开才生效）
+            {"model.taskRouting.highStakes", "false", "组合1-路由", "新会话", false},
+            // ===== 2026-12-30 2.4.46 组合 1：/btw 旁路问答附带只读工具（每次发命令时现读） =====
+            // 默认 false：旁路请求不带任何工具，与接线前逐字一致
+            {"agent.sideConversation.readTools", "false", "组合1-路由", "立即", false},
             // ===== 2026-12-30 组合 A P0-3：自动压缩「刚压完又被撑满」保护（经 RuntimeFeatureSettings 装配会话时读一次） =====
             // 默认 true：连续 3 次「成功压缩后 3 轮内又达到自动压缩阈值」就挂起本会话的自动压缩（手动 /compact 仍可用）；
             // false 回到接线前的自动压缩逻辑

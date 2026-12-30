@@ -129,6 +129,9 @@ final class RuntimeConfigurer {
             ModelConfig mc = manager.modelsForCollaborator().get(next);
             return mc == null ? null : mc.modelName;
         });
+        // 2.4.46 组合 1：任务级模型路由（默认 false：额度不足时仍只由 model.quotaFallback.enabled 决定）
+        loop.setTaskRouting(manager.config.taskRoutingEnabled(), manager.config.taskRoutingMaxSwitches(),
+                manager.config.taskRoutingWhitelist(), manager.config.taskRoutingHighStakes());
         // §6.1 MINION.md 自动发现（默认关；projectMd 原行为不变）+ 附录 D.2 replica 布局
         // （setReplicaLayout 在 SystemPromptBuilder 构造处接线，见 AgentLoop 构造调用）
         if (manager.config.instructionsEnabled())

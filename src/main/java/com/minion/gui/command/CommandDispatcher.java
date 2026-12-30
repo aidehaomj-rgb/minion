@@ -92,6 +92,15 @@ public class CommandDispatcher {
         return this;
     }
 
+    /** /handoff（2.4.46 组合 1）：本会话的模型切换账本与路由开关，只读。参数固定为空串；返回 null = 没接线。 */
+    private static final String HANDOFF_UNWIRED = "模型切换与路由：当前环境没有接线的会话，/handoff 在图形界面的会话里查看";
+    private volatile java.util.function.BiFunction<SessionHandle, String, String> handoff = (h, argument) -> null;
+
+    public CommandDispatcher handoff(java.util.function.BiFunction<SessionHandle, String, String> handler) {
+        this.handoff = handler == null ? (h, argument) -> null : handler;
+        return this;
+    }
+
     private static final List<PluginCommand> NO_PLUGIN_COMMANDS = java.util.Collections.emptyList();
     /** §7.2 插件命令清单（已启用插件的 commands/*.md）；每次分发时取，/plugin reload 之后立即跟着变 */
     private volatile java.util.function.Supplier<List<PluginCommand>> pluginCommands = () -> NO_PLUGIN_COMMANDS;
@@ -334,6 +343,7 @@ public class CommandDispatcher {
         if ("/diff".equals(cmd) || "/变更".equals(cmd)) return dispatchLocalTool(h, "Git", gitDiffArgs());
         if ("/branch".equals(cmd) || "/fork".equals(cmd) || "/分叉".equals(cmd)) return branchText();
         if ("/btw".equals(cmd) || "/旁支".equals(cmd)) return btwText(h, input, parts);
+        if ("/handoff".equals(cmd)) return handoffText(h);
         if ("/insights".equals(cmd) || "/洞察".equals(cmd)) return "Insights 属 prompt 命令（分析历史会话）；请直接发送分析请求";
         if ("/mcp".equals(cmd)) return mcpStatusText(parts);
         if ("/security-review".equals(cmd) || "/安全审查".equals(cmd)) return armMode(h, ExecutionMode.REVIEW);
@@ -575,6 +585,13 @@ public class CommandDispatcher {
                 + (h != null && h.loop != null ? h.session.modelName : "未知");
     }
 
+    /** /handoff（2.4.46 组合 1）：接了线就把正文交给会话层；没接线（无界面 / 测试）时给一句固定提示。 */
+    private String handoffText(SessionHandle h) {
+        java.util.function.BiFunction<SessionHandle, String, String> handler = handoff;
+        String answer = handler == null ? null : handler.apply(h, "");
+        return answer != null ? answer : HANDOFF_UNWIRED;
+    }
+
     private String commitText(String[] parts) {
         return "Git 提交：请使用 Git 工具（stage → commit）\n"
                 + "归因（attribution.commit 默认 true）自动追加 Generated with Minion + Co-Authored-By";
@@ -619,6 +636,7 @@ public class CommandDispatcher {
                 + "/btw <旁支问题>  旁路只读问答：不打断主线，答案稍后显示在这里（不写进主对话历史）\n"
                 + "/effort [low|medium|high|xhigh|max|inherit]  本会话推理力度：下一轮请求生效；不带参数 = 查看当前生效档位\n"
                 + "/diagnostics [export]  运行环境诊断/导出报告\n"
+                + "/handoff         查看模型切换账本：路由与额度降级开关、白名单、切换上限、每一次自动切换的记录\n"
                 + "/logs [行数|export|metrics|metrics-export]  查看/导出脱敏日志与本地指标\n"
                 + "/update          检查离线更新包与备份\n"
                 + "/checkpoints     查看文件修改检查点\n"
