@@ -168,6 +168,14 @@ public final class FeatureFlags {
             // ===== 2026-12-15 内网浏览器方案 BR13：右侧「浏览器」面板的实时画面 =====
             // 帧率上限（数值，不是开关）：面板开着时每秒最多交 2 帧给界面；到得更密的帧只回执不显示，省 CPU（Win7 老机器）
             {"browser.screencast.fps", "2", "内网浏览器方案-BR13", "新会话", false},
+            // ===== 2026-12-30 2.4.46 工作区显示内容-53：浏览器自动挂载与镜像观看（每次用到时现读，所以是「立即」） =====
+            {"browser.workspaceAutoShow.enabled", "true", "工作区显示内容-53", "立即", false},
+            {"browser.mirrorLeaseFollowEnabled", "true", "工作区显示内容-53", "立即", false},
+            {"browser.mirrorHiddenShotRecoverEnabled", "true", "工作区显示内容-53", "立即", false},
+            {"browser.mirrorHiddenRetryMs", "4000", "工作区显示内容-53", "立即", false},
+            {"browser.mirrorSessionSwitchFollowEnabled", "true", "工作区显示内容-53", "立即", false},
+            {"browser.mirrorViewerSuspendedEnabled", "true", "工作区显示内容-53", "立即", false},
+            {"browser.runtimeReceiptSessionScopeEnabled", "true", "工作区显示内容-53", "立即", false},
             // ===== 2026-12-22 P0-A 任务状态恢复与 StopGate capability 路由 =====
             {"recovery.ledger.enabled", "true", "P0-A", "立即", false},
             {"recovery.autoRetry.maxAttempts", "1", "P0-A", "未接线（预留）", false},
@@ -230,6 +238,8 @@ public final class FeatureFlags {
             {"memory.procedureRecall.enabled", "true", "2.4.45", "立即", false},
             // 每次 aim/press/release/tick 现读：关掉立即回退旧光标的直接落点与立即按压行为
             {"ui.cursor.smoothGlide.enabled", "true", "2.4.45", "立即", false},
+            // 静止呼吸动画：默认 false = 光标静止时不再维持呼吸动画、光晕固定；动作、按压、波纹照常。每次渲染现读
+            {"ui.cursor.idleAnimation.enabled", "false", "2.4.46-光标", "立即", false},
             // ===== 2026-12-30 组合 A P0-1：/btw 旁路只读问答（每次发命令时现读，所以是「立即」） =====
             // 关掉后 /btw 逐字回到接线前的占位提示；旁路请求本来就不带任何工具
             {"agent.sideConversation.enabled", "true", "组合A-P0-1", "立即", false},

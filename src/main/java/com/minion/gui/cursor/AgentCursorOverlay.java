@@ -64,6 +64,7 @@ public class AgentCursorOverlay {
             this.model.setDecorativeReducedMotion(com.minion.gui.Motion.reduced());
         }
         this.model.setSmoothGlideSupplier(com.minion.gui.Motion::cursorSmoothGlide);
+        this.model.setIdleAnimationSupplier(com.minion.gui.Motion::cursorIdleAnimation);
 
         root = new StackPane();
         root.setMouseTransparent(true);

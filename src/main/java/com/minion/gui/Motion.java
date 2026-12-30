@@ -58,4 +58,15 @@ public final class Motion {
         if (config == null) return true;
         return new FeatureFlags(config).enabled("ui.cursor.smoothGlide.enabled");
     }
+
+    /** 静止呼吸动画开关（ui.cursor.idleAnimation.enabled，默认 false）：关着时光标静止不再维持呼吸动画、光晕固定，动作、按压、波纹照常；每次渲染现读 */
+    public static boolean cursorIdleAnimation() {
+        Config c = MinionApp.config();
+        return c == null || cursorIdleAnimation(c);
+    }
+
+    public static boolean cursorIdleAnimation(Config config) {
+        if (config == null) return false;
+        return new FeatureFlags(config).enabled("ui.cursor.idleAnimation.enabled");
+    }
 }

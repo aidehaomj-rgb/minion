@@ -242,6 +242,8 @@ public class AgentCursorMotionModel {
     private final long idleFadeDelayMs;
     private volatile java.util.function.BooleanSupplier sessionActiveSupplier;
     private volatile java.util.function.BooleanSupplier smoothGlideSupplier;
+    /** 静止呼吸动画的开关来源：默认开着（没有接线时和以前一样），AgentCursorOverlay 接 ui.cursor.idleAnimation.enabled */
+    private volatile java.util.function.BooleanSupplier idleAnimationSupplier = () -> true;
     private volatile boolean reducedMotion;
     private boolean decorativeReducedMotion;
     private boolean smoothGlideEnabled = true;
@@ -331,6 +333,15 @@ public class AgentCursorMotionModel {
 
     /** 外部配置读取口（如 FeatureFlags 现读）；未设置时只看 smoothGlideEnabled */
     public void setSmoothGlideSupplier(java.util.function.BooleanSupplier supplier) { this.smoothGlideSupplier = supplier; }
+
+    /** 静止呼吸动画的外部配置读取口；传 null 不改 */
+    public void setIdleAnimationSupplier(java.util.function.BooleanSupplier supplier) { if (supplier != null) this.idleAnimationSupplier = supplier; }
+
+    private boolean idleAnimationActive() {
+        java.util.function.BooleanSupplier supplier = idleAnimationSupplier;
+        if (supplier == null) return true;
+        try { return supplier.getAsBoolean(); } catch (RuntimeException broken) { return true; }
+    }
 
     public synchronized void setSmoothGlideEnabled(boolean enabled) {
         this.smoothGlideEnabled = enabled;
@@ -639,7 +650,7 @@ public class AgentCursorMotionModel {
                 && nowMs - pressStartMs < PRESS_SCALE_DURATION_MS + SCALE_RESTORE_DURATION_MS) return true;
         for (Ring r : rings) if (!r.expiredAt(nowMs)) return true;
         for (Hint h : hints) if (!h.expiredAt(nowMs)) return true;
-        if (isBreathing() && pointerShown && hasRealPosition) return true;
+        if (isBreathing() && idleAnimationActive() && pointerShown && hasRealPosition) return true;
         if (pointerShown && hasRealPosition && !sessionActiveNow()) {
             long idle = nowMs - lastActionMs;
             if (idle >= idleFadeDelayMs && idle < idleFadeDelayMs + IDLE_FADE_DURATION_MS) return true;
@@ -700,7 +711,7 @@ public class AgentCursorMotionModel {
 
     /** 柔和微光半径：静态 10.5px，呼吸 10.5±2.0px（替代旧 22±5 大光晕） */
     public synchronized double getHaloRadius(long nowMs) {
-        if (!isBreathing()) return 10.5;
+        if (!isBreathing() || !idleAnimationActive()) return 10.5;
         double phaseAngle = 2.0 * Math.PI * (nowMs - phaseStartMs) / 1200.0;
         return 10.5 + 2.0 * Math.sin(phaseAngle);
     }

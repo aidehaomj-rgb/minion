@@ -126,6 +126,21 @@ final class WorkspaceDock extends BorderPane implements AutoCloseable {
         if(!browser.shown())browser.panelShown();   // 已经停在第 5 页但镜像停过/刚恢复：幂等补启动，不重复走页签监听
     }finally{programmaticTabSwitch=prev;}}}
     BrowserDockPane browserPane(){return browser;}
+    /** 2.4.46 只读：工作区此刻选中的是第几页（完整界面 0=预览 … 5=浏览器；经典界面只有预览） */
+    int selectedTabIndexForSessionSwitch(){return tabs.getSelectionModel().getSelectedIndex();}
+    /** 2.4.46 只读：此刻是不是正停在「浏览器」页（经典界面恒 false） */
+    boolean isBrowserTabSelectedForSwitch(){return fullDock&&tabs.getSelectionModel().getSelectedIndex()==5;}
+    /** 2.4.46 切对话时用户正停在「浏览器」页：各页跟着换到新会话、仍停在浏览器页。不改 suppressBrowserAutoShow，不碰模型句柄和租约 */
+    void keepBrowserOnSessionSwitch(SessionHandle handle){
+        if(!fullDock){setSession(handle);return;}
+        boolean prev=programmaticTabSwitch;
+        programmaticTabSwitch=true;
+        try{
+            setSession(handle);
+            if(tabs.getSelectionModel().getSelectedIndex()!=5)tabs.getSelectionModel().select(5);
+            if(browser!=null&&!browser.shown())browser.panelShown();
+        }finally{programmaticTabSwitch=prev;}
+    }
     ArtifactPreviewPane preview(){return preview;}
     void openPreview(String path){showPreview();preview.open(path);}
     // owner 必须一起清掉：setSession 以 owner==handle 短路，A → B → A 切回来后变更页会一直停在“无活动会话”

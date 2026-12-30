@@ -384,6 +384,8 @@ public class MainWindow {
             if (browsers!=null) {
                 browsers.setMainWindow(()->com.minion.gui.icon.AppIcons.nativeHandle(stage));
                 browsers.setListener(sessionId->Platform.runLater(()->showBrowserPane(sessionId)));
+                // 2.4.46：当前对话做了真实的页面动作并成功时，工作区挂到这个动作实际落在的页签（只改显示哪一页，不改句柄和租约）
+                browsers.setActivityListener((sid, tid, act) -> Platform.runLater(() -> showBrowserPane(sid, tid)));
             }
         }
         if (Boolean.parseBoolean(MinionApp.config().get("ui.workspaceScan.enabled", "true"))) {
@@ -643,8 +645,20 @@ public class MainWindow {
                     }
                     inputView.refreshDockStatus();
                     refreshModelMenu();
-                    closeArtifactPreview(); // 预览属于原会话；新会话可通过“成果”再次打开
-                    workspaceDock.clear();
+                    com.minion.core.config.Config workspaceCfg = MinionApp.config();
+                    boolean dockOpenOnBrowser = (workspaceCfg == null || workspaceCfg.browserMirrorSessionSwitchFollowEnabled())
+                            && workspaceDock != null && workspaceSplit != null
+                            && workspaceSplit.getItems().contains(workspaceDock)
+                            && workspaceDock.isBrowserTabSelectedForSwitch();
+                    if (dockOpenOnBrowser && h != null && !h.deleted) {
+                        // 2.4.46 用户正停在「浏览器」页观看：切对话保持工作区展开与浏览器页，只把观看目标跟随到新对话正在用的页签，不拽离、不收起
+                        workspaceDock.keepBrowserOnSessionSwitch(h);
+                        artifactPreview.setArtifacts(com.minion.gui.artifact.ArtifactSelection.ordered(h.session));
+                        previewOwner = h;
+                    } else {
+                        closeArtifactPreview(); // 预览属于原会话；新会话可通过“成果”再次打开
+                        workspaceDock.clear();
+                    }
                     updateReportButton(h);
                     if (chatView != null) chatView.rememberVvalue(chatScroll.getVvalue()); // 切走前记滚动位置
                     TranscriptView cached = viewCache.get(h);
@@ -1818,11 +1832,22 @@ public class MainWindow {
 
     /** 模型在当前这个对话里打开了页面：工作区展开、切到「浏览器」页（2026-12-18 用户要求：minion 一打开浏览器就直接在工作区里看到页面）。
      *  和交付物自动预览一个规矩：用户这一轮手动收起过工作区就不再弹，下一轮开始时恢复 */
-    private void showBrowserPane(String sessionId) {
+    private void showBrowserPane(String sessionId) { showBrowserPane(sessionId, null); }
+
+    /** preferredTargetId 是动作真正落在的页签（2.4.46 真实页面活动自动挂载；open、new_tab 的通知传 null，按原来的办法挑显示哪一页）。
+     *  它只用来说明显示哪一页，不改模型句柄，不改租约 */
+    private void showBrowserPane(String sessionId, String preferredTargetId) {
         SessionHandle h=manager.currentSession();
         if(!canAutoShowBrowserFor(h,sessionId))return;   // 不是当前对话或它的子 Agent 打开的（后台任务 / 别的对话）不抢视图
         if(h.suppressBrowserAutoShow||workspaceDock==null||workspaceSplit==null)return;
-        revealBrowserWorkspace(h,sessionId);
+        if(!browserWorkspaceAutoShowOn())return;   // 总开关 browser.workspaceAutoShow.enabled：关掉后只在你手动打开时挂载
+        revealBrowserWorkspace(h,sessionId,preferredTargetId);
+    }
+
+    /** 工作区自动挂载的总开关（browser.workspaceAutoShow.enabled，默认开；没有配置时按开） */
+    private static boolean browserWorkspaceAutoShowOn() {
+        com.minion.core.config.Config c = MinionApp.config();
+        return c == null || c.browserWorkspaceAutoShowEnabled();
     }
 
     /** 准入判定（纯函数便于测试）：当前活动主会话本身，或它派生的子 Agent 会话（GUI 子会话 id = 主会话 id + "-agent-" + childId）。 */
@@ -1835,19 +1860,34 @@ public class MainWindow {
 
     /** 浏览器页统一完整展开入口（pageOpened 路径与光标桥浏览器动作共用）：把 dock 放回分栏、resume、恢复分隔条并切到「浏览器」页；
      *  classic 无此页、主窗口最小化或用户本轮收起时不弹；不碰 Stage 显示/前台/焦点。 */
-    private void revealBrowserWorkspace(SessionHandle h, String actingSessionId) {
+    private void revealBrowserWorkspace(SessionHandle h, String actingSessionId) { revealBrowserWorkspace(h, actingSessionId, null); }
+
+    /** preferredTargetId 非空时显示这一页（动作实际落在的页签），否则按原来的办法挑；两者都只作显示用 */
+    private void revealBrowserWorkspace(SessionHandle h, String actingSessionId, String preferredTargetId) {
         if (!fullDockAvailable()) return;
         if (h == null || h.deleted || h.suppressBrowserAutoShow || (stage != null && stage.isIconified())) return;
         if (manager.currentSession() != h) return;   // 展开过程中切了会话也不把新会话的画面拽走
+        if (!browserWorkspaceAutoShowOn()) return;   // 自动展开受总开关控制（手动的 workspaceDock.showBrowser() 不受影响）
         workspaceDock.setSession(h);
         expandBrowserWorkspaceDock(workspaceSplit, workspaceDock, reportButton, workspaceDivider);
-        workspaceDock.showBrowserAutoSelected(preferredBrowserTarget(actingSessionId, h));
+        String target = preferredTargetId != null && !preferredTargetId.trim().isEmpty()
+                ? preferredTargetId.trim() : preferredBrowserTarget(actingSessionId, h);
+        workspaceDock.showBrowserAutoSelected(target);
     }
 
     /** 只给镜像显示用的目标页签（子 Agent 句柄 / 家族在跑动作句柄 / 光标桥最近事件 targetId），不改模型句柄绑定 */
     private String preferredBrowserTarget(String actingSessionId, SessionHandle h) {
         com.minion.core.tools.plugin.BrowserManager browsers = manager.plugins() == null ? null : manager.plugins().browserManager();
         String target = browsers == null ? null : browsers.familyActiveTargetId(actingSessionId, h.id);
+        if (browsers != null) {   // 2.4.46 租约优先：这个会话正在用的页签，其次家族里最近在用的；都没有才走下面的回退
+            com.minion.core.config.Config leaseCfg = MinionApp.config();
+            if (leaseCfg == null || leaseCfg.browserMirrorLeaseFollowEnabled()) {
+                String key = (actingSessionId != null && !actingSessionId.trim().isEmpty()) ? actingSessionId.trim() : (h == null ? null : h.id);
+                String leaseTarget = browsers.leasedMirrorTargetId(key);
+                if (leaseTarget == null || leaseTarget.isEmpty()) leaseTarget = browsers.familyRecentLeasedTargetId(key);
+                if (leaseTarget != null && !leaseTarget.trim().isEmpty()) return leaseTarget.trim();
+            }
+        }
         if ((target == null || target.isEmpty()) && workspaceDock.browserPane() != null && workspaceDock.browserPane().cursorBridge() != null)
             target = workspaceDock.browserPane().cursorBridge().lastObservedTargetId();
         return target == null || target.isEmpty() ? null : target;

@@ -596,6 +596,21 @@ public class Config {
     public int browserMirrorAdaptiveTargetFps() { return clampInt(get("browser.mirrorAdaptiveTargetFps", "15"), 15, 3, 30); }
     public int browserMirrorAdaptiveHoldMs() { return clampInt(get("browser.mirrorAdaptiveHoldMs", "3000"), 3000, 500, 15000); }
 
+    /** 2.4.46 工作区自动挂载：当前对话第一次做真实页面动作并成功时，工作区自动挂到该动作实际作用的页签（每次用到时现读） */
+    public boolean browserWorkspaceAutoShowEnabled() { return Boolean.parseBoolean(get("browser.workspaceAutoShow.enabled", "true")); }
+    /** 2.4.46 镜像观看优先跟随本会话和子 Agent 家族的租约页，地址栏与页签下拉的归属标签跟着走 */
+    public boolean browserMirrorLeaseFollowEnabled() { return Boolean.parseBoolean(get("browser.mirrorLeaseFollowEnabled", "true")); }
+    /** 2.4.46 非最小化后台页的兜底截图参数优化与自动重试 */
+    public boolean browserMirrorHiddenShotRecoverEnabled() { return Boolean.parseBoolean(get("browser.mirrorHiddenShotRecoverEnabled", "true")); }
+    /** 2.4.46 非最小化后台页截图超时后的重试间隔（毫秒，夹 1500..15000）；窗口最小化仍按原 15 秒保护 */
+    public int browserMirrorHiddenRetryMs() { return clampInt(get("browser.mirrorHiddenRetryMs", "4000"), 4000, 1500, 15000); }
+    /** 2.4.46 切对话时若正停在「浏览器」页，工作区保持展开并跟随新对话的租约页 */
+    public boolean browserMirrorSessionSwitchFollowEnabled() { return Boolean.parseBoolean(get("browser.mirrorSessionSwitchFollowEnabled", "true")); }
+    /** 2.4.46 主窗口最小化时暂停兜底截图与画面解码交付（只保留推流回执保活连接） */
+    public boolean browserMirrorViewerSuspendedEnabled() { return Boolean.parseBoolean(get("browser.mirrorViewerSuspendedEnabled", "true")); }
+    /** 2.4.46 「运行」页的浏览器回执只显示当前对话及其子 Agent 家族的 */
+    public boolean browserRuntimeReceiptSessionScopeEnabled() { return Boolean.parseBoolean(get("browser.runtimeReceiptSessionScopeEnabled", "true")); }
+
     /** WP14：自动化调度参数（都是数值，不是开关；装配调度器时经 {@code LocalJobs#tune} 生效）。
      *  到点之后这么久还没能派给对话（对话一直忙、机器休眠）就记一次「已跳过」，等下一次，不补跑（秒，夹 10..86400） */
     public long automationMisfireGraceSeconds() { return clampLong(get("automation.misfireGraceSeconds", "300"), 300L, 10L, 86400L); }

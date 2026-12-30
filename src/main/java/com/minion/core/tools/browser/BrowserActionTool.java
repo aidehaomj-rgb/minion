@@ -754,7 +754,34 @@ public class BrowserActionTool implements Tool {
         BrowserAudit.note(manager,confirmGate,actualTarget?auditUrl(args,actual,session):auditedUrl(session,args),name(),executed[0],out.ok);
         if(closedLoopConfig().targetPathEnabled){String probeTabId=actual[0]!=null&&!actual[0].isEmpty()?actual[0]:actionTabId;out=augmentTargetPathAndCode(session,args,earlyAction,out,probeTabId);}
         out=withBlockGuide(session,out,actual[0],actionTabId);
+        notifyBrowserActivity(earlyAction,out,actual[0],actionTabId);
         return out;
+    }
+
+    /** 算「当前对话做了真实的页面动作」的动作：工作区据此自动挂到这个动作实际作用的页签。
+     *  open、new_tab、switch_tab 不在其中（它们成功时已经各发过一次 pageOpened）；帮助、状态、档案、流程、配置类和关页签也不在其中 */
+    private static final java.util.Set<String> WORKSPACE_AUTO_SHOW_ACTIONS = java.util.Collections.unmodifiableSet(
+            new java.util.HashSet<String>(java.util.Arrays.asList(
+                    "ax_snapshot", "ax_find", "ax_subtree", "page_text", "table", "table_export", "extract_content", "read_all",
+                    "click", "type", "select", "select_option", "check", "uncheck", "clear", "press_key", "scroll", "paginate", "upload",
+                    "xy_click", "xy_drag", "xy_scroll")));
+
+    /** 这个动作成功之后要不要告诉界面「当前对话在用浏览器」（包内可见，便于单测） */
+    static boolean isWorkspaceAutoShowActivity(String action) {
+        return action != null && WORKSPACE_AUTO_SHOW_ACTIONS.contains(action);
+    }
+
+    /** 真实页面动作成功之后的收尾通知：只通知界面，不改返回。动作真正落在的页签优先，其次是绑定句柄的页签，再次是这次调用指定的页签；
+     *  绝不拿页签列表的第一个顶替（那不是这个动作作用的页签） */
+    private void notifyBrowserActivity(String earlyAction, ToolResult out, String actualTargetId, String actionTabId) {
+        try {
+            if (manager == null || out == null || !out.ok || !isWorkspaceAutoShowActivity(earlyAction)) return;
+            String t = actualTargetId != null && !actualTargetId.isEmpty() ? actualTargetId
+                    : (handle != null && handle.bound() ? handle.targetId() : "");
+            if (t.trim().isEmpty()) t = actionTabId == null ? "" : actionTabId.trim();
+            if (t.isEmpty()) return;
+            manager.browserActivity(handle, t, earlyAction);
+        } catch (RuntimeException notifyFailed) { /* 通知界面失败不能连累工具的返回 */ }
     }
 
     /**

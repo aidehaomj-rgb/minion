@@ -126,6 +126,8 @@ public final class BrowserMirror implements AutoCloseable {
         long hungAt;
         /** 上一次兜底截图的时间 */
         long lastPollAt;
+        /** 2.4.46 非最小化后台页连续截图失败的次数：成功即清零；下一次重试换一种取图方式。只在镜像线程上读写 */
+        int shotFailStreak;
         /** 最小化了，或者页面被当成看不见 */
         boolean offScreen() { return known && (minimized || hidden); }
         boolean hanging() { return hungAt != 0; }
@@ -156,6 +158,11 @@ public final class BrowserMirror implements AutoCloseable {
     /** 单帧 JPEG 超过多少字节算超大帧、两张超大帧之间最少隔多久（毫秒）：tools.json 的 browser.mirrorFrameByteBudget / mirrorByteBudgetIntervalMs */
     private volatile IntSupplier byteBudgetBytes = () -> DEFAULT_FRAME_BYTE_BUDGET;
     private volatile LongSupplier byteBudgetInterval = () -> DEFAULT_BYTE_BUDGET_INTERVAL_MS;
+    /** 2.4.46 后台页兜底截图恢复（默认不注入 = 旧行为）：非最小化的后台页用更快的截图参数，截图失败后隔 hiddenRetryMs 重试 */
+    private volatile BooleanSupplier hiddenShotRecoverEnabled = () -> false;
+    private volatile IntSupplier hiddenRetryMs = () -> 4000;
+    /** 2.4.46 主窗口最小化时挂起观看：不抓兜底截图，也不把画面交给面板（推流回执照发，连接不断） */
+    private volatile BooleanSupplier viewerSuspended = () -> false;
     /** 上一张超大帧交给监听者的时间，和它是哪个页面会话的（换了页面会话就重新算：新连接的第一张超大帧不用等） */
     private volatile long lastOversizedAt;
     private volatile String oversizedSession = "";
@@ -254,6 +261,70 @@ public final class BrowserMirror implements AutoCloseable {
         if (enabled != null) byteBudgetEnabled = enabled;
         if (budgetBytes != null) byteBudgetBytes = budgetBytes;
         if (intervalMs != null) byteBudgetInterval = intervalMs;
+    }
+
+    /** 2.4.46 后台页兜底截图恢复：enabled 开关、retryMs 非最小化后台页截图超时后的重试间隔（毫秒）。没注入就按旧行为 */
+    public void setHiddenShotRecoverSuppliers(BooleanSupplier enabled, IntSupplier retryMs) {
+        if (enabled != null) hiddenShotRecoverEnabled = enabled;
+        if (retryMs != null) hiddenRetryMs = retryMs;
+    }
+
+    /** 2.4.46 主窗口最小化时挂起观看（面板接 Stage 的 iconified）；没注入就不挂起 */
+    public void setViewerSuspendedSupplier(BooleanSupplier supplier) {
+        if (supplier != null) viewerSuspended = supplier;
+    }
+
+    /** 页面看不见时兜底截图的重试间隔：最小化恒 15 秒（旧契约不变）；开关没开恒 15 秒；否则取配置值夹在 1500..15000 */
+    long hiddenRetryAfterMs(State state) { return hiddenRetryAfterMs(state.minimized); }
+
+    long hiddenRetryAfterMs(boolean minimized) {
+        if (minimized) return HIDDEN_RETRY_MS;
+        if (!hiddenShotRecoverEnabled.getAsBoolean()) return HIDDEN_RETRY_MS;
+        long v = hiddenRetryMs.getAsInt();
+        if (v < 1500L) return 1500L;
+        if (v > HIDDEN_RETRY_MS) return HIDDEN_RETRY_MS;
+        return v;
+    }
+
+    /** 兜底截图的参数：看得见的页面、最小化、或开关没开时就是原来那两个；只有非最小化的后台页且开关开着才用快速截图参数，
+     *  上一次截图失败后的那一次（连续失败次数为奇数）再换成不走合成器的取图方式 */
+    JsonObject buildIdleShotParams(State state, boolean off) {
+        return buildIdleShotParams(state.minimized, off, state.shotFailStreak);
+    }
+
+    JsonObject buildIdleShotParams(boolean minimized, boolean off, int shotFailStreak) {
+        JsonObject shot = legacyShotParams();
+        if (!off || minimized || !hiddenShotRecoverEnabled.getAsBoolean()) return shot;
+        shot.addProperty("captureBeyondViewport", false);
+        shot.addProperty("optimizeForSpeed", true);
+        if (shotFailStreak > 0 && shotFailStreak % 2 == 1) shot.addProperty("fromSurface", false);
+        return shot;
+    }
+
+    private static JsonObject legacyShotParams() {
+        JsonObject shot = new JsonObject();
+        shot.addProperty("format", "jpeg");
+        shot.addProperty("quality", SHOT_QUALITY);
+        return shot;
+    }
+
+    /** Chrome 不认这组参数时的报错（Invalid parameters / -32602 / Unknown parameter） */
+    static boolean isCdpParamRejected(Throwable failure) {
+        String message = failure == null ? null : failure.getMessage();
+        if (message == null) return false;
+        return message.contains("Invalid parameters") || message.contains("-32602") || message.contains("Unknown parameter");
+    }
+
+    /** 发一条兜底截图命令：页面看不见时用短超时（旧版 Chrome 上这种截图可能一直不回来）；
+     *  只有非最小化的后台页、而且 Chrome 明确不认这组参数时返回 null，由调用方决定要不要用原来的参数补发 */
+    private JsonObject capture(CdpClient link, String sessionId, JsonObject shot, boolean off, boolean mayFallBack) throws IOException {
+        try {
+            return off ? link.command(sessionId, "Page.captureScreenshot", shot, PROBE_TIMEOUT_MS)
+                    : link.command(sessionId, "Page.captureScreenshot", shot);
+        } catch (IOException | RuntimeException shotFailed) {
+            if (mayFallBack && isCdpParamRejected(shotFailed)) return null;
+            throw shotFailed;
+        }
     }
     /** 被单帧字节预算跳过的帧数（累计）：测试和诊断读 */
     public long framesSkippedByByteBudget() { return skippedByByteBudget.get(); }
@@ -443,7 +514,7 @@ public final class BrowserMirror implements AutoCloseable {
                     } else if (showRequested) {
                         showRequested = false;
                         showWindow(mine, sessionId, targetId, state);
-                    } else if (screencast && now - lastFrameAt >= IDLE_MS) {
+                    } else if (screencast && !viewerSuspended.getAsBoolean() && now - lastFrameAt >= IDLE_MS) {
                         // 兜底：画面停了两秒（页面不动 / 窗口最小化 / 被遮挡）——先查清楚为什么，再定时抓一张
                         idle(mine, sessionId, targetId, state);
                     } else if (stall != Stall.NONE) {
@@ -595,16 +666,19 @@ public final class BrowserMirror implements AutoCloseable {
         setStall(because);
         if (because != Stall.NONE) {
             report(stallText(state), false);
-            if (now - state.hungAt < HIDDEN_RETRY_MS) return;   // 旧版 Chrome 上这种截图一直不回来：隔一阵再试一次
+            if (now - state.hungAt < hiddenRetryAfterMs(state)) return;   // 旧版 Chrome 上这种截图一直不回来：隔一阵再试一次（非最小化后台页按配置，默认 4 秒）
         }
         if (now - state.lastPollAt < POLL_MS) return;
         state.lastPollAt = now;
         try {
-            JsonObject shot = new JsonObject();
-            shot.addProperty("format", "jpeg");
-            shot.addProperty("quality", SHOT_QUALITY);
-            deliver(link, sessionId, off ? link.command(sessionId, "Page.captureScreenshot", shot, PROBE_TIMEOUT_MS)
-                    : link.command(sessionId, "Page.captureScreenshot", shot), false);
+            boolean recover = off && !state.minimized && hiddenShotRecoverEnabled.getAsBoolean();
+            JsonObject shot = buildIdleShotParams(state, off);
+            JsonObject picture = capture(link, sessionId, shot, off, recover);
+            if (picture == null) {   // 非最小化的后台页，这台 Chrome 不认快速截图参数：立刻用原来的参数补发一次
+                state.shotFailStreak = 0;
+                picture = capture(link, sessionId, legacyShotParams(), off, false);
+            }
+            deliver(link, sessionId, picture, false);
             // 不动 lastFrameAt：截图不算「画面回来了」，下一张只按 POLL_MS 的间隔来；真有推流帧到了它自己会把 lastFrameAt 推上去
             if (off) {
                 state.hungAt = 0;
@@ -613,9 +687,11 @@ public final class BrowserMirror implements AutoCloseable {
             } else {
                 report("已连接", true);
             }
+            state.shotFailStreak = 0;
         } catch (IOException | RuntimeException shotFailed) {
             if (off) {
                 state.hungAt = now;
+                state.shotFailStreak++;
                 setStall(state.minimized ? Stall.MINIMIZED : Stall.HIDDEN);
                 report(stallText(state), false);
             } else {
@@ -792,10 +868,13 @@ public final class BrowserMirror implements AutoCloseable {
                 from.notify(sid, "Page.screencastFrameAck", ack);
                 diagnostics.recordAck();
             }
+            // 2.4.46 主窗口最小化时挂起观看：回执照发、lastFrameAt 照常更新（连接不断），画面不交给面板
+            if (viewerSuspended.getAsBoolean()) return;
             // 到得太密：回执照发（不让 Chrome 停下来），这一帧不交给面板
             int lim = appliedMaxFps;
             if (lim > 0 && lastFrameAt - lastDeliveredAt < 1000L / lim) { diagnostics.recordDroppedByLimit(); return; }
         }
+        if (!pushed && viewerSuspended.getAsBoolean()) return;   // 兜底截图：挂起期间已经抓到的那一张也不交（idle 那边不再发新的）
         String data = text(params, "data");
         if (data.isEmpty()) return;
         byte[] jpeg;

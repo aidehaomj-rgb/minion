@@ -117,8 +117,13 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     /** 页签下拉里的一项 */
     static final class TabItem {
         final String targetId, title, url;
-        TabItem(String targetId, String title, String url) { this.targetId = targetId; this.title = title; this.url = url; }
-        @Override public String toString() { return (title.isEmpty() ? "(无标题)" : title) + " — " + url; }
+        /** 2.4.46 这张页签的租约属于谁：当前对话 / 子任务 / 其它对话（空串 = 没有租约，不标） */
+        final String ownerTag;
+        TabItem(String targetId, String title, String url) { this(targetId, title, url, ""); }
+        TabItem(String targetId, String title, String url, String ownerTag) {
+            this.targetId = targetId; this.title = title; this.url = url; this.ownerTag = ownerTag == null ? "" : ownerTag;
+        }
+        @Override public String toString() { return ownerTag + (title.isEmpty() ? "(无标题)" : title) + " — " + url; }
     }
 
     /** 按钮的结果在状态行上至少停这么久（不被轮询到的「等待用户」顶掉：报错要来得及看） */
@@ -220,6 +225,13 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
      *  （句柄后来换过页，线索就过期）。镜像线程和界面线程都会写，各自整串替换；读取只看 volatile */
     private volatile String followHint = "", hintOwnTarget = "";
     private volatile String lastObservedTarget = "";
+    /** 2.4.46 面板所在的窗口是个 Stage 且被最小化：观看挂起（只在 browser.mirrorViewerSuspendedEnabled 开着时才会是 true） */
+    private volatile boolean stageIconifiedViewerSuspended;
+    private javafx.stage.Window watchedWindow;
+    private final javafx.beans.value.ChangeListener<Boolean> viewerIconified = (observable, was, is) -> refreshViewerSuspended(is);
+    private final javafx.beans.value.ChangeListener<javafx.stage.Window> viewerWindow = (observable, was, is) -> watchViewerStage(is);
+    /** 占位文字的默认值（没有画面 / 没启动浏览器时） */
+    private static final String DEFAULT_PLACEHOLDER = "还没有画面。\n浏览器插件启用后，模型第一次用浏览器工具时 Chrome 会自动启动；\n也可以在 设置 → 插件与工具 → 浏览器操作 里点「启动浏览器」。";
     /** 模型（这个会话家族）此刻在操作的页签：镜像线程每次解析时更新；手动查看时状态行和光标规则据此提示 */
     private volatile String modelTargetId = "";
     /** 跟着 / 看着的那个页签在 Chrome 里已经找不到了 */
@@ -338,6 +350,11 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
                 m.setByteBudgetSuppliers(() -> { BrowserManager manager = managers.get(); return manager != null && manager.config().mirrorByteBudgetEnabled; },
                         () -> { BrowserManager manager = managers.get(); return manager == null ? 0 : manager.config().mirrorFrameByteBudget; },
                         () -> { BrowserManager manager = managers.get(); return manager == null ? 0L : manager.config().mirrorByteBudgetIntervalMs; });
+                // 2.4.46 后台页兜底截图恢复与观看挂起：config.properties 的 browser.mirrorHiddenShotRecoverEnabled / mirrorHiddenRetryMs /
+                // mirrorViewerSuspendedEnabled，每次用到时现读
+                m.setHiddenShotRecoverSuppliers(
+                        () -> { com.minion.core.config.Config c = MinionApp.config(); return c == null || c.browserMirrorHiddenShotRecoverEnabled(); },
+                        () -> { com.minion.core.config.Config c = MinionApp.config(); return c == null ? 4000 : c.browserMirrorHiddenRetryMs(); });
                 return m; });
     }
 
@@ -364,7 +381,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         getStyleClass().add("workspace-browser");
         status.getStyleClass().add("artifact-meta");
         status.setMaxWidth(Double.MAX_VALUE);
-        placeholder.setText("还没有画面。\n浏览器插件启用后，模型第一次用浏览器工具时 Chrome 会自动启动；\n也可以在 设置 → 插件与工具 → 浏览器操作 里点「启动浏览器」。");
+        placeholder.setText(DEFAULT_PLACEHOLDER);
         placeholder.setWrapText(true);
         placeholder.setTextAlignment(TextAlignment.CENTER);
         view.setPreserveRatio(true);
@@ -397,6 +414,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             }
             if (newScene != null && pickToggle.isSelected()) installPickEscFilter();
         });
+        installViewerStageListener();
         agentCursor = new AgentCursorOverlay();
         stage.getChildren().add(agentCursor.view());   // 子列表最后 = 面板内部最顶层；mouseTransparent 不挡用户鼠标
         agentCursor.view().setVisible(false);
@@ -561,6 +579,13 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         boolean changed = !java.util.Objects.equals(this.sessionId, nextId);
         this.sessionId = nextId;
         if (changed) clearDisplayChoice();
+        if (changed && leaseFollowConfigOn()) {   // 2.4.46 换了对话：上一个对话的残帧不留在这块画面上
+            pendingFrame = null;
+            view.setImage(null);
+            frameCssWidth = 0;
+            frameCssHeight = 0;
+            placeholder.setText("正在接入当前对话的浏览器页签…");
+        }
         if (pickToggle.isSelected()) exitPickMode();
         BrowserMirror current = mirror;
         if (current != null) current.poke();
@@ -875,6 +900,8 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         if (current != null && current.running()) { current.poke(); return; }
         BrowserMirror fresh = mirrors.create(source(), listener(), maxFps.get());
         mirror = fresh;
+        // 2.4.46 观看挂起：面板所在的窗口最小化了就挂起（browser.mirrorViewerSuspendedEnabled 关着时不挂起），每次用到时现读
+        fresh.setViewerSuspendedSupplier(() -> stageIconifiedViewerSuspended && viewerSuspendedSwitchOn());
         fresh.start();
     }
 
@@ -974,6 +1001,12 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
             if (corroborated != null && hint.equals(corroborated.trim())) return hint;
         }
         String family = m.familyActiveTargetId(sid, sid);
+        if (leaseFollowConfigOn()) {   // 2.4.46 租约优先：本会话正在用的页签，其次家族里最近在用的；都没有才走原来的回退链
+            String ownLease = m.leasedMirrorTargetId(sid);
+            if (ownLease != null && !ownLease.trim().isEmpty()) return ownLease.trim();
+            String familyLease = m.familyRecentLeasedTargetId(sid);
+            if (familyLease != null && !familyLease.trim().isEmpty()) return familyLease.trim();
+        }
         if (family != null && !family.trim().isEmpty()) return family.trim();
         String legacy = m.mirrorTargetId(sid);
         return legacy == null ? "" : legacy.trim();
@@ -1051,6 +1084,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
                         if (displayMode == DisplayMode.MANUAL_LOCKED) refreshCursorRule();
                     }
                     selectTab(targetId);
+                    syncAddressFromViewedTab();
                 });
             }
             @Override public void picked(final BrowserPick pick, final String error) {
@@ -1092,8 +1126,14 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
                     final BufferedImage image = ImageIO.read(new ByteArrayInputStream(frame.jpeg));
                     if (image != null) Platform.runLater(() -> {
                         if (!shown || closed) return;
-                        frameCssWidth = shownFrame.cssWidth > 0 ? shownFrame.cssWidth : image.getWidth();
-                        frameCssHeight = shownFrame.cssHeight > 0 ? shownFrame.cssHeight : image.getHeight();
+                        if (shownFrame.cssWidth > 0 && shownFrame.cssHeight > 0) {
+                            frameCssWidth = shownFrame.cssWidth;   // 推流帧带着页面的 CSS 视口尺寸：以它为准
+                            frameCssHeight = shownFrame.cssHeight;
+                        } else if (!hiddenShotRecoverConfigOn() || frameCssWidth <= 0 || frameCssHeight <= 0) {
+                            // 兜底截图没有 CSS 尺寸：以前一律按截图的像素算。2.4.46 开着时，已经知道页面视口多大就不被截图冲掉，光标坐标映射不抖
+                            frameCssWidth = image.getWidth();
+                            frameCssHeight = image.getHeight();
+                        }
                         view.setImage(javafx.embed.swing.SwingFXUtils.toFXImage(image, null));
                         if (shownFrame.mirror != null) shownFrame.mirror.diagnostics().recordUiDisplayed(System.currentTimeMillis());
                     });
@@ -1455,6 +1495,11 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
      */
     private void render() {
         if (closed) return;
+        // 2.4.46 换对话时占位写的是「正在接入…」：画面来了，或者确定浏览器还没启动，就换回默认的那段（只动占位文字，不碰状态行）
+        if (leaseFollowConfigOn()) {
+            boolean noBrowserYet = mirrorStatus != null && (mirrorStatus.contains("未启动") || mirrorStatus.contains("没有可以显示的页签"));
+            if (view.getImage() != null || noBrowserYet) placeholder.setText(DEFAULT_PLACEHOLDER);
+        }
         boolean offerFollow = displayMode == DisplayMode.MANUAL_LOCKED || targetGone;
         followButton.setVisible(offerFollow);
         followButton.setManaged(offerFollow);
@@ -1929,11 +1974,89 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
     private void applyTabRows(TabSummaryCache.Snapshot snapshot) {
         if (snapshot == null || !snapshot.available()) return;
         List<TabItem> items = new ArrayList<TabItem>();
-        for (String[] row : snapshot.rows()) items.add(new TabItem(row[0], row[1], row[2]));
-        if (sameItems(tabs.getItems(), items)) return;
+        for (String[] row : snapshot.rows()) items.add(new TabItem(row[0], row[1], row[2], ownerTagOf(row[0])));
+        if (sameItems(tabs.getItems(), items)) { syncAddressFromViewedTab(); return; }
         tabs.setItems(FXCollections.observableArrayList(items));
-        if (items.isEmpty()) return;
+        if (items.isEmpty()) { syncAddressFromViewedTab(); return; }
         selectTab(!currentTargetId.isEmpty() ? currentTargetId : displayTargetId == null ? "" : displayTargetId);
+        syncAddressFromViewedTab();
+    }
+
+    /** 2.4.46 这张页签的租约属于谁：当前对话 / 子任务 / 其它对话。只读租约表，不连 Chrome；没有租约或开关关着就是空串 */
+    private String ownerTagOf(String targetId) {
+        if (!leaseFollowConfigOn()) return "";
+        BrowserManager m = managers.get();
+        String owner = m == null ? null : m.leaseOwnerOfTarget(targetId);
+        if (owner == null || owner.trim().isEmpty()) return "";
+        owner = owner.trim();
+        String sid = sessionId == null ? "" : sessionId;
+        if (!sid.isEmpty() && owner.equals(sid)) return "[当前对话] ";
+        if (!sid.isEmpty() && owner.startsWith(sid + "-agent-")) return "[子任务] ";
+        return "[其它对话] ";
+    }
+
+    /** 2.4.46 地址栏跟着当前观看的页签走（browser.mirrorLeaseFollowEnabled）。用户正在地址框里打字时不覆盖；只读内存里已知的页签地址，不连 Chrome */
+    private void syncAddressFromViewedTab() {
+        if (!leaseFollowConfigOn() || address.isFocused()) return;
+        String tid = currentTargetId != null && !currentTargetId.isEmpty() ? currentTargetId : (displayTargetId == null ? "" : displayTargetId);
+        if (tid.isEmpty()) return;
+        String url = null;
+        for (TabItem item : tabs.getItems()) {
+            if (item != null && tid.equals(item.targetId)) { url = item.url; break; }
+        }
+        if (url == null || url.isEmpty()) {
+            BrowserManager m = managers.get();
+            url = m == null ? null : m.knownTabUrl(tid);   // 只读内存，不连 Chrome
+        }
+        if (url != null && !url.isEmpty() && !url.equals(address.getText())) address.setText(url);
+    }
+
+    /** 2.4.46 观看是否跟着租约走（browser.mirrorLeaseFollowEnabled，默认开；没有配置时按开） */
+    private static boolean leaseFollowConfigOn() {
+        com.minion.core.config.Config c = MinionApp.config();
+        return c == null || c.browserMirrorLeaseFollowEnabled();
+    }
+
+    /** 2.4.46 后台页兜底截图恢复的开关（browser.mirrorHiddenShotRecoverEnabled，默认开；没有配置时按开） */
+    private static boolean hiddenShotRecoverConfigOn() {
+        com.minion.core.config.Config c = MinionApp.config();
+        return c == null || c.browserMirrorHiddenShotRecoverEnabled();
+    }
+
+    /** 2.4.46 主窗口最小化时挂起观看的开关（browser.mirrorViewerSuspendedEnabled，默认开；没有配置时按开） */
+    private static boolean viewerSuspendedSwitchOn() {
+        com.minion.core.config.Config c = MinionApp.config();
+        return c == null || c.browserMirrorViewerSuspendedEnabled();
+    }
+
+    /** 2.4.46 盯着面板所在的窗口：它是个 Stage 且被最小化时挂起观看。只认 Stage 的 iconified，不看窗口是否正在显示
+     *  （测试用的 JFXPanel 没有可见窗口，不会被误挂起）。场景换了窗口就把监听挪到新窗口上，旧的解掉 */
+    private void installViewerStageListener() {
+        sceneProperty().addListener((observable, oldScene, newScene) -> {
+            if (oldScene != null) oldScene.windowProperty().removeListener(viewerWindow);
+            if (newScene != null) newScene.windowProperty().addListener(viewerWindow);
+            watchViewerStage(newScene == null ? null : newScene.getWindow());
+        });
+    }
+
+    private void watchViewerStage(javafx.stage.Window window) {
+        javafx.stage.Window previous = watchedWindow;
+        if (previous == window) return;
+        watchedWindow = window;
+        if (previous instanceof javafx.stage.Stage) ((javafx.stage.Stage) previous).iconifiedProperty().removeListener(viewerIconified);
+        boolean iconified = false;
+        if (window instanceof javafx.stage.Stage) {
+            javafx.stage.Stage stage = (javafx.stage.Stage) window;
+            stage.iconifiedProperty().addListener(viewerIconified);
+            iconified = stage.isIconified();
+        }
+        refreshViewerSuspended(iconified);
+    }
+
+    private void refreshViewerSuspended(boolean iconified) {
+        boolean before = stageIconifiedViewerSuspended;
+        stageIconifiedViewerSuspended = iconified && viewerSuspendedSwitchOn();
+        if (before != stageIconifiedViewerSuspended) { BrowserMirror current = mirror; if (current != null) current.poke(); }
     }
 
     private static boolean sameItems(List<TabItem> a, List<TabItem> b) {
@@ -1941,7 +2064,7 @@ final class BrowserDockPane extends BorderPane implements AutoCloseable {
         for (int i = 0; i < a.size(); i++) {
             TabItem x = a.get(i), y = b.get(i);
             if (!java.util.Objects.equals(x.targetId, y.targetId) || !java.util.Objects.equals(x.title, y.title)
-                    || !java.util.Objects.equals(x.url, y.url)) return false;
+                    || !java.util.Objects.equals(x.url, y.url) || !java.util.Objects.equals(x.ownerTag, y.ownerTag)) return false;
         }
         return true;
     }

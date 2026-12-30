@@ -114,8 +114,13 @@ final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
             if(browserManager!=null&&browserManager.existingSession()!=null){
                 com.minion.core.tools.browser.BrowserTabHandle bound=browserManager.tabHandle(current.id);
                 String target=bound==null||!bound.bound()?"":bound.targetId();
+                // 2.4.46 browser.runtimeReceiptSessionScopeEnabled：只显示当前对话和它派出的子 Agent 那些页签的回执（别的对话的不混进来，
+                // 没有页签的杂项也不混显）；关着时走原来的过滤。只读内存里的租约和句柄，不连 Chrome
+                com.minion.core.config.Config scopeCfg=MinionApp.config();
+                boolean scopeOn=scopeCfg==null||scopeCfg.browserRuntimeReceiptSessionScopeEnabled();
+                java.util.Set<String> family=scopeOn?browserManager.familyTargetIds(current.id):java.util.Collections.<String>emptySet();
                 for(com.minion.core.tools.browser.BrowserReceiptThumbnails.Receipt receipt:browserManager.existingSession().receiptThumbnails().recent())
-                    if(target.isEmpty()||receipt.targetId.isEmpty()||target.equals(receipt.targetId))receiptList.add(receipt);
+                    if(receiptShown(receipt.targetId,target,scopeOn,family))receiptList.add(receipt);
             }
             try{
                 // W13：子任务现在也登记在运行任务账本里；同一个子 Agent 在上面 TaskState 行上信息更全、能 resume，账本里那行就不再重复列
@@ -142,6 +147,14 @@ final class WorkspaceRuntimePane extends BorderPane implements AutoCloseable {
                 receipts.setReceipts(receiptList);
             });
         });
+    }
+
+    /** 2.4.46 这条浏览器回执要不要在「运行」页显示。开关开：只显示落在当前对话家族页签上的（没有页签的杂项不显示）；
+     *  开关关：原来的规矩——这个会话没绑页签时全都显示，绑了就只显示绑的那一页的 */
+    static boolean receiptShown(String receiptTargetId,String boundTarget,boolean scopeOn,java.util.Set<String> family){
+        if(receiptTargetId==null)receiptTargetId="";
+        if(scopeOn)return !receiptTargetId.isEmpty()&&family!=null&&family.contains(receiptTargetId);
+        return boundTarget==null||boundTarget.isEmpty()||receiptTargetId.isEmpty()||boundTarget.equals(receiptTargetId);
     }
 
     private void selectById(String id){
