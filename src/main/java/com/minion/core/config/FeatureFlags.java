@@ -207,6 +207,9 @@ public final class FeatureFlags {
             // ===== 2026-12-30 组合 2 第二批：表单提交前预演（默认开启：确认卡显示字段预演，执行前核对页面未变） =====
             // 弹确认卡时现读配置，所以是「立即」
             {"evidence.formPreview.enabled", "true", "P2-2", "立即", false},
+            // ===== 2026-12-30 组合 2 第三批：/work 多对话任务总览（默认开启；只读，不自动接管浏览器） =====
+            // 每次执行 /work 时现读配置，所以是「立即」
+            {"work.queue.enabled", "true", "会话与存储", "立即", false},
             // ===== 2026-12-28 P2-3：跨工具诊断 ring buffer（默认关闭，只存工具名 / 耗时 / 成败 / 错误码 / 会话哈希） =====
             // 开关每次工具调用、每次 metrics-export 时现读，所以是「立即」；容量在新建会话装配工具时读，所以是「新会话」
             {"diagnostic.ring.enabled", "false", "P2-3", "立即", false},

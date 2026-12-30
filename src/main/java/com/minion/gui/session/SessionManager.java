@@ -293,6 +293,7 @@ public class SessionManager {
                 .stats(this::statsText)
                 .doctor(this::doctorText)
                 .lspDoctor(() -> com.minion.core.tools.dev.LspServerCatalog.doctorReport(config))
+                .workQueue(this::workQueueCommand)
                 .plugin(this::pluginCommand)
                 .ide(this::ideCommand)
                 .computer(this::computerCommand)
@@ -1181,6 +1182,134 @@ public class SessionManager {
     public void applyModelChanged() { runtimeConfigurer.applyModelChanged(); }
 
     public List<SessionHandle> sessions() { return sessionQueries.sessions(); }
+
+    // ==================== /work 多对话任务总览（2.4.46 组合 2 第三批） ====================
+
+    /**
+     * {@code /work} 的入口：只读列出各对话的状态。除了用户明确输入的 {@code open <序号>}（走现成的后台导航打开那个对话）之外，
+     * 这里不做任何写动作：不接管浏览器、不释放租约、不暂停对话。列状态时不启动浏览器、不加载没打开过的对话
+     * （未加载的对话只读句柄上的标题和列表摘要，不调 ensureLoaded）。
+     */
+    String workQueueCommand(String argument) {
+        if (!config.workQueueEnabled()) return WorkQueueView.DISABLED;
+        try {
+            String trimmed = argument == null ? "" : argument.trim();
+            String[] parts = trimmed.isEmpty() ? new String[0] : trimmed.split("\\s+");
+            if (parts.length == 0 || (parts.length == 1 && "list".equalsIgnoreCase(parts[0]))) return workQueueList();
+            if (parts.length == 2 && ("show".equalsIgnoreCase(parts[0]) || "open".equalsIgnoreCase(parts[0]))) {
+                List<WorkQueueView.Row> rows = workQueueRows();
+                int index = WorkQueueView.parseIndex(parts[1]);
+                if (index < 1) return WorkQueueView.USAGE;
+                if (index > rows.size()) return WorkQueueView.outOfRange(rows.size());
+                WorkQueueView.Row row = rows.get(index - 1);
+                SessionHandle h = workQueueHandle(row.sessionId);
+                if ("show".equalsIgnoreCase(parts[0]))
+                    return WorkQueueView.renderDetail(row, h == null ? new ArrayList<String>() : workQueueDetail(row, h), rows.size());
+                if (h == null || h.deleted) return "这个对话已经不在了，请输入 /work 刷新列表";
+                openSessionAcrossProjects(h, null);
+                return "正在打开对话「" + WorkQueueView.clip(row.title, WorkQueueView.MAX_TITLE) + "」（未改变任何页签租约）";
+            }
+            return WorkQueueView.USAGE;
+        } catch (RuntimeException failed) {
+            return "多对话任务总览读取失败：" + WorkQueueView.clip(failed.getMessage(), WorkQueueView.MAX_SUMMARY);
+        }
+    }
+
+    private String workQueueList() {
+        List<WorkQueueView.Row> rows = workQueueRows();
+        int leases = 0, unmapped = 0;
+        for (WorkQueueView.Row row : rows) leases += row.leaseCount;
+        for (com.minion.core.tools.browser.TabLeaseRegistry.Lease lease : workQueueLeases()) if (workQueueHandle(lease.ownerKey) == null) unmapped++;
+        return WorkQueueView.renderList(rows, rows.size(), leases + unmapped, unmapped, browserSessionExists(), currentSession == null ? null : currentSession.id);
+    }
+
+    /** 浏览器会话已经建出来了才取它；没建过就是 null，这里绝不调会启动浏览器的那个 session() */
+    private com.minion.core.tools.browser.BrowserSession existingBrowserSession() {
+        com.minion.core.tools.plugin.BrowserManager browsers = plugins == null ? null : plugins.browserManager();
+        return browsers == null ? null : browsers.existingSession();
+    }
+
+    private boolean browserSessionExists() { return existingBrowserSession() != null; }
+
+    /** 现有页签租约的只读快照；浏览器没建过就是空表 */
+    private List<com.minion.core.tools.browser.TabLeaseRegistry.Lease> workQueueLeases() {
+        com.minion.core.tools.browser.BrowserSession browser = existingBrowserSession();
+        return browser == null ? Collections.<com.minion.core.tools.browser.TabLeaseRegistry.Lease>emptyList() : browser.leases().snapshot();
+    }
+
+    /** 按 id 找句柄（已删除的不算）；找不到返回 null */
+    private SessionHandle workQueueHandle(String sessionId) {
+        if (sessionId == null) return null;
+        for (SessionHandle h : new ArrayList<SessionHandle>(allSessions()))
+            if (sessionId.equals(h.id) && !h.deleted) return h;
+        return null;
+    }
+
+    /**
+     * 读一遍各对话的状态并排好序。只读内存里的字段：句柄上的 volatile 字段、「等待人工」信号的内存快照、租约表的快照。
+     * 租约的持有方就是对话号（{@code BrowserTabHandle.own(sessionId)}），对不上任何对话的持有方不猜归属，留给列表底部汇总。
+     */
+    private List<WorkQueueView.Row> workQueueRows() {
+        List<SessionHandle> handles = new ArrayList<SessionHandle>(allSessions());
+        Map<String, List<WorkQueueView.Need>> needs = new HashMap<String, List<WorkQueueView.Need>>();
+        for (com.minion.gui.NeedsYouModel.Signal signal : com.minion.gui.NeedsYouCollector.collect(this)) {
+            if (signal == null || signal.sessionId == null || signal.kind == null) continue;
+            List<WorkQueueView.Need> list = needs.get(signal.sessionId);
+            if (list == null) { list = new ArrayList<WorkQueueView.Need>(); needs.put(signal.sessionId, list); }
+            list.add(new WorkQueueView.Need(signal.kind.label, signal.count,
+                    WorkQueueView.clip(WorkQueueView.safeHosts(signal.detail), WorkQueueView.MAX_SUMMARY), signal.kind.urgent));
+        }
+        Map<String, Integer> leaseCounts = new HashMap<String, Integer>();
+        Map<String, List<String>> leaseTargets = new HashMap<String, List<String>>();
+        for (com.minion.core.tools.browser.TabLeaseRegistry.Lease lease : workQueueLeases()) {
+            if (lease == null || lease.ownerKey == null) continue;
+            Integer count = leaseCounts.get(lease.ownerKey);
+            leaseCounts.put(lease.ownerKey, count == null ? 1 : count + 1);
+            List<String> targets = leaseTargets.get(lease.ownerKey);
+            if (targets == null) { targets = new ArrayList<String>(); leaseTargets.put(lease.ownerKey, targets); }
+            targets.add(WorkQueueView.shortTarget(lease.targetId));
+        }
+        List<WorkQueueView.Row> rows = new ArrayList<WorkQueueView.Row>();
+        for (SessionHandle h : handles) {
+            if (h == null || h.deleted || h.id == null) continue;
+            String title = h.title == null || h.title.trim().isEmpty() ? h.preview() : h.title;
+            Integer leased = leaseCounts.get(h.id);
+            rows.add(new WorkQueueView.Row(h.id, h.workspaceName,
+                    WorkQueueView.clip(WorkQueueView.safeHosts(title), WorkQueueView.MAX_TITLE),
+                    h.running, h.isLoaded(),
+                    h.session == null || h.session.taskState == null || h.session.taskState.status == null ? "" : h.session.taskState.status,
+                    needs.get(h.id), leased == null ? 0 : leased, leaseTargets.get(h.id),
+                    WorkQueueView.artifactName(h.lastArtifactPath), h.completionUnread));
+        }
+        return WorkQueueView.sort(rows);
+    }
+
+    /** 详情里按这个对话现读的几行：摘要、等待明细、租约、成果、最近一条消息。未加载的对话不读消息 */
+    private List<String> workQueueDetail(WorkQueueView.Row row, SessionHandle h) {
+        List<String> out = new ArrayList<String>();
+        out.add("摘要：" + WorkQueueView.clip(WorkQueueView.safeHosts(h.preview()), WorkQueueView.MAX_SUMMARY));
+        for (WorkQueueView.Need need : row.needs) {
+            String line = "等待人工：" + need.label + (need.count > 1 ? "×" + need.count : "");
+            out.add(need.detail.isEmpty() ? line : line + " — " + need.detail);
+        }
+        out.add(row.leaseCount == 0 ? "租约页签：无" : "租约页签：" + String.join("、", row.leaseTargets));
+        out.add("成果：" + (row.artifactHint == null ? "暂无" : WorkQueueView.clip(row.artifactHint, WorkQueueView.MAX_SUMMARY)));
+        if (h.isLoaded() && h.session != null) {
+            List<Message> messages = h.session.messagesSnapshot();
+            for (int i = messages.size() - 1; i >= 0; i--) {
+                Message m = messages.get(i);
+                boolean user = m.role == Message.Role.USER;
+                if (!user && m.role != Message.Role.ASSISTANT) continue;
+                // 只看真正的人和模型说过的话：任务控制、历史回顾、压缩摘要、技能正文这些合成消息不算
+                if (m.origin != null && m.origin != Message.Origin.REAL_USER) continue;
+                String text = WorkQueueView.clip(WorkQueueView.safeHosts(m.content), WorkQueueView.MAX_MESSAGE);
+                if (text.isEmpty()) continue;
+                out.add("最近消息（" + (user ? "用户" : "助手") + "）：" + text);
+                break;
+            }
+        }
+        return out;
+    }
 
     /** 所有工作空间里的会话句柄快照（跨项目 Needs You 聚合用；只读，可在后台线程调用） */
     public List<SessionHandle> allSessions() {

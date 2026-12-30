@@ -174,6 +174,15 @@ public class CommandDispatcher {
         return this;
     }
 
+    /** /work（2.4.46 组合 2 第三批）：多对话任务只读总览。参数是命令后面的原文；返回 null = 没接线。 */
+    private static final String WORK_UNWIRED = "多对话任务总览：当前环境没有接线的会话，/work 在图形界面的会话里查看";
+    private volatile java.util.function.Function<String, String> workQueue = argument -> null;
+
+    public CommandDispatcher workQueue(java.util.function.Function<String, String> handler) {
+        this.workQueue = handler == null ? argument -> null : handler;
+        return this;
+    }
+
     public CommandDispatcher plugin(java.util.function.Function<String[], String> handler) {
         this.plugin = handler;
         return this;
@@ -356,6 +365,7 @@ public class CommandDispatcher {
         if ("/branch".equals(cmd) || "/fork".equals(cmd) || "/分叉".equals(cmd)) return branchText();
         if ("/btw".equals(cmd) || "/旁支".equals(cmd)) return btwText(h, input, parts);
         if ("/handoff".equals(cmd)) return handoffText(h);
+        if ("/work".equals(cmd) || "/任务".equals(cmd) || "/任务队列".equals(cmd)) return workQueueText(arguments(input));
         if ("/insights".equals(cmd) || "/洞察".equals(cmd)) return "Insights 属 prompt 命令（分析历史会话）；请直接发送分析请求";
         if ("/mcp".equals(cmd)) return mcpStatusText(parts);
         if ("/security-review".equals(cmd) || "/安全审查".equals(cmd)) return armMode(h, ExecutionMode.REVIEW);
@@ -604,6 +614,13 @@ public class CommandDispatcher {
         return answer != null ? answer : HANDOFF_UNWIRED;
     }
 
+    /** /work（2.4.46 组合 2 第三批）：接了线就把命令后面的参数交给会话层；没接线（无界面 / 测试）时给一句固定提示。 */
+    private String workQueueText(String argument) {
+        java.util.function.Function<String, String> handler = workQueue;
+        String answer = handler == null ? null : handler.apply(argument);
+        return answer != null ? answer : WORK_UNWIRED;
+    }
+
     private String commitText(String[] parts) {
         return "Git 提交：请使用 Git 工具（stage → commit）\n"
                 + "归因（attribution.commit 默认 true）自动追加 Generated with Minion + Co-Authored-By";
@@ -649,6 +666,7 @@ public class CommandDispatcher {
                 + "/effort [low|medium|high|xhigh|max|inherit]  本会话推理力度：下一轮请求生效；不带参数 = 查看当前生效档位\n"
                 + "/diagnostics [export]  运行环境诊断/导出报告\n"
                 + "/handoff         查看模型切换账本：路由与额度降级开关、白名单、切换上限、每一次自动切换的记录\n"
+                + "/work [list|show <序号>|open <序号>]  多对话任务总览：list 列出各对话状态，show <序号> 看一个对话的详情，open <序号> 打开它（只读，不自动接管浏览器）\n"
                 + "/logs [行数|export|metrics|metrics-export]  查看/导出脱敏日志与本地指标\n"
                 + "/update          检查离线更新包与备份\n"
                 + "/checkpoints     查看文件修改检查点\n"
