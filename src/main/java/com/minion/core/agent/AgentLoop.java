@@ -318,6 +318,12 @@ public class AgentLoop {
     boolean batchProtocolRejected;
     private long policyObservedAt;
     private volatile String pendingEditDiagnostics;
+    /** 编辑成功后要不要向已在运行的 LSP server 要新版本诊断：LSP 总开关和编辑诊断开关都打开才做。出厂 lsp.enabled=false，
+     *  这里恒为 false，编辑后的行为与接线前逐字一致 */
+    private boolean lspEditDiagnosticsEnabled(){
+        com.minion.core.config.Config config=confirmGate==null?null:confirmGate.config();
+        return config!=null&&config.lspEnabled()&&config.lspEditDiagnosticsEnabled();
+    }
     java.util.function.Supplier<com.minion.core.llm.ModelCapabilityProfile> toolProfileSupplier;
     public void setToolProfileSupplier(java.util.function.Supplier<com.minion.core.llm.ModelCapabilityProfile> supplier) { toolExecutor.setToolProfileSupplier(supplier); }
     com.minion.core.llm.ModelCapabilityProfile currentToolProfile() { return toolExecutor.currentToolProfile(); }
@@ -1931,6 +1937,10 @@ public class AgentLoop {
                             if(lsp instanceof com.minion.core.tools.dev.LspTool){
                                 // Cached publishDiagnostics predates this edit; never inject it as current proof.
                                 ((com.minion.core.tools.dev.LspTool)lsp).invalidate(path.toString());
+                                if(lspEditDiagnosticsEnabled()){
+                                    String lspDiag=((com.minion.core.tools.dev.LspTool)lsp).diagnosticsAfterEdit(path);
+                                    if(lspDiag!=null&&!lspDiag.isEmpty())editDiagnostics.add(lspDiag);
+                                }
                             }
                         }catch(RuntimeException ignored){ }
                     }

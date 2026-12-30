@@ -166,6 +166,14 @@ public class CommandDispatcher {
         return this;
     }
 
+    /** /doctor lsp：LSP 服务器配置与本机候选的只读报告；未接线时命令返回不可用提示 */
+    private volatile java.util.function.Supplier<String> lspDoctor = () -> null;
+
+    public CommandDispatcher lspDoctor(java.util.function.Supplier<String> supplier) {
+        this.lspDoctor = supplier == null ? () -> null : supplier;
+        return this;
+    }
+
     public CommandDispatcher plugin(java.util.function.Function<String[], String> handler) {
         this.plugin = handler;
         return this;
@@ -320,6 +328,10 @@ public class CommandDispatcher {
             return result == null ? "插件管理未接线" : result;
         }
         if ("/doctor".equals(cmd) || "/诊断环境".equals(cmd)) {
+            if (parts.length > 1 && "lsp".equalsIgnoreCase(parts[1].trim())) {
+                String report = lspDoctor.get();
+                return report == null ? "/doctor lsp 不可用（LSP 诊断源未接线）" : report;
+            }
             String text = doctor == null ? null : doctor.get();
             return text == null ? "/doctor 不可用（诊断源未接线）" : text;
         }

@@ -86,6 +86,9 @@ public final class FeatureFlags {
             {"checkpoint.messageLevel", "true", "9.2", "新会话", false},
             {"session.cleanupPeriodDays", "0", "9.1", "重启", false},
             {"lsp.enabled", "false", "3.1", "重启", false},
+            // ===== 2026-12-30 组合 3 第二批：编辑成功后向已在运行的 LSP server 要新版本诊断（每次编辑后现读，所以是「立即」） =====
+            // 默认 true，但只在 lsp.enabled=true 且该语言的 server 已在会话里运行时才生效；关掉后编辑后只有离线语法诊断
+            {"lsp.editDiagnostics.enabled", "true", "3.1", "立即", false},
             {"ide.bridge.enabled", "false", "12.3", "重启", false},
             {"tools.monitor.enabled", "false", "3.2", "下一轮", false},
             {"tools.webfetch.intranet.enabled", "false", "3.9", "下一轮", false},

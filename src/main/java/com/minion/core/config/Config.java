@@ -496,6 +496,9 @@ public class Config {
     /** v2.4 §3.1 LSP（lsp.enabled 默认 false 保守起步；Win7 x64 实机验收覆盖开启态） */
     public boolean lspEnabled() { return Boolean.parseBoolean(get("lsp.enabled", "false")); }
 
+    /** 组合 3 第二批：编辑成功后向已在运行的 LSP server 要新版本诊断（默认 true；lsp.enabled=false 时没有意义） */
+    public boolean lspEditDiagnosticsEnabled() { return Boolean.parseBoolean(get("lsp.editDiagnostics.enabled", "true")); }
+
     /** §3.1 LSP server 命令表（lsp.servers.<lang>=<command>；如 lsp.servers.python=pylsp） */
     public java.util.Map<String, String> lspServers() {
         java.util.Map<String, String> out = new java.util.LinkedHashMap<String, String>();

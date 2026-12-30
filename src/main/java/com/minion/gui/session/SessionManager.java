@@ -292,6 +292,7 @@ public class SessionManager {
         this.dispatcher = new CommandDispatcher().featureFlags(() -> featureFlags)
                 .stats(this::statsText)
                 .doctor(this::doctorText)
+                .lspDoctor(() -> com.minion.core.tools.dev.LspServerCatalog.doctorReport(config))
                 .plugin(this::pluginCommand)
                 .ide(this::ideCommand)
                 .computer(this::computerCommand)

@@ -170,6 +170,15 @@ public final class LspTool implements Tool {
     /** 最近的 publishDiagnostics（per filePath）——被动通道 */
     private final java.util.Map<String, JsonArray> cachedDiagnostics =
             new java.util.concurrent.ConcurrentHashMap<String, JsonArray>();
+    /** 每个路径收到过几次 publishDiagnostics（与 cachedDiagnostics 同一套路径 key）：编辑后诊断靠它分辨「这次的新诊断」和旧缓存 */
+    private final java.util.Map<String, Long> diagSeq =
+            new java.util.concurrent.ConcurrentHashMap<String, Long>();
+    /** 最近一次 publishDiagnostics 自带的文档版本号；服务端没带 version 的不放进来 */
+    private final java.util.Map<String, Integer> lastDiagVersion =
+            new java.util.concurrent.ConcurrentHashMap<String, Integer>();
+    private final Object diagLock = new Object();
+    /** 编辑后等新版本诊断的默认时限（毫秒） */
+    static final long EDIT_DIAG_TIMEOUT_MS = 2000L;
     /** 本会话里启动失败的 server（语言 → 原因）。失败的不再重试：以前握手失败不记，下一次调用又拉起一个、又白等一轮握手超时
      *  （能力补齐 WP9；开发说明的验收项「不会每次调用都重新拉起失败服务器并长时间空等」）。原因直达调用方，stderr 的那一段只进诊断日志 */
     private final java.util.Map<String, String> startupFailures =
@@ -224,6 +233,148 @@ public final class LspTool implements Tool {
     }
     public void invalidate(String filePath){
         if(filePath!=null)cachedDiagnostics.remove(Paths.get(filePath).toAbsolutePath().normalize().toString());
+    }
+
+    /** 编辑成功后取这份文件的新版本诊断（默认时限 {@link #EDIT_DIAG_TIMEOUT_MS}）；见 {@link #diagnosticsAfterEdit(Path, long)} */
+    public String diagnosticsAfterEdit(java.nio.file.Path file) {
+        return diagnosticsAfterEdit(file, EDIT_DIAG_TIMEOUT_MS);
+    }
+
+    /** 编辑成功后：把磁盘上的新内容同步给<b>已经在运行</b>的 server，等它针对新版本推来的诊断，格式化成给模型看的几行。
+     *  只用现成且健康的会话——不为诊断拉起 server、不走信任审批；拿不到新版本诊断就返回空串或一句「状态未确认」，
+     *  旧缓存不当作当前的证据。任何意外都不往外抛：编辑本身已经成功，诊断只是附带信息 */
+    public String diagnosticsAfterEdit(java.nio.file.Path file, long timeoutMs) {
+        try {
+            return waitForFreshDiagnostics(file, timeoutMs);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return "";
+        } catch (Exception failed) {   // 连接断了、文件读不了……都只是这一次没有诊断
+            DiagnosticLog.warn("lsp", "编辑后诊断没有取到（" + failed.getClass().getSimpleName() + "）: " + failed.getMessage());
+            return "";
+        }
+    }
+
+    private String waitForFreshDiagnostics(java.nio.file.Path file, long timeoutMs) throws Exception {
+        if (file == null || serverCommands.isEmpty()) return "";
+        String language = languageOf(file);
+        if (language == null || language.trim().isEmpty() || !serverCommands.containsKey(language)) return "";
+        LanguageSession session = sessions.get(language);
+        if (session == null || !session.healthy) return "";
+        java.nio.file.Path absolute = file.toAbsolutePath().normalize();
+        // 与 LSP 工具同一道边界：工作区外的文件、太大的文件不交给 server；读不了的文件只是跳过诊断
+        if (!PathsGuard.inside(workDir, absolute) || !Files.isRegularFile(absolute)
+                || Files.size(absolute) > MAX_DOCUMENT_BYTES) return "";
+        String text = TextFiles.decode(Files.readAllBytes(absolute)).text;
+        String uri = fileUri(absolute);
+        // 路径 key 按 dispatchNotification 的同一个换算得出（URI → 路径），两边才是同一个串
+        String pathKey = Paths.get(new java.net.URI(uri)).toAbsolutePath().normalize().toString();
+        // 必须在同步文档之前记下序号：之后到的才算这次编辑的诊断
+        long beforeSeq = seqOf(pathKey);
+        int versionBefore = versionOf(session, uri);
+        syncDocument(session, uri, language, text);
+        int expectedVersion = versionOf(session, uri);
+        // 服务端手上的文本和磁盘一样时 syncDocument 不发 didChange、版本不变，服务端不会再推诊断：没有新东西可等
+        if (expectedVersion < 0 || expectedVersion == versionBefore) return "";
+        long started = System.nanoTime();
+        long budget = TimeUnit.MILLISECONDS.toNanos(Math.max(100L, Math.min(10000L, timeoutMs)));
+        String outcome = "未收到新版本诊断";
+        while (true) {
+            JsonArray fresh = freshDiagnostics(pathKey, beforeSeq, expectedVersion);
+            if (fresh != null) return formatDiagnostics(language, absolute.getFileName().toString(), fresh, expectedVersion);
+            long remaining = budget - (System.nanoTime() - started);
+            if (remaining <= 0) break;
+            // 没有请求在等答复时，读帧线程收到的通知只会留在队列里（dispatchNotification 平时由 roundTrip 调用）：
+            // 这里自己把队列里的帧取出来分发，诊断才会进缓存。一小段一小段地等，别的线程取走了帧也不会错过
+            Object incoming = session.reader.poll(Math.max(1L, TimeUnit.NANOSECONDS.toMillis(Math.min(remaining, POLL_SLICE_NANOS))));
+            if (incoming == null) continue;
+            if (incoming == EOF) { outcome = "语言服务器连接已断开"; break; }
+            if (incoming instanceof Exception) { outcome = "语言服务器连接出错"; break; }
+            JsonObject frame = (JsonObject) incoming;
+            if (frame.has("id") && !frame.get("id").isJsonNull()) {
+                if (frame.has("method")) answer(session, frame);   // 服务端反过来发的请求必须答，否则它会卡住
+                continue;                                          // 迟到的旧答复与这次无关
+            }
+            if (frame.has("method")) dispatchNotification(frame);
+        }
+        long waited = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        return "LSP [" + language + "] " + absolute.getFileName() + "：编辑后 " + waited + "ms 内" + outcome
+                + "（状态未确认，文件已正常编辑）";
+    }
+
+    /** 取帧等待的分段长度：留出余量让 diagLock 上的唤醒也能被及时看到 */
+    private static final long POLL_SLICE_NANOS = TimeUnit.MILLISECONDS.toNanos(50L);
+
+    private long seqOf(String pathKey) {
+        synchronized (diagLock) {
+            Long seq = diagSeq.get(pathKey);
+            return seq == null ? 0L : seq;
+        }
+    }
+
+    /** 服务端手上这份文档的版本号；还没打开过返回 -1 */
+    private static int versionOf(LanguageSession session, String uri) {
+        synchronized (session) {
+            OpenDocument open = session.openDocuments.get(uri);
+            return open == null ? -1 : open.version;
+        }
+    }
+
+    /** 这次编辑之后到的那份诊断：序号比编辑前新，并且（服务端带了版本号时）对得上编辑后的文档版本。还不是就返回 null */
+    private JsonArray freshDiagnostics(String pathKey, long beforeSeq, int expectedVersion) {
+        synchronized (diagLock) {
+            Long seq = diagSeq.get(pathKey);
+            if (seq == null || seq <= beforeSeq) return null;
+            Integer publishedVersion = lastDiagVersion.get(pathKey);
+            if (publishedVersion != null && publishedVersion != expectedVersion) return null;   // 迟到的旧版本诊断
+            JsonArray diagnostics = cachedDiagnostics.get(pathKey);
+            return diagnostics == null ? new JsonArray() : diagnostics;
+        }
+    }
+
+    /** 给模型看的几行：错误在前，最多 5 条，每条一行；其余只报数量 */
+    static String formatDiagnostics(String language, String fileName, JsonArray diagnostics, int version) {
+        String head = "LSP [" + language + "] " + fileName;
+        List<JsonObject> ordered = new ArrayList<JsonObject>();
+        for (JsonElement element : diagnostics) if (element.isJsonObject()) ordered.add(element.getAsJsonObject());
+        java.util.Collections.sort(ordered, (a, b) -> Integer.compare(severityOf(a), severityOf(b)));
+        if (ordered.isEmpty()) return head + "：无错误（v" + version + "）";
+        StringBuilder out = new StringBuilder(head).append(" 当前诊断：");
+        int shown = Math.min(EDIT_DIAG_MAX_ITEMS, ordered.size());
+        for (int i = 0; i < shown; i++) {
+            JsonObject diagnostic = ordered.get(i);
+            int line = 1, character = 1;
+            if (diagnostic.has("range") && diagnostic.get("range").isJsonObject()) {
+                JsonObject range = diagnostic.getAsJsonObject("range");
+                if (range.has("start") && range.get("start").isJsonObject()) {
+                    line = intOf(range.getAsJsonObject("start"), "line", 0) + 1;
+                    character = intOf(range.getAsJsonObject("start"), "character", 0) + 1;
+                }
+            }
+            out.append("\n").append(line).append(":").append(character).append(" [").append(severityName(severityOf(diagnostic)))
+                    .append("] ").append(oneLine(text(diagnostic, "message")));
+        }
+        if (ordered.size() > shown) out.append("\n…另 ").append(ordered.size() - shown).append(" 条");
+        return out.toString();
+    }
+
+    private static final int EDIT_DIAG_MAX_ITEMS = 5;
+    /** 诊断 severity：1 Error · 2 Warning · 3 Information · 4 Hint；没写按规范的默认值 1（Error） */
+    private static int severityOf(JsonObject diagnostic) { return intOf(diagnostic, "severity", 1); }
+
+    private static String severityName(int severity) {
+        switch (severity) {
+            case 2: return "Warning";
+            case 3: return "Information";
+            case 4: return "Hint";
+            default: return "Error";
+        }
+    }
+
+    /** 诊断 message 压成一行并截断：多行、带堆栈的 message 不占模型上下文 */
+    private static String oneLine(String message) {
+        String flat = message.replaceAll("\\s+", " ").trim();
+        return flat.length() <= 200 ? flat : flat.substring(0, 200) + "…";
     }
 
     @Override public ToolResult execute(JsonObject args) throws Exception {
@@ -721,6 +872,16 @@ public final class LspTool implements Tool {
                 try {
                     String path = Paths.get(new java.net.URI(uri)).toAbsolutePath().normalize().toString();
                     cachedDiagnostics.put(path, params.getAsJsonArray("diagnostics"));
+                    // 先放缓存再长序号并唤醒：等序号的人醒来时缓存一定已经就绪
+                    synchronized (diagLock) {
+                        Long previous = diagSeq.get(path);
+                        diagSeq.put(path, previous == null ? 1L : previous + 1L);
+                        if (params.has("version") && params.get("version").isJsonPrimitive()) {
+                            try { lastDiagVersion.put(path, params.get("version").getAsInt()); }
+                            catch (RuntimeException notANumber) { lastDiagVersion.remove(path); }
+                        } else lastDiagVersion.remove(path);
+                        diagLock.notifyAll();
+                    }
                 } catch (Exception ignored) { }
             }
         }
