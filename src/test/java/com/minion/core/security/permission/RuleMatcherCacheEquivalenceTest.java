@@ -100,7 +100,8 @@ public class RuleMatcherCacheEquivalenceTest {
         assertTrue(RuleMatcher.matches("git push origin main", "git * origin *"));
         assertFalse(RuleMatcher.matches("git push", "git * origin *"));
         assertTrue("「词 + 空格 + 星」也匹配裸词", RuleMatcher.matches("git", "git *"));
-        assertTrue(RuleMatcher.matches("mvn clean", "mvn * clean"));
+        assertTrue(RuleMatcher.matches("mvn -q clean", "mvn * clean"));
+        assertFalse("星与 clean 之间还有一个空格，所以不带中间词时不匹配", RuleMatcher.matches("mvn clean", "mvn * clean"));
         assertFalse(RuleMatcher.matches("mvn clean install", "mvn * clean"));
         assertTrue(RuleMatcher.matches("a*b", "a\\*b*"));
         assertFalse(RuleMatcher.matches("axb", "a\\*b*"));

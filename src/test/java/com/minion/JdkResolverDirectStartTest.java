@@ -30,9 +30,9 @@ public class JdkResolverDirectStartTest {
 
     /** decide 的契约没变：JDK8+JFX、无控制台 → 仍是 RELAUNCH（免重启的判断在 Boot 里，不在这里） */
     @Test public void decideContractIsUnchanged() {
-        assertEquals(JdkResolver.Decision.Plan.RELAUNCH,
+        assertEquals(JdkResolver.Plan.RELAUNCH,
                 JdkResolver.decide(true, true, true, "java.exe", null, false).plan);
-        assertEquals(JdkResolver.Decision.Plan.RUN_DIRECT,
+        assertEquals(JdkResolver.Plan.RUN_DIRECT,
                 JdkResolver.decide(true, true, true, "java.exe", null, true).plan);
     }
 
