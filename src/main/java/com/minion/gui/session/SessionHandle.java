@@ -47,6 +47,10 @@ public class SessionHandle {
 
     /** 关闭全部客户端（当前 + 待回收）并释放会话活跃锁：会话删除/工作空间删除/应用退出时调用 */
     public synchronized void closeAll() {
+        com.minion.core.agent.SideConversationService side = sideConversation;
+        if (side != null) {   // 旁支问答（/btw）的在途请求不等 120 秒超时，随会话一起收掉
+            try { side.close(); } catch (RuntimeException ignored) { /* 旁路收尾失败不影响会话关闭 */ }
+        }
         if (llm != null) llm.close();
         for (LlmClient c : retiredLlms) c.close();
         retiredLlms.clear();

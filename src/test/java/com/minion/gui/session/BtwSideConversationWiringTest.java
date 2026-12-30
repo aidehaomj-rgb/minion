@@ -306,4 +306,45 @@ public class BtwSideConversationWiringTest {
         assertTrue("没有问题时给用法", systemLines(h).contains(USAGE));
         assertEquals(0, manager.side.getRequestCount());
     }
+
+    // ===== 会话删除 / 应用退出：旁路服务随会话关闭 =====
+
+    /** 旁路请求挂在服务端不回（在途），返回旁路服务 */
+    private com.minion.core.agent.SideConversationService startHangingSideQuestion(SessionHandle h) throws Exception {
+        manager.side.enqueue(new MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.NO_RESPONSE));
+        manager.dispatchCommand(h, "/btw 卡住的旁支问题");
+        assertNotNull("旁路请求已经发出、服务端不回", manager.side.takeRequest(10, TimeUnit.SECONDS));
+        com.minion.core.agent.SideConversationService side = h.sideConversation;
+        assertNotNull(side);
+        await(() -> side.inFlight() == 1, "旁路请求进入在途");
+        return side;
+    }
+
+    @Test public void deletingTheSessionClosesTheSideConversationAndCancelsItsInFlightRequest() throws Exception {
+        SessionHandle h = open(null);
+        com.minion.core.agent.SideConversationService side = startHangingSideQuestion(h);
+        assertFalse(side.isClosed());
+
+        manager.deleteSession(h);
+
+        assertTrue("删除会话时关闭了旁路服务", side.isClosed());
+        await(() -> side.inFlight() == 0, "在途的旁路请求收掉（不等 120 秒超时）");
+        assertFalse("因关闭而中断的请求不回显", containsLine(systemLines(h), "旁支提问超时"));
+        assertFalse(containsLine(systemLines(h), "旁支提问失败"));
+        assertEquals(com.minion.core.agent.SideConversationService.CLOSED, side.command("删除之后的问题"));
+        assertEquals("关闭后不再发旁路请求", 1, manager.side.getRequestCount());
+    }
+
+    @Test public void shutdownClosesTheSideConversationOfEverySession() throws Exception {
+        SessionHandle h = open(null);
+        com.minion.core.agent.SideConversationService side = startHangingSideQuestion(h);
+
+        manager.shutdown();
+
+        assertTrue("应用退出时关闭了旁路服务", side.isClosed());
+        await(() -> side.inFlight() == 0, "在途的旁路请求收掉（不等 120 秒超时）");
+        assertFalse("因关闭而中断的请求不回显", containsLine(systemLines(h), "旁支提问超时"));
+        assertEquals(com.minion.core.agent.SideConversationService.CLOSED, side.command("退出之后的问题"));
+        assertEquals(1, manager.side.getRequestCount());
+    }
 }

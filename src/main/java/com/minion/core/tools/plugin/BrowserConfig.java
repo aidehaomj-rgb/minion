@@ -169,7 +169,11 @@ public class BrowserConfig {
     public boolean preserveLeaseOnRebind = true;
     /** true = switch_tab / close_tab / 显式 targetId 不许动别的对话登记了租约的页签，拒绝时说明归属（false = 不检查） */
     public boolean tabLeaseEnforced = true;
-    /** 专属页签的上限（防 Win7 上 renderer 撑爆；1–32）：到了上限的新对话沿用共用的默认页签（旧行为），不去抢别人的租约页 */
+    /**
+     * 专属页签的上限（防 Win7 上 renderer 撑爆；1–32）。严格隔离（{@link #tabLeaseEnforced}）开着时名额用完就拒绝：
+     * 这次调用不执行、没有落到任何页签上，不去抢别人的租约页，也不退回共用的默认页签、不自动认领用户打开的页面；
+     * 关掉对话即释放名额。关掉严格隔离（tabLeaseEnforced=false）才回到旧行为：到上限的新对话沿用共用的默认页签
+     */
     public int maxTabLeases = 6;
     /** 浏览器调用在执行守卫里的锁：tabStripe = 读动作不占全局锁、写动作按页签分 16 条带；globalLegacy = 回到全局 BROWSER_LOCK（直连模式一律按它） */
     public String lockMode = "tabStripe";
