@@ -189,12 +189,30 @@ public final class LocalMemoryIndex<T> {
     }
 
     private static final Pattern NUMBERS = Pattern.compile("[0-9]+");
+    private static boolean isAsciiDigit(char c) { return c >= '0' && c <= '9'; }
+
+    /** 与正则 (?<![0-9])number(?![0-9]) 等价：命中位置两侧紧邻字符（若有）都不是 ASCII 0-9；number 为纯数字串。 */
+    private static boolean containsBoundedNumber(String body, String number) {
+        if (body == null || number == null || number.isEmpty()) return false;
+        int from = 0;
+        final int len = number.length();
+        while (true) {
+            int idx = body.indexOf(number, from);
+            if (idx < 0) return false;
+            boolean leftOk = idx == 0 || !isAsciiDigit(body.charAt(idx - 1));
+            int end = idx + len;
+            boolean rightOk = end >= body.length() || !isAsciiDigit(body.charAt(end));
+            if (leftOk && rightOk) return true;
+            from = idx + 1;
+        }
+    }
+
     private static double numericBoost(String query, String body) {
         double boost=0;
         Matcher numbers = NUMBERS.matcher(query);
         while (numbers.find()) {
             String number=numbers.group();
-            if (Pattern.compile("(?<![0-9])" + number + "(?![0-9])").matcher(body).find()) boost+=0.8;
+            if (containsBoundedNumber(body, number)) boost+=0.8;
             else boost-=0.15;
         }
         return boost;
@@ -208,7 +226,7 @@ public final class LocalMemoryIndex<T> {
         Matcher numbers=NUMBERS.matcher(query==null?"":query);
         while(numbers.find()){
             String number=numbers.group();
-            if(Pattern.compile("(?<![0-9])"+number+"(?![0-9])").matcher(body==null?"":body).find())return true;
+            if(containsBoundedNumber(body,number))return true;
         }
         return false;
     }

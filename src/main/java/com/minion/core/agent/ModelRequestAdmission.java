@@ -195,9 +195,7 @@ public final class ModelRequestAdmission {
 
     /** 限流（429）或过载（529 / overloaded_error）才共享准入；其它错误各路自己处理 */
     public static boolean isRateLimit(LlmException e) {
-        if (e == null) return false;
-        return e.type == LlmException.Type.RATE_LIMIT || e.httpCode == 529
-                || (e.getMessage() != null && e.getMessage().contains("overloaded_error"));
+        return com.minion.core.llm.SideQuery.isRateLimit(e);
     }
 
     @Override public String toString() { return "ModelRequestAdmission[" + endpoint + "]"; }

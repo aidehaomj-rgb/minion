@@ -51,8 +51,9 @@ public final class SideQuery {
         Outcome(String text, boolean cancelled, boolean rateLimited) { this.text = text; this.cancelled = cancelled; this.rateLimited = rateLimited; }
     }
 
-    /** 限流（429）或过载（529 / overloaded_error）：值得等，不值得按失败计 */
-    static boolean isRateLimit(LlmException e) {
+    /** 限流（429 Type.RATE_LIMIT）或过载（529 / overloaded_error）的统一判定：值得等，不值得按失败计；null 返回 false */
+    public static boolean isRateLimit(LlmException e) {
+        if (e == null) return false;
         return e.type == LlmException.Type.RATE_LIMIT || e.httpCode == 529
                 || (e.getMessage() != null && e.getMessage().contains("overloaded_error"));
     }

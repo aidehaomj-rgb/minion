@@ -234,8 +234,7 @@ public final class MemoryRecallReranker {
 
     /** 原因代码；限流 / 过载的判法与侧路通道（SideQuery.isRateLimit）一致 */
     private static String code(LlmException e) {
-        if (e.type == LlmException.Type.RATE_LIMIT || e.httpCode == 529
-                || (e.getMessage() != null && e.getMessage().contains("overloaded_error"))) return "rate_limit";
+        if (com.minion.core.llm.SideQuery.isRateLimit(e)) return "rate_limit";
         switch (e.type) {
             case TIMEOUT: return "timeout";
             case NETWORK: return "network";

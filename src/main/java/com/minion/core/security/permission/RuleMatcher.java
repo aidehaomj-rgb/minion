@@ -23,6 +23,22 @@ public final class RuleMatcher {
 
     private RuleMatcher() {}
 
+    /** 通配规则 → 正则的缓存（访问序 LRU，严格上限 512 条）：同一批规则每次判定不必重复编译。 */
+    private static final java.util.Map<String, Pattern> REGEX_CACHE = java.util.Collections.synchronizedMap(
+            new java.util.LinkedHashMap<String, Pattern>(128, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(java.util.Map.Entry<String, Pattern> eldest) {
+                    return size() > 512;
+                }
+            });
+
+    private static Pattern cachedCompile(String regex) {
+        Pattern hit = REGEX_CACHE.get(regex);
+        if (hit != null) return hit;
+        Pattern compiled = Pattern.compile(regex);   // 畸形正则照常抛 IllegalArgumentException，交给调用方既有的 try-catch
+        REGEX_CACHE.put(regex, compiled);
+        return compiled;
+    }
+
     /** 通用内容匹配（命令/参数文本）。ruleContent 为 null 表示整工具规则（恒真）。 */
     public static boolean matches(String content, String ruleContent) {
         if (ruleContent == null || ruleContent.isEmpty()) return true;
@@ -102,7 +118,7 @@ public final class RuleMatcher {
             if (c == '*') { regex.append(".*"); continue; }
             regex.append(Pattern.quote(String.valueOf(c)));
         }
-        try { return Pattern.compile(regex.append('$').toString()); }
+        try { return cachedCompile(regex.append('$').toString()); }
         catch (RuntimeException malformed) { return null; }
     }
 
@@ -135,7 +151,7 @@ public final class RuleMatcher {
             Pattern p = compileWildcard(rel.substring(slash + 1));
             if (p == null) return false;
             regex.append(p.pattern(), 1, p.pattern().length() - 1).append('$');   // 去掉 compileWildcard 加的 ^ 和 $
-            try { return Pattern.compile(regex.toString()).matcher(abs).find(); }
+            try { return cachedCompile(regex.toString()).matcher(abs).find(); }
             catch (RuntimeException malformed) { return false; }
         }
         return abs.endsWith("/" + rel) || abs.equals(rel);   // 精确相对路径

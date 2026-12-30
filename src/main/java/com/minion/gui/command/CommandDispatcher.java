@@ -556,11 +556,11 @@ public class CommandDispatcher {
      * 没接线（无界面 / 测试 / 开关关闭）时与接线前逐字一致。
      */
     private String btwText(SessionHandle h, String input, String[] parts) {
-        if (parts.length < 2) return "用法: /btw <旁支问题>（不打断主线）";
+        if (parts.length < 2) return com.minion.core.agent.SideConversationService.USAGE;
         java.util.function.BiFunction<SessionHandle, String, String> handler = sideConversation;
         String started = handler == null ? null : handler.apply(h, arguments(input));
         if (started != null) return started;
-        return "旁支提问请使用 task 工具（mode=explore）或 AgentControl side_query：\n/btw 的独立通道随 §8.1 接线";
+        return com.minion.core.agent.SideConversationService.NOT_AVAILABLE;
     }
 
     /**

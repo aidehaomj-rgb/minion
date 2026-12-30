@@ -66,8 +66,7 @@ public interface TranscriptView {
     String CLASSIC = "classic";
 
     static boolean isFlow(Config config) {
-        String mode = config == null ? FLOW : config.get("ui.chat.mode", FLOW);
-        return !CLASSIC.equalsIgnoreCase(mode == null ? "" : mode.trim());
+        return config == null || !CLASSIC.equals(config.chatMode());
     }
 
     static TranscriptView forSession(SessionHandle h, Config config) {
