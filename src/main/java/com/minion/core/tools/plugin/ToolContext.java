@@ -20,6 +20,16 @@ public class ToolContext {
     /** 这份工具属于哪个 minion 会话（内网浏览器方案 BR13）：浏览器插件按它登记「这个会话绑的是哪个页签」，右侧面板据此画面；可为 null（测试、无界面） */
     public final String sessionId;
 
+    /** 2.4.46 委托批：这份工具属于一个继承父页面租约的内置 browser 子 Agent 时的委托；没有委托是 null。只有浏览器插件读它 */
+    private com.minion.core.tools.browser.BrowserDelegation browserDelegation;
+    /** 2.4.46 委托批：给这个子的浏览器工具用的派生确认门（和委托同时注入）；没有委托是 null，工具照旧用 confirmGate */
+    private ConfirmGate delegatedBrowserGate;
+
+    public com.minion.core.tools.browser.BrowserDelegation getBrowserDelegation() { return browserDelegation; }
+    public void setBrowserDelegation(com.minion.core.tools.browser.BrowserDelegation delegation) { this.browserDelegation = delegation; }
+    public ConfirmGate getDelegatedBrowserGate() { return delegatedBrowserGate; }
+    public void setDelegatedBrowserGate(ConfirmGate gate) { this.delegatedBrowserGate = gate; }
+
     public ToolContext(Workspace workspace, String skillsDir, String tmpDir, ConfirmGate confirmGate) {
         this(workspace, skillsDir, tmpDir, confirmGate, null);
     }

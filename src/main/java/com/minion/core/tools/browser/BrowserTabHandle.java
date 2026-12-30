@@ -57,6 +57,16 @@ public final class BrowserTabHandle {
     /** 登记这个句柄属于哪个 minion 会话（BrowserManager 建工具时调） */
     public void own(String sessionId) { ownerKey = sessionId == null ? "" : sessionId.trim(); }
 
+    /** 2.4.46 委托批：实际拿这个句柄下命令的是谁。内置 browser 子 Agent 继承父页面租约时归属是父会话、actor 是子会话；
+     *  没设过是空串，这时 actor 就是归属自己（主会话的句柄、普通子 Agent 的句柄都这样） */
+    private volatile String actorKey = "";
+
+    /** 实际下命令的是谁：没单独设过就是归属会话本身 */
+    public String actorKey() { return actorKey.isEmpty() ? ownerKey : actorKey; }
+
+    /** 登记实际下命令的是谁（BrowserPlugin 给委托子的句柄设；传 null 清掉，回到「actor 就是归属」） */
+    public void actor(String id) { actorKey = id == null ? "" : id.trim(); }
+
     /** 现在是不是临时绑在共用的默认页签上 */
     public boolean provisional() { return provisional; }
 

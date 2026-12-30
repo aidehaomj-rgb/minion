@@ -93,6 +93,34 @@ public class ConfirmGate {
         return new ConfirmGate(this, sessionId == null ? "" : sessionId.trim());
     }
 
+    /**
+     * 2.4.46 委托批：内置 browser 子 Agent 的浏览器工具用的派生确认门（子 Agent 循环的外层检查和工具里是同一个实例）。契约：
+     * <ul>
+     *   <li>共享父门的项目规则库和确认界面：POLICY / USER / PROJECT / LOCAL 的规则照常生效，deny、ask 的优先级不变，
+     *       需要用户决定时还是同一张确认卡队列；</li>
+     *   <li>只从父门带回会话层的 ALLOW 和 DENY（父会话明确允许过的，子不再问；父会话收回过的，子也绕不过）；
+     *       其它来源的规则本来就在共享的规则链上，不另抄；</li>
+     *   <li>不带父门的会话模式覆盖（BYPASS / FULL）、对话级自动审批、计划任务的扩展授权、审批窗口、无人值守标记：
+     *       这些是父会话自己的执行态，子一律从头算（{@link #forSession} 新建的视图默认全空、全关）；</li>
+     *   <li>子后来自己产生的会话规则只写进它自己的会话表，不反向写父门。</li>
+     * </ul>
+     *
+     * @throws IllegalArgumentException parentGate 为 null
+     */
+    public static ConfirmGate forBrowserChild(ConfirmGate parentGate, String childSessionId) {
+        if (parentGate == null) throw new IllegalArgumentException("parentGate == null");
+        ConfirmGate g = parentGate.forSession(childSessionId);
+        java.util.List<PermissionRule> inherited = parentGate.ruleSnapshot();
+        if (inherited == null) return g;
+        for (PermissionRule rule : inherited) {
+            if (rule == null || rule.source != PermissionRule.Source.SESSION) continue;
+            if (rule.toolName == null || rule.toolName.isEmpty()) continue;
+            if (rule.behavior == PermissionRule.Behavior.ALLOW) g.sessionRules().sessionAllow(rule.toolName, rule.content);
+            else if (rule.behavior == PermissionRule.Behavior.DENY) g.sessionRules().sessionDeny(rule.toolName, rule.content);
+        }
+        return g;
+    }
+
     /** 会话视图对应的会话号；项目门为 null */
     public String sessionId() { return sessionId; }
 
