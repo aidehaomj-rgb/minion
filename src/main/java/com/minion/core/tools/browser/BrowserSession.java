@@ -4613,6 +4613,54 @@ public class BrowserSession {
         ensureConnected();
         enableDomains();
         Tab tab = cur();
+        SnapshotTaken taken = collectAccessibilitySnapshot(tab, diff, tab.accessibilitySnapshotVersion + 1);
+        AccessibilitySnapshot snapshot = taken.snapshot;
+        tab.accessibilitySnapshotVersion = taken.version;
+        noteFrameVersions(tab, snapshot);
+        tab.accessibilitySnapshot = snapshot;
+        observationEpoch.incrementAndGet();
+        tab.navigatedSinceSnapshot = false;
+        tab.focusStale = false;
+        tab.focusOutside = snapshot.focusOutside();
+        noteScroll(tab, snapshot);
+        JsonObject out = snapshot.toJson();
+        if (diff) {
+            if (taken.previous == null) out.addProperty("diffUnavailable", "这是这个页签的第一份快照，没有可比的上一份：给的是全量");
+            else if (!taken.sameDocument) out.addProperty("diffUnavailable", "上一份快照之后页面跳转 / 重新加载过，那份里的节点已经不在了：给的是全量");
+            else if (!snapshot.refsCarried())
+                out.addProperty("diffUnavailable", "页面的 frame 结构和上一份不一样（或者引用编号快用完了），节点对不上：给的是全量");
+            else out = snapshot.diffJson(taken.previous);
+        }
+        if (taken.framesTruncated) out.addProperty("framesTruncated", true);
+        return out;
+    }
+
+    /**
+     * 取一份快照但不记成页签的新快照（表单预演的执行前核对用）：取法和 ax_snapshot 相同，可是不换快照版本号、不进观察代数、
+     * 不动导航 / 焦点标记 —— 模型手里的 ref + expectedVersion 和 expectedObservationEpoch 照常有效，这次核对不算一次新观察。
+     * 在会话此刻的当前页签上取；弹窗、暂停这些闸口不在这里查（随后真正执行的动作自己会查）。
+     */
+    public AccessibilitySnapshot accessibilitySnapshotPeek() throws IOException {
+        return locked(() -> {
+            Tab tab = cur();
+            return collectAccessibilitySnapshot(tab, false, tab.accessibilitySnapshotVersion + 1).snapshot;
+        });
+    }
+
+    /** 一次取快照的结果：拼好的快照对象，和记到页签上、输出增量时要用的几项。取的过程不写页签上的任何状态 */
+    private static final class SnapshotTaken {
+        final AccessibilitySnapshot snapshot;
+        final long version;
+        final AccessibilitySnapshot previous;
+        final boolean sameDocument, framesTruncated;
+        SnapshotTaken(AccessibilitySnapshot snapshot, long version, AccessibilitySnapshot previous, boolean sameDocument, boolean framesTruncated) {
+            this.snapshot = snapshot; this.version = version; this.previous = previous;
+            this.sameDocument = sameDocument; this.framesTruncated = framesTruncated;
+        }
+    }
+
+    /** 取一次 AX 快照要的数据并拼成快照对象；diff=true 且和上一份是同一文档时沿用上一份的引用 */
+    private SnapshotTaken collectAccessibilitySnapshot(Tab tab, boolean diff, long version) throws IOException {
         cmd("Accessibility.enable", new JsonObject());
         cmd("DOM.enable", new JsonObject());
         FrameList frames = collectFrames(tab);
@@ -4662,29 +4710,12 @@ public class BrowserSession {
             parts.add(new AccessibilitySnapshot.Frame(f.frameId, f.sessionId, f.parentId, f.url, ax,
                     layout, layout == null, f.sessionRoot));
         }
-        long version = ++tab.accessibilitySnapshotVersion;
         String pageVersion = value(page, "pageVersion");
         AccessibilitySnapshot previous = tab.accessibilitySnapshot;
         boolean sameDocument = AccessibilitySnapshot.sameDocument(previous == null ? "" : previous.pageVersion(), pageVersion);
         AccessibilitySnapshot snapshot = AccessibilitySnapshot.from(parts, width, height, version, pageVersion,
                 value(page, "title"), value(page, "url"), diff && sameDocument ? previous : null);
-        noteFrameVersions(tab, snapshot);
-        tab.accessibilitySnapshot = snapshot;
-        observationEpoch.incrementAndGet();
-        tab.navigatedSinceSnapshot = false;
-        tab.focusStale = false;
-        tab.focusOutside = snapshot.focusOutside();
-        noteScroll(tab, snapshot);
-        JsonObject out = snapshot.toJson();
-        if (diff) {
-            if (previous == null) out.addProperty("diffUnavailable", "这是这个页签的第一份快照，没有可比的上一份：给的是全量");
-            else if (!sameDocument) out.addProperty("diffUnavailable", "上一份快照之后页面跳转 / 重新加载过，那份里的节点已经不在了：给的是全量");
-            else if (!snapshot.refsCarried())
-                out.addProperty("diffUnavailable", "页面的 frame 结构和上一份不一样（或者引用编号快用完了），节点对不上：给的是全量");
-            else out = snapshot.diffJson(previous);
-        }
-        if (frames.byId.size() > ordered.size()) out.addProperty("framesTruncated", true);
-        return out;
+        return new SnapshotTaken(snapshot, version, previous, sameDocument, frames.byId.size() > ordered.size());
     }
 
     /**

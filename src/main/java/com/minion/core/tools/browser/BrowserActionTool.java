@@ -385,6 +385,11 @@ public class BrowserActionTool implements Tool {
 
     /** 确认卡上说明这次调用要做什么（D5：为上传、type(submit=true)、press_key(Enter) 补可读中文文案） */
     @Override public String riskDetail(JsonObject args) {
+        String base = baseRiskDetail(args);
+        return base == null ? null : base + formPreviewSuffix(args);
+    }
+
+    private String baseRiskDetail(JsonObject args) {
         if (args == null) return null;
         if (hasNonScalarArgs(args)) return "浏览器动作参数类型异常（关键字段不是标量），按高危处理";
         String action = riskText(args, "action").toLowerCase(Locale.ROOT);
@@ -394,6 +399,144 @@ public class BrowserActionTool implements Tool {
         if ("press_key".equals(action) && BrowserKeys.isEnterKey(riskText(args, "key")))
             return "在网页上按回车（可能提交表单或激活按钮）";
         return null;
+    }
+
+    // ==================== 表单预演与执行前绑定核对（组合 2 第二批） ====================
+
+    /** 表单预演卡的有效期：过了之后按这份参数来执行一律拒绝（重新提交会生成新的预演卡） */
+    static final long FORM_PREVIEW_TTL_MS = 120_000L;
+    private static final int FORM_PREVIEW_MAX_PENDING = 16;
+    private static final String FORM_PREVIEW_REFUSED_MARK = "表单预演";
+
+    /** 确认卡上展示过的页面状态，绑定那一次的参数内容；执行前取走核对一次，核对过的令牌不再用 */
+    private static final class PendingFormPreview {
+        final String targetId, pageUrl, pageVersion, pageStateHash;
+        final long createdAt;
+        PendingFormPreview(String targetId, String pageUrl, String pageVersion, String pageStateHash, long createdAt) {
+            this.targetId = targetId; this.pageUrl = pageUrl; this.pageVersion = pageVersion;
+            this.pageStateHash = pageStateHash; this.createdAt = createdAt;
+        }
+    }
+
+    /** 参数内容 → 它的预演令牌。按工具实例存（不跨会话）；最多留 16 份，最旧的先淘汰 */
+    private final Map<String, PendingFormPreview> pendingFormPreviews = Collections.synchronizedMap(
+            new LinkedHashMap<String, PendingFormPreview>(16, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, PendingFormPreview> eldest) {
+                    return size() > FORM_PREVIEW_MAX_PENDING;
+                }
+            });
+
+    /** 这次调用是不是表单预演管的两类提交：type(submit=true)、press_key 回车。其它（含 upload）返回 null */
+    private static String formPreviewAction(JsonObject args) {
+        if (args == null) return null;
+        String action = riskText(args, "action").toLowerCase(Locale.ROOT);
+        if ("type".equals(action) && ToolArguments.bool(args, "submit", false)) return "type";
+        if ("press_key".equals(action) && BrowserKeys.isEnterKey(riskText(args, "key"))) return "enter";
+        return null;
+    }
+
+    /** 开关 evidence.formPreview.enabled（默认开）。没有确认通道（没有配置可读）时按默认开 */
+    private boolean formPreviewEnabled() {
+        return confirmGate == null || confirmGate.config() == null || confirmGate.config().evidenceFormPreviewEnabled();
+    }
+
+    /** 这次参数落在哪个页签上：参数里的 targetId → 句柄绑定的页签 → 会话当前页签 */
+    private String formPreviewTargetId(BrowserSession session, JsonObject args) {
+        String targetId = text(args, "targetId").trim();
+        if (targetId.isEmpty() && handle != null && handle.bound()) targetId = handle.targetId();
+        return targetId.isEmpty() ? session.currentTabId() : targetId;
+    }
+
+    /**
+     * 确认卡正文后面追加的表单预演。只在有可用快照（仍是当前页、没导航过）时追加，并把此刻的页面字段状态登记成这份参数的令牌。
+     * 只读已有的快照，不发任何 CDP：它在 ConfirmGate 的锁里被调用。任何一项不满足、或中途出错，都返回空串 ——
+     * 确认卡照原样弹出，风险判定也不变。
+     */
+    private String formPreviewSuffix(JsonObject args) {
+        try {
+            String kind = formPreviewAction(args);
+            if (kind == null || !formPreviewEnabled()) return "";
+            BrowserSession session = manager == null ? fixed : manager.existingSession();
+            if (session == null) return "";
+            String targetId = formPreviewTargetId(session, args);
+            BrowserSession.EnterContext context = session.enterContext(targetId);
+            if (!context.available || context.snapshot == null || context.navigatedSinceSnapshot) return "";
+            AccessibilitySnapshot snapshot = context.snapshot;
+            if (snapshot.url().isEmpty() || !snapshot.url().equals(context.tabUrl)) return "";
+            Map<String, BrowserFormDiff.FieldVal> fields = BrowserFormDiff.extract(snapshot);
+            List<String> lines;
+            String overflow;
+            if ("type".equals(kind)) {
+                String key = BrowserFormDiff.targetKey(snapshot, fields, riskText(args, "ref").trim(), riskText(args, "selector"));
+                Map<String, BrowserFormDiff.FieldVal> planned = BrowserFormDiff.withPlannedValue(fields, key, text(args, "value"),
+                        "append".equalsIgnoreCase(text(args, "mode").trim()));
+                lines = BrowserFormDiff.changeLines(fields, planned);
+                overflow = " 处变化";
+                if (lines.isEmpty()) { lines = Collections.singletonList("表单字段与当前输入计划一致（共 " + fields.size() + " 个字段）"); overflow = ""; }
+            } else {
+                lines = BrowserFormDiff.currentLines(fields);
+                overflow = " 个字段未列出";
+                if (lines.isEmpty()) lines = Collections.singletonList("当前表单字段均为空");
+            }
+            PendingFormPreview pending = new PendingFormPreview(targetId, context.tabUrl, snapshot.pageVersion(),
+                    BrowserFormDiff.pageStateHash(fields), System.currentTimeMillis());
+            synchronized (pendingFormPreviews) {
+                long now = pending.createdAt;
+                Iterator<Map.Entry<String, PendingFormPreview>> each = pendingFormPreviews.entrySet().iterator();
+                while (each.hasNext()) if (now - each.next().getValue().createdAt > FORM_PREVIEW_TTL_MS) each.remove();
+                pendingFormPreviews.put(args.toString(), pending);
+            }
+            String note = "type".equals(kind) ? "以上是按最近一次 AX 快照预演的输入结果，尚未输入"
+                    : "回车提交预演（基于最近一次 AX 快照，执行前将重新核对页面字段未变）";
+            return "\n" + BrowserFormDiff.previewText(targetId, snapshot.pageVersion(), note, lines, overflow);
+        } catch (RuntimeException previewFailure) {
+            return "";
+        }
+    }
+
+    /**
+     * 执行前的一次性绑定核对（在 ConfirmGate 的锁外、任何写动作发出之前）：确认卡上见过的页面，现在还是不是那一份。
+     * 返回 null = 放行，照原流程执行；返回结果 = 这次调用到此为止，没有发出任何写动作。
+     * 令牌先取走再核对：核对没过或者中途出错，这份令牌都已经用掉了，同一份确认不能再拿来执行第二次。
+     * 读不到最新快照、页签换了、文档换了、字段值变了，一律拒绝（不猜、不替用户放行）。
+     */
+    private ToolResult checkFormPreviewBeforeWrite(BrowserSession session, JsonObject args) {
+        if (formPreviewAction(args) == null) return null;
+        PendingFormPreview pending;
+        synchronized (pendingFormPreviews) { pending = pendingFormPreviews.remove(args.toString()); }
+        if (pending == null) return null;   // 这份参数没有弹过预演卡（没有确认通道、开关关着时生成的、或者已被用过）：照原流程
+        if (!formPreviewEnabled()) return null;
+        if (System.currentTimeMillis() - pending.createdAt > FORM_PREVIEW_TTL_MS)
+            return formPreviewRefusal("表单预演确认已超过有效期（120 秒），已拒绝提交且未执行动作；请重新提交以刷新确认");
+        String targetId = formPreviewTargetId(session, args);
+        if (!pending.targetId.isEmpty() && !targetId.isEmpty() && !pending.targetId.equals(targetId))
+            return formPreviewRefusal("确认后目标页签已切换，已拒绝提交且未执行动作");
+        final AccessibilitySnapshot[] fresh = new AccessibilitySnapshot[1];
+        try {
+            session.withHandle(handle, text(args, "targetId"), new BrowserSession.TabCall<Void>() {
+                @Override public Void run() throws IOException {
+                    if (!pending.targetId.isEmpty() && !session.currentTabId().equals(pending.targetId)) return null;
+                    fresh[0] = session.accessibilitySnapshotPeek();
+                    return null;
+                }
+            });
+        } catch (Exception unreadable) {
+            return formPreviewRefusal("确认后无法读取最新表单快照核对，已拒绝提交且未执行任何动作");
+        }
+        if (fresh[0] == null) return formPreviewRefusal("确认后目标页签已切换，已拒绝提交且未执行动作");
+        String pageUrl = fresh[0].url() == null ? "" : fresh[0].url();
+        boolean samePage = pending.pageUrl == null || pending.pageUrl.isEmpty() || pending.pageUrl.equals(pageUrl);
+        boolean sameDocument = pending.pageVersion == null || pending.pageVersion.isEmpty()
+                || BrowserFormDiff.sameDocument(pending.pageVersion, fresh[0].pageVersion());
+        boolean sameFields = pending.pageStateHash.equals(BrowserFormDiff.pageStateHash(BrowserFormDiff.extract(fresh[0])));
+        if (!samePage || !sameDocument || !sameFields)
+            return formPreviewRefusal("确认后页面文档或表单字段值已变化，已拒绝执行本次提交（未执行任何浏览器写动作）；请重新观察确认后再提交");
+        return null;
+    }
+
+    /** 预演核对的拒绝：写动作一个都没发出去（noSideEffect），文字里写明没有执行。不带过期观察的标记，所以 reobserve 不会重发 */
+    private static ToolResult formPreviewRefusal(String message) {
+        return ToolResult.errorWithoutSideEffects(FORM_PREVIEW_REFUSED_MARK + "：" + message);
     }
 
     /** 阶段一白名单放行时记录的一次性令牌：绑定本次 args 对象，供阶段二活 DOM 复核识别「这次回车是免确认进来的」 */
@@ -588,7 +731,10 @@ public class BrowserActionTool implements Tool {
         // 动作真正落在哪个页签上、那时那个页签的地址：在页签上下文里记下来（会话切回原来的页签之前）
         final String[] actual={"",""};
         ToolResult out;
-        try{out=BrowserTabHandle.around(handle,BrowserTabHandle.safeLabel(text(args,"action")),()->session.asToolOwner(handle==null?"":handle.ownerKey(),()->run(session,args,actual,truthCursor)));}
+        try{out=BrowserTabHandle.around(handle,BrowserTabHandle.safeLabel(text(args,"action")),()->session.asToolOwner(handle==null?"":handle.ownerKey(),()->{
+            ToolResult previewProblem=checkFormPreviewBeforeWrite(session,args);
+            return previewProblem!=null?previewProblem:run(session,args,actual,truthCursor);
+        }));}
         catch(Exception e){out=errorResult(e);}
         if(BrowserClosedLoopSupport.isClosedLoopWriteAction(earlyAction) || truthOn && "upload".equals(earlyAction))
             out=closedLoopAfterRun(session,args,earlyAction,out,actionTabId,executed,truthCursor);

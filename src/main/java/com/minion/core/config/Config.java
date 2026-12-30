@@ -433,6 +433,7 @@ public class Config {
 
     /** 组合 2 第一批 证据图摘要导出开关（默认 true，只导出哈希与引用、不存正文；关闭时不写任何文件；每次用时现读）。 */
     public boolean evidenceGraphEnabled() { return Boolean.parseBoolean(get("evidence.graph.enabled", "true")); }
+    public boolean evidenceFormPreviewEnabled() { return Boolean.parseBoolean(get("evidence.formPreview.enabled", "true")); }
 
     /** P2-3 跨工具诊断 ring buffer 开关（默认 false；关闭时每次工具调用只多一次开关判断，不解析不分配；每次用时现读）。 */
     public boolean diagnosticRingEnabled() { return Boolean.parseBoolean(get("diagnostic.ring.enabled", "false")); }
